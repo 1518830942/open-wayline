@@ -4,6 +4,7 @@ import {
   parseGeoTiffDem,
   parseKmzToMission,
   planMission,
+  validateDjiWpmlCompliance,
 } from '@open-wayline/core';
 import type {
   WorkerMethod,
@@ -44,6 +45,11 @@ export async function executeWorkerTask<M extends WorkerMethod>(
       const p = payload as WorkerRequestMap['validate'];
       const compiled = planMission(p.mission, p.options);
       return { result: compiled.safety as WorkerResultMap[M], transferables: [] };
+    }
+    case 'validateDjiCompliance': {
+      const p = payload as WorkerRequestMap['validateDjiCompliance'];
+      const report = validateDjiWpmlCompliance(p.kmzBuffer, p.options);
+      return { result: report as WorkerResultMap[M], transferables: [] };
     }
     case 'computeFrustum': {
       const p = payload as WorkerRequestMap['computeFrustum'];

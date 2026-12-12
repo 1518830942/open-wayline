@@ -113,6 +113,8 @@ export interface CameraSpec {
   minShutterIntervalSec: number;
   hasThermal: boolean;
   hasLrf: boolean;
+  /** Default WPML `<wpml:imageFormat>` lens selection (e.g. 'wide', 'wide,ir', 'wide,zoom,ir') */
+  defaultImageFormat?: string;
 }
 
 export interface GimbalSpec {
@@ -139,6 +141,8 @@ export interface DroneProfile {
   name: string;
   manufacturer: string;
   category: 'enterprise' | 'dock' | 'mapping' | 'generic';
+  /** True for DJI Dock 2 / Dock 3 aircraft (M3D, M3TD, M4D, M4TD) */
+  isDockAircraft?: boolean;
   droneEnumValue: number;
   droneSubEnumValue: number;
   payloadEnumValue: number;
@@ -158,6 +162,8 @@ export interface WaypointAction {
   aircraftHeadingDeg?: number;
   focalLengthMm?: number;
   zoomRatio?: number;
+  /** When true, emits `<wpml:isUseFocalFactor>1</wpml:isUseFocalFactor>` on zoom actions */
+  useFocalFactor?: boolean;
   hoverTimeSec?: number;
   fileSuffix?: string;
   directoryName?: string;
@@ -171,6 +177,20 @@ export interface WaypointAction {
   afPos?: number;
   focusX?: number;
   focusY?: number;
+}
+
+/**
+ * Continuous capture trigger spanning an inclusive waypoint leg `[startIndex, endIndex]`
+ * compiled into WPML 1.0.6 `multipleDistance` (meters) or `multipleTiming` (seconds) actionGroups.
+ */
+export interface SegmentActionTrigger {
+  startIndex: number;
+  endIndex: number;
+  triggerType: 'multipleDistance' | 'multipleTiming';
+  /** Interval in meters (`multipleDistance`) or seconds (`multipleTiming`) */
+  triggerParam: number;
+  action: WaypointAction;
+  passIndex?: number;
 }
 
 export interface Waypoint {
@@ -232,6 +252,7 @@ export interface StripMappingParams {
   includeCenterLine: boolean;
   gimbalPitchDeg: number;
   shootMode: 'time' | 'distance';
+  hoverAtWaypoints?: boolean;
 }
 
 export interface FacadeParams {
@@ -249,6 +270,8 @@ export interface FacadeParams {
   scanPattern: 'horizontal' | 'vertical';
   gimbalPitchDeg: number;
   extendEndsM?: number;
+  /** When true, stops and takes discrete photos at each grid station; default false uses continuous multipleDistance capture */
+  hoverAtWaypoints?: boolean;
 }
 
 export interface SolidOrbitParams {
@@ -292,6 +315,7 @@ export interface SurfaceInspectParams {
   horizontalSpacingM: number;
   verticalSpacingM: number;
   minClearanceM: number;
+  /** Default false emits universal rotateYaw+gimbalRotate+takePhoto; true opts into orientedShoot */
   useOrientedShoot: boolean;
   zoomRatio?: number;
   hoverTimeSec?: number;
@@ -359,6 +383,8 @@ export interface Mission {
   author?: string;
   config: MissionGlobalConfig;
   waypoints: Waypoint[];
+  /** Optional continuous segment triggers preserved on imported or manual waypoint missions */
+  actionTriggers?: SegmentActionTrigger[];
   areaParams?: AreaMappingParams;
   stripParams?: StripMappingParams;
   facadeParams?: FacadeParams;
@@ -454,6 +480,56 @@ export interface SafetyValidatorOptions {
   noFlyZones?: NoFlyZone[];
 }
 
+export type DjiComplianceSeverity = 'error' | 'warning' | 'info';
+
+export type DjiComplianceRuleId =
+  | 'ARCHIVE_XML_NAMESPACE'
+  | 'DRONE_PAYLOAD_PAIRING'
+  | 'MISSION_CONFIG_BOUNDS'
+  | 'CONTIGUOUS_WAYPOINT_INDEX'
+  | 'MIN_WAYPOINT_SPACING'
+  | 'WAYPOINT_SPEED_BOUNDS'
+  | 'FIRST_LAST_STOP_TURN'
+  | 'TURN_DAMPING_INVARIANT'
+  | 'TOWARD_POI_VALID'
+  | 'EXECUTE_HEIGHT_MODE'
+  | 'CONTIGUOUS_ACTION_GROUP_ID'
+  | 'ACTION_GROUP_INDEX_BOUNDS'
+  | 'CONTINUOUS_TRIGGER_PARAM'
+  | 'BETWEEN_POINTS_SPAN'
+  | 'GIMBAL_ANGLE_BOUNDS'
+  | 'ZOOM_FOCAL_LENGTH_BOUNDS'
+  | 'ORIENTED_SHOOT_MD5'
+  | 'FINITE_NUMERIC_VALUES'
+  | 'STRICT_TEMPLATE_SCHEMA';
+
+export interface DjiComplianceIssue {
+  ruleId: DjiComplianceRuleId;
+  severity: DjiComplianceSeverity;
+  message: string;
+  file?: 'archive' | 'template.kml' | 'waylines.wpml';
+  folderIndex?: number;
+  waypointIndex?: number;
+  actualValue?: number | string;
+  expected?: string;
+}
+
+export interface DjiComplianceOptions {
+  /** When true, also enforces zero `<ExtendedData>` and strictly official WPML templateType values in `template.kml` */
+  strictTemplate?: boolean;
+}
+
+export interface DjiComplianceReport {
+  compliant: boolean;
+  /** 0..100 compliance score */
+  score: number;
+  checkedRules: number;
+  passedRules: number;
+  strictTemplate: boolean;
+  issues: DjiComplianceIssue[];
+  summary: string;
+}
+
 export interface CameraFrustum {
   origin: GeoPoint3D;
   yawDeg: number;
@@ -477,6 +553,7 @@ export interface WaylineSegment {
   endIndex: number;
   label?: string;
   passIndex?: number;
+  actionTriggers?: SegmentActionTrigger[];
 }
 
 export interface CompiledWayline {
@@ -486,6 +563,7 @@ export interface CompiledWayline {
   drone: DroneProfile;
   waypoints: Waypoint[];
   segments: WaylineSegment[];
+  actionTriggers?: SegmentActionTrigger[];
   stats: FlightStats;
   safety: SafetyReport;
   warnings: string[];
@@ -499,6 +577,11 @@ export interface PlanMissionOptions {
 
 export interface CompileKmzOptions extends PlanMissionOptions {
   author?: string;
+  /**
+   * When true, strips `<ExtendedData>` from `template.kml` and maps all non-standard
+   * templateTypes to official WPML 1.0.6 templateTypes for strict DJI Pilot 2 / Dock 2 / Dock 3 compatibility.
+   */
+  djiStrictMode?: boolean;
 }
 
 export interface CompileKmzResult {
@@ -508,6 +591,7 @@ export interface CompileKmzResult {
   compiled: CompiledWayline;
   stats: FlightStats;
   safety: SafetyReport;
+  djiCompliance: DjiComplianceReport;
 }
 
 export interface ParseKmzResult {

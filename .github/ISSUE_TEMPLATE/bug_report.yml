@@ -72,6 +72,6 @@ body:
     attributes:
       label: Environment
       description: OS, browser & version, Node.js version, OpenWayline version/commit.
-      placeholder: "macOS 15, Chrome 131, Node 22.x, OpenWayline v1.0.0"
+      placeholder: "macOS 15, Chrome 131, Node 22.x, OpenWayline v1.1.0"
     validations:
       required: true

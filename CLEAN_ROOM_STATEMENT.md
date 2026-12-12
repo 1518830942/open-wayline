@@ -29,7 +29,7 @@ OpenWayline implements and interoperates with the following publicly documented 
 | **DJI Open WPML 1.0.6** | Dual-file `.kmz` mission package (`wpmz/template.kml` + `wpmz/waylines.wpml`), XML namespace `http://www.dji.com/wpmz/1.0.6`, mission config, templates, waypoints, and action groups | Public DJI Cloud API Developer Documentation |
 | **OGC KML 2.2** | Base XML namespace `http://www.opengis.net/kml/2.2`, `Document`, `Folder`, `Placemark`, `Point`, `Polygon`, `LineString` | Open Geospatial Consortium (OGC 07-147r2) |
 | **PKWARE ZIP / RFC 1951** | Standard DEFLATE `.kmz` archive container | PKWARE APPNOTE / IETF RFC 1951 |
-| **WGS84 & NGA EGM96** | Ellipsoidal coordinates, local East-North-Up (ENU) tangent frames, Haversine/Vincenty geodesy, and EGM96 geoid undulation interpolation | NGA Standardization Documents (WGS84 / EGM96) |
+| **WGS84 & NGA EGM96** | Ellipsoidal coordinates, local East-North-Up (ENU) tangent frames, Haversine/Vincenty geodesy, and embedded 15-arcminute (`0.25°`, `721×1440`) NGA/NASA EGM96 geoid undulation grid (`us_nga_egm96_15.tif`, distributed via OSGeo PROJ-data) | NGA Standardization Documents (WGS84 / EGM96); U.S. Federal Government work in the Public Domain (`17 U.S.C. § 105`) |
 | **OGC GeoTIFF 1.1** | Client-side DEM/DSM raster terrain elevation sampling for terrain-following flights and ground clearance checks | Open Geospatial Consortium (OGC 19-008r4) |
 | **OGC 3D Tiles 1.0 / 1.1** | Streaming photogrammetry meshes and urban building datasets in CesiumJS (`tileset.json`) | Open Geospatial Consortium (OGC 18-053r2) |
 | **Khronos glTF 2.0** | Local 3D model loading (`.glb` / `.gltf`) for inspection planning | Khronos Group glTF 2.0 Specification |
@@ -43,6 +43,7 @@ OpenWayline implements and interoperates with the following publicly documented 
 - **Project License**: All original OpenWayline source code and documentation are released under the **MIT License** (see [`LICENSE`](./LICENSE)).
 - **Dependency License Policy**: Every third-party package installed across the monorepo MUST carry an OSI-approved permissive license compatible with MIT redistribution (such as **MIT**, **Apache-2.0**, **BSD-2-Clause**, **BSD-3-Clause**, **ISC**, or **CC0-1.0**).
 - **Zero Copyleft Contamination**: GPL, AGPL, and non-commercial / source-available licenses are strictly excluded from all runtime and build dependency trees.
+- **Public-Domain Geodetic Data**: The embedded 15-arcminute (`0.25° × 0.25°`, `721 × 1440`) EGM96 geoid undulation grid in `packages/core/src/egm96-data.ts` is derived from the official U.S. National Geospatial-Intelligence Agency (NGA) / NASA EGM96 15-arcminute dataset (`us_nga_egm96_15.tif`, distributed via OSGeo PROJ-data), a U.S. Federal Government work in the Public Domain under **17 U.S.C. § 105**.
 - **Third-Party Attribution**: Exact dependency versions and license texts/notices are maintained in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
 - **Zero Forced Cloud Dependencies**: The 3D viewport runs fully offline with CesiumJS (Apache-2.0) and disables default proprietary token/cloud imagery requests by default, providing an offline procedural canvas imagery provider alongside configurable open tile layers.
 

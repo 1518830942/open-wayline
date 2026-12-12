@@ -660,17 +660,23 @@ export function createSyntheticDemGrid(
   };
 }
 
+export interface TerrainFollowResult {
+  waypoints: Waypoint[];
+  /** Maps each original input waypoint index -> its new index after terrain densification */
+  origToNewIndex: number[];
+}
+
 /**
- * Enriches waypoints with resolved ground, EGM96, and WGS84 ellipsoidal altitudes.
- * When heightMode is `aboveGroundLevel` or `realTimeFollowSurface` and a DEM is provided,
- * automatically densifies long intra-pass segments so the trajectory follows terrain relief.
+ * Enriches waypoints with resolved ground, EGM96, and WGS84 ellipsoidal altitudes,
+ * returning both the densified waypoints and an exact original->new index map so
+ * segment spans and continuous actionTriggers remain 1:1 aligned.
  */
-export function applyElevationAndTerrainFollow(
+export function applyElevationAndTerrainFollowWithMap(
   waypoints: Waypoint[],
   config: MissionGlobalConfig,
   elevationGrid?: ElevationGrid,
-): Waypoint[] {
-  if (waypoints.length === 0) return [];
+): TerrainFollowResult {
+  if (waypoints.length === 0) return { waypoints: [], origToNewIndex: [] };
 
   const takeoffGround = sampleElevationEgm96(
     elevationGrid,
@@ -687,9 +693,11 @@ export function applyElevationAndTerrainFollow(
   const spacingM = Math.max(5, config.terrainFollowSpacingM ?? 25);
 
   const densified: Waypoint[] = [];
+  const origToNewIndex: number[] = new Array(waypoints.length);
 
   for (let i = 0; i < waypoints.length; i++) {
     const curr = waypoints[i];
+    origToNewIndex[i] = densified.length;
     densified.push({ ...curr, actions: curr.actions.map((a) => ({ ...a })) });
 
     if (shouldDensify && elevationGrid && i < waypoints.length - 1) {
@@ -737,7 +745,7 @@ export function applyElevationAndTerrainFollow(
     }
   }
 
-  return densified.map((wp, idx) => {
+  const enriched = densified.map((wp, idx) => {
     const groundEgm96 = sampleElevationEgm96(elevationGrid, wp.lng, wp.lat);
     const resolved = resolveAltitude(wp.alt, config.heightMode, {
       lat: wp.lat,
@@ -757,4 +765,19 @@ export function applyElevationAndTerrainFollow(
         : undefined,
     };
   });
+
+  return { waypoints: enriched, origToNewIndex };
+}
+
+/**
+ * Enriches waypoints with resolved ground, EGM96, and WGS84 ellipsoidal altitudes.
+ * When heightMode is `aboveGroundLevel` or `realTimeFollowSurface` and a DEM is provided,
+ * automatically densifies long intra-pass segments so the trajectory follows terrain relief.
+ */
+export function applyElevationAndTerrainFollow(
+  waypoints: Waypoint[],
+  config: MissionGlobalConfig,
+  elevationGrid?: ElevationGrid,
+): Waypoint[] {
+  return applyElevationAndTerrainFollowWithMap(waypoints, config, elevationGrid).waypoints;
 }

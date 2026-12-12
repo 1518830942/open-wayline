@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: OpenWayline Optional Mission & KMZ Validation API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Clean-room, vendor-neutral REST API contract for persisting drone wayline missions,
     managing No-Fly Zones (NFZ) and 3D scene/DEM asset catalogs, compiling missions to
@@ -168,6 +168,13 @@ paths:
         schema:
           type: boolean
           default: true
+      - name: djiStrict
+        in: query
+        required: false
+        description: When true (or `1`), compiles with `djiStrictMode=true` (strips `<ExtendedData>` from `template.kml` and maps all non-standard templateTypes to official WPML 1.0.6 templateTypes for strict DJI Pilot 2 / Dock 2 / Dock 3 compatibility).
+        schema:
+          type: boolean
+          default: false
     get:
       tags: [Missions]
       operationId: downloadMissionKmz
@@ -189,6 +196,17 @@ paths:
                 type: string
                 enum: ['true', 'false']
               description: Whether 6-domain pre-flight safety validation passed with zero errors
+            X-OpenWayline-Dji-Compliant:
+              schema:
+                type: string
+                enum: ['true', 'false']
+              description: Whether the compiled KMZ passed the DJI WPML 1.0.6 hardware compliance linter
+            X-OpenWayline-Dji-Score:
+              schema:
+                type: integer
+                minimum: 0
+                maximum: 100
+              description: DJI WPML 1.0.6 hardware compliance score (0..100)
           content:
             application/vnd.google-earth.kmz:
               schema:
@@ -214,6 +232,13 @@ paths:
           in: query
           required: false
           description: When true, also validates the mission against server-stored No-Fly Zones.
+          schema:
+            type: boolean
+            default: false
+        - name: strictTemplate
+          in: query
+          required: false
+          description: When true (or `1`), also enforces strict DJI `template.kml` rules (zero `<ExtendedData>`, official WPML 1.0.6 templateTypes, and verified DJI drone/payload enum pairings).
           schema:
             type: boolean
             default: false
@@ -260,6 +285,14 @@ paths:
       tags: [KMZ]
       operationId: parseKmz
       summary: Statelessly parse an uploaded `.kmz` archive into OpenWayline Mission JSON and raw XML
+      parameters:
+        - name: strictTemplate
+          in: query
+          required: false
+          description: When true (or `1`), runs strict DJI `template.kml` compliance checks in `djiCompliance`.
+          schema:
+            type: boolean
+            default: false
       requestBody:
         required: true
         content:
@@ -559,6 +592,32 @@ components:
         - aboveGroundLevel
         - realTimeFollowSurface
 
+    SegmentActionTrigger:
+      type: object
+      required: [startIndex, endIndex, triggerType, triggerParam, action]
+      properties:
+        startIndex:
+          type: integer
+          minimum: 0
+        endIndex:
+          type: integer
+          minimum: 1
+          description: Must be strictly greater than startIndex (`0 <= startIndex < endIndex`)
+        triggerType:
+          type: string
+          enum: [multipleDistance, multipleTiming]
+        triggerParam:
+          type: number
+          exclusiveMinimum: 0
+          description: Interval in meters (`multipleDistance`) or seconds (`multipleTiming`)
+        action:
+          type: object
+          required: [type]
+          additionalProperties: true
+        passIndex:
+          type: integer
+          minimum: 0
+
     MissionInput:
       type: object
       required: [name, type, droneId, config]
@@ -597,6 +656,10 @@ components:
           items:
             type: object
             additionalProperties: true
+        actionTriggers:
+          type: array
+          items:
+            $ref: '#/components/schemas/SegmentActionTrigger'
         areaParams:
           type: object
           additionalProperties: true
@@ -647,6 +710,10 @@ components:
         kmzBase64:
           type: string
           description: Base64-encoded `.kmz` archive bytes
+        strictTemplate:
+          type: boolean
+          default: false
+          description: When true, runs strict DJI template compliance checks (19 rules)
         noFlyZones:
           type: array
           items:
@@ -724,14 +791,64 @@ components:
             type: string
             enum: [pass, warning, error]
 
+    DjiComplianceIssue:
+      type: object
+      required: [ruleId, severity, message]
+      properties:
+        ruleId:
+          type: string
+        severity:
+          type: string
+          enum: [error, warning, info]
+        message:
+          type: string
+        file:
+          type: string
+          enum: [archive, template.kml, waylines.wpml]
+        folderIndex:
+          type: integer
+        waypointIndex:
+          type: integer
+        actualValue:
+          oneOf:
+            - type: number
+            - type: string
+        expected:
+          type: string
+
+    DjiComplianceReport:
+      type: object
+      required: [compliant, score, checkedRules, passedRules, strictTemplate, issues, summary]
+      properties:
+        compliant:
+          type: boolean
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        checkedRules:
+          type: integer
+        passedRules:
+          type: integer
+        strictTemplate:
+          type: boolean
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/DjiComplianceIssue'
+        summary:
+          type: string
+
     KmzValidateResponse:
       type: object
-      required: [valid, safety, issues, stats, summary, warnings]
+      required: [valid, safety, djiCompliance, issues, stats, summary, warnings]
       properties:
         valid:
           type: boolean
         safety:
           $ref: '#/components/schemas/SafetyReport'
+        djiCompliance:
+          $ref: '#/components/schemas/DjiComplianceReport'
         issues:
           type: array
           items:
@@ -772,7 +889,7 @@ components:
 
     KmzParseResponse:
       type: object
-      required: [mission, compiled, stats, safety, templateKml, waylinesWpml, warnings]
+      required: [mission, compiled, stats, safety, djiCompliance, templateKml, waylinesWpml, warnings]
       properties:
         mission:
           $ref: '#/components/schemas/MissionRecord'
@@ -784,6 +901,8 @@ components:
           additionalProperties: true
         safety:
           $ref: '#/components/schemas/SafetyReport'
+        djiCompliance:
+          $ref: '#/components/schemas/DjiComplianceReport'
         templateKml:
           type: string
         waylinesWpml:

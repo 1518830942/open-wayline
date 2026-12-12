@@ -237,7 +237,16 @@ function patrolLabel(target: PatrolTargetType): string {
           />
         </div>
         <div class="mode-badge-line">
-          <span class="badge badge-info">{{ messages.modes[mission.type] }}</span>
+          <div class="badge-pair">
+            <span class="badge badge-info">{{ messages.modes[mission.type] }}</span>
+            <span
+              v-if="activeDrone.isDockAircraft"
+              class="badge badge-pass"
+              data-testid="badge-dock-aircraft"
+            >
+              {{ messages.right.dockBadge }}
+            </span>
+          </div>
           <span class="drone-mini mono">
             {{ activeDrone.camera.sensorWidthMm }}×{{ activeDrone.camera.sensorHeightMm }}mm ·
             {{ activeDrone.camera.focalLengthMm }}mm
@@ -754,6 +763,34 @@ function patrolLabel(target: PatrolTargetType): string {
           </div>
 
           <div class="divider" />
+          <div class="field-group">
+            <label class="field-label">{{ messages.right.shootMode }}</label>
+            <select
+              v-model="mission.areaParams.shootMode"
+              class="select"
+              data-testid="select-area-shoot-mode"
+              @change="scheduleCompile(true)"
+            >
+              <option value="distance">{{ messages.right.shootDistance }}</option>
+              <option value="time">{{ messages.right.shootTime }}</option>
+            </select>
+          </div>
+
+          <div class="toggle-row">
+            <span>{{ messages.right.hoverAtWaypoints }}</span>
+            <button
+              type="button"
+              class="switch"
+              role="switch"
+              :aria-checked="Boolean(mission.areaParams.hoverAtWaypoints)"
+              data-testid="toggle-area-hover"
+              @click="
+                mission.areaParams.hoverAtWaypoints = !mission.areaParams.hoverAtWaypoints;
+                scheduleCompile(true);
+              "
+            />
+          </div>
+
           <div class="toggle-row">
             <span>{{ messages.right.oblique5Way }}</span>
             <button
@@ -896,6 +933,35 @@ function patrolLabel(target: PatrolTargetType): string {
                 @input="scheduleCompile()"
               />
             </div>
+          </div>
+
+          <div class="divider" />
+          <div class="field-group">
+            <label class="field-label">{{ messages.right.shootMode }}</label>
+            <select
+              v-model="mission.stripParams.shootMode"
+              class="select"
+              data-testid="select-strip-shoot-mode"
+              @change="scheduleCompile(true)"
+            >
+              <option value="distance">{{ messages.right.shootDistance }}</option>
+              <option value="time">{{ messages.right.shootTime }}</option>
+            </select>
+          </div>
+
+          <div class="toggle-row">
+            <span>{{ messages.right.hoverAtWaypoints }}</span>
+            <button
+              type="button"
+              class="switch"
+              role="switch"
+              :aria-checked="Boolean(mission.stripParams.hoverAtWaypoints)"
+              data-testid="toggle-strip-hover"
+              @click="
+                mission.stripParams.hoverAtWaypoints = !mission.stripParams.hoverAtWaypoints;
+                scheduleCompile(true);
+              "
+            />
           </div>
         </div>
       </template>
@@ -1213,13 +1279,21 @@ function patrolLabel(target: PatrolTargetType): string {
               class="switch"
               role="switch"
               :aria-checked="mission.surfaceInspectParams.useOrientedShoot"
+              data-testid="toggle-surface-oriented"
               @click="
                 mission.surfaceInspectParams.useOrientedShoot =
                   !mission.surfaceInspectParams.useOrientedShoot;
-                scheduleCompile();
+                scheduleCompile(true);
               "
             />
           </div>
+          <p class="param-hint" data-testid="surface-shoot-hint">
+            {{
+              mission.surfaceInspectParams.useOrientedShoot
+                ? messages.right.surfaceShootHintOriented
+                : messages.right.surfaceShootHintUniversal
+            }}
+          </p>
         </div>
       </template>
 
@@ -1355,6 +1429,19 @@ function patrolLabel(target: PatrolTargetType): string {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+.badge-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.param-hint {
+  margin: 3px 0 0 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.4;
 }
 
 .drone-mini {

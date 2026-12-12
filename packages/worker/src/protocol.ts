@@ -5,6 +5,8 @@ import type {
   CompileKmzResult,
   CompiledWayline,
   ComputeFrustumOptions,
+  DjiComplianceOptions,
+  DjiComplianceReport,
   ElevationGrid,
   GeoPoint3D,
   Mission,
@@ -18,6 +20,7 @@ export type WorkerMethod =
   | 'compileKmz'
   | 'parseKmz'
   | 'validate'
+  | 'validateDjiCompliance'
   | 'computeFrustum'
   | 'parseGeoTiff';
 
@@ -26,6 +29,10 @@ export interface WorkerRequestMap {
   compileKmz: { mission: Mission; options?: CompileKmzOptions };
   parseKmz: { kmzBuffer: ArrayBuffer };
   validate: { mission: Mission; options?: PlanMissionOptions };
+  validateDjiCompliance: {
+    kmzBuffer: ArrayBuffer;
+    options?: DjiComplianceOptions;
+  };
   computeFrustum: {
     origin: GeoPoint3D;
     yawDeg: number;
@@ -41,6 +48,7 @@ export interface WorkerResultMap {
   compileKmz: CompileKmzResult;
   parseKmz: ParseKmzResult;
   validate: SafetyReport;
+  validateDjiCompliance: DjiComplianceReport;
   computeFrustum: CameraFrustum;
   parseGeoTiff: ElevationGrid;
 }

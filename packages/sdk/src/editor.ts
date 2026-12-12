@@ -15,6 +15,7 @@ import {
   type EditorEventType,
   type EditorLocale,
   type EditorTheme,
+  type ExportKmzOptions,
   type HostCommandPayloads,
   type HostCommandResults,
   type HostCommandType,
@@ -380,9 +381,13 @@ export class OpenWaylineEditor {
     );
   }
 
-  async exportKmz(): Promise<HostCommandResults['exportKmz']> {
+  async exportKmz(options?: ExportKmzOptions): Promise<HostCommandResults['exportKmz']> {
     await this.waitUntilReady();
-    const result = await this.sendRawCommand('exportKmz', {});
+    const payload: HostCommandPayloads['exportKmz'] =
+      options?.djiStrictMode !== undefined
+        ? { djiStrictMode: Boolean(options.djiStrictMode) }
+        : {};
+    const result = await this.sendRawCommand('exportKmz', payload);
     if (!isPlainObject(result) || !('kmzBytes' in result)) {
       throw new OpenWaylineBridgeError(
         'INVALID_RESPONSE',

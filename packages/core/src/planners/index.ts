@@ -1,5 +1,5 @@
 import { getDroneProfile } from '../drones.js';
-import { applyElevationAndTerrainFollow } from '../elevation.js';
+import { applyElevationAndTerrainFollowWithMap } from '../elevation.js';
 import { validateMissionSafety } from '../safety.js';
 import { computeFlightStats } from '../stats.js';
 import type {
@@ -7,6 +7,7 @@ import type {
   Mission,
   MissionType,
   PlanMissionOptions,
+  SegmentActionTrigger,
   WpmlTemplateType,
 } from '../types.js';
 import { planAreaMission } from './area.js';
@@ -28,8 +29,8 @@ export function resolveWpmlTemplateType(missionType: MissionType): WpmlTemplateT
 /**
  * Unified mission planner: dispatches to the appropriate geometric planner,
  * applies 5-mode altitude conversion and DEM terrain-following densification,
- * computes flight statistics and elevation profile, and executes the 6-domain
- * pre-flight safety validator.
+ * remaps segment spans and continuous action triggers, computes flight statistics
+ * and elevation profile, and executes the 6-domain pre-flight safety validator.
  */
 export function planMission(
   mission: Mission,
@@ -67,33 +68,40 @@ export function planMission(
       break;
   }
 
-  const waypoints = applyElevationAndTerrainFollow(
+  const { waypoints, origToNewIndex } = applyElevationAndTerrainFollowWithMap(
     output.waypoints,
     mission.config,
     options?.elevationGrid,
   );
 
-  // Recompute segment spans if terrain densification added intermediate waypoints
-  let segments = output.segments;
-  if (waypoints.length !== output.waypoints.length && waypoints.length > 0) {
-    const byPass = new Map<number, { start: number; end: number; label: string }>();
-    for (const wp of waypoints) {
-      const p = wp.passIndex ?? 0;
-      const existing = byPass.get(p);
-      if (!existing) {
-        const origLabel =
-          output.segments.find((s) => s.passIndex === p)?.label ?? `Segment ${p + 1}`;
-        byPass.set(p, { start: wp.index, end: wp.index, label: origLabel });
-      } else {
-        existing.end = wp.index;
-      }
-    }
-    segments = Array.from(byPass.entries()).map(([passIndex, info]) => ({
-      startIndex: info.start,
-      endIndex: info.end,
-      label: info.label,
-      passIndex,
-    }));
+  const remapTrigger = (t: SegmentActionTrigger): SegmentActionTrigger => ({
+    ...t,
+    startIndex: origToNewIndex[t.startIndex] ?? t.startIndex,
+    endIndex: origToNewIndex[t.endIndex] ?? t.endIndex,
+  });
+
+  const actionTriggers: SegmentActionTrigger[] | undefined =
+    output.actionTriggers && output.actionTriggers.length > 0
+      ? output.actionTriggers.map(remapTrigger)
+      : undefined;
+
+  let segments = output.segments.map((seg) => ({
+    ...seg,
+    startIndex: origToNewIndex[seg.startIndex] ?? seg.startIndex,
+    endIndex: origToNewIndex[seg.endIndex] ?? seg.endIndex,
+    actionTriggers: seg.actionTriggers?.map(remapTrigger),
+  }));
+
+  if (waypoints.length !== output.waypoints.length && waypoints.length > 0 && segments.length === 0) {
+    segments = [
+      {
+        startIndex: 0,
+        endIndex: waypoints.length - 1,
+        label: mission.name,
+        passIndex: 0,
+        actionTriggers,
+      },
+    ];
   }
 
   const stats = computeFlightStats(
@@ -101,6 +109,7 @@ export function planMission(
     waypoints,
     drone,
     options?.elevationGrid,
+    actionTriggers,
   );
 
   const safety = validateMissionSafety(mission, waypoints, stats, {
@@ -116,6 +125,7 @@ export function planMission(
     drone,
     waypoints,
     segments,
+    actionTriggers,
     stats,
     safety,
     warnings: output.warnings,

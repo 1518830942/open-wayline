@@ -5,6 +5,8 @@ import type {
   CompileKmzResult,
   CompiledWayline,
   ComputeFrustumOptions,
+  DjiComplianceOptions,
+  DjiComplianceReport,
   ElevationGrid,
   GeoPoint3D,
   Mission,
@@ -293,6 +295,18 @@ export class WaylineWorkerClient {
     const channel =
       callOptions?.channel === undefined ? 'validate' : callOptions.channel;
     return this.call('validate', { mission, options }, channel);
+  }
+
+  validateDjiCompliance(
+    kmzBytes: Uint8Array | ArrayBuffer,
+    options?: DjiComplianceOptions,
+    callOptions?: RequestCallOptions,
+  ): Promise<DjiComplianceReport> {
+    const channel = callOptions?.channel === undefined ? null : callOptions.channel;
+    const kmzBuffer = toDedicatedArrayBuffer(kmzBytes);
+    return this.call('validateDjiCompliance', { kmzBuffer, options }, channel, [
+      kmzBuffer,
+    ]);
   }
 
   computeFrustum(

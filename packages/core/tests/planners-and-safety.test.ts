@@ -106,8 +106,9 @@ describe('All 7 Mission Planners / 9 Mission Types', () => {
     expect(headings.size).toBe(1);
   });
 
-  it('compiles surfaceInspect to universal WPML waypoint with orientedShoot actions', () => {
+  it('compiles surfaceInspect to universal WPML waypoint with opt-in orientedShoot actions', () => {
     const si = createDefaultMission('surfaceInspect', CENTER);
+    si.surfaceInspectParams!.useOrientedShoot = true;
     si.surfaceInspectParams!.samplePoints = [
       {
         position: { lng: CENTER.lng, lat: CENTER.lat, alt: 30 },

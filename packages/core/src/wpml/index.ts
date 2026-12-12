@@ -3,6 +3,7 @@ export {
   buildWaylinesWpml,
   compileMissionToKmz,
 } from './compiler.js';
+export { validateDjiWpmlCompliance } from './djiCompliance.js';
 export {
   MAX_KMZ_COMPRESSED_BYTES,
   MAX_KMZ_COMPRESSION_RATIO,

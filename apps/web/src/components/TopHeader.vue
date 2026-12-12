@@ -179,7 +179,7 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
         class="btn btn-primary"
         :title="messages.header.exportKmz"
         data-testid="btn-export-kmz"
-        @click="exportCurrentKmz"
+        @click="exportCurrentKmz()"
       >
         <AppIcon name="download" :size="14" />
         <span class="label-desktop">{{ messages.header.exportKmz }}</span>

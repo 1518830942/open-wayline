@@ -72,14 +72,9 @@ export function createCampusPresetMission(
             gimbalPitchDeg: -15,
             turnMode: 'coordinateTurn',
             actions: [
-              { id: 'act-2', type: 'gimbalRotate', gimbalPitchDeg: -15 },
-              {
-                id: 'act-3',
-                type: 'orientedShoot',
-                gimbalPitchDeg: -15,
-                aircraftHeadingDeg: 18,
-                focalLengthMm: 24,
-              },
+              { id: 'act-2', type: 'rotateYaw', aircraftHeadingDeg: 18 },
+              { id: 'act-3', type: 'gimbalRotate', gimbalPitchDeg: -15 },
+              { id: 'act-3b', type: 'takePhoto', fileSuffix: 'tower_sw' },
             ],
           },
           {
@@ -312,7 +307,7 @@ export function createCampusPresetMission(
           horizontalSpacingM: 14,
           verticalSpacingM: 18,
           minClearanceM: 14,
-          useOrientedShoot: true,
+          useOrientedShoot: false,
           zoomRatio: 2,
           hoverTimeSec: 1.5,
         },

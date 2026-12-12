@@ -1,7 +1,9 @@
 import {
   EGM96_GRID_COLS,
   EGM96_GRID_ROWS,
-  getEgm96GridDecimeters,
+  EGM96_GRID_STEP_DEG,
+  EGM96_QUANT_SCALE,
+  getEgm96GridQuantized,
 } from './egm96-data.js';
 import type { EnuPoint, GeoPoint2D, GeoPoint3D, HeightMode } from './types.js';
 
@@ -594,60 +596,43 @@ export function bufferPolygonGeo(
   });
 }
 
-function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
-  return (
-    p1 +
-    0.5 *
-      t *
-      (p2 -
-        p0 +
-        t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)))
-  );
-}
-
 /**
  * Returns the EGM96 geoid undulation N(lat, lng) in meters, where:
  *   H_WGS84 (ellipsoidal) = H_EGM96 (orthometric) + N
  *
- * Uses an embedded 1°×1° grid derived from the public-domain U.S. NGA/NASA
- * EGM96 15-arcminute geopotential model with Catmull-Rom bicubic interpolation
- * (~0.35 m global RMS accuracy, zero external files required).
+ * Uses an embedded full 15-arcminute (0.25°×0.25°, 721×1440) grid derived from
+ * the public-domain U.S. NGA/NASA EGM96 geopotential model with standard bilinear
+ * interpolation (~0.006 m RMS error vs official NGA/PROJ 15' reference,
+ * zero external files required).
  * Returns 0 safely if non-finite coordinates are passed.
  */
 export function getEgm96UndulationM(lat: number, lng: number): number {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
     return 0;
   }
-  const grid = getEgm96GridDecimeters();
+  const grid = getEgm96GridQuantized();
   const clampedLat = Math.max(-90, Math.min(90, lat));
   const wrappedLng = ((((lng + 180) % 360) + 360) % 360) - 180;
 
-  const rowFloat = 90 - clampedLat;
-  const colFloat = wrappedLng + 180;
+  const rowFloat = (90 - clampedLat) / EGM96_GRID_STEP_DEG;
+  const colFloat = (wrappedLng + 180) / EGM96_GRID_STEP_DEG;
 
-  const r1 = Math.min(EGM96_GRID_ROWS - 2, Math.max(0, Math.floor(rowFloat)));
-  const c1 = ((Math.floor(colFloat) % EGM96_GRID_COLS) + EGM96_GRID_COLS) % EGM96_GRID_COLS;
-  const dr = rowFloat - r1;
+  const r0 = Math.min(EGM96_GRID_ROWS - 2, Math.max(0, Math.floor(rowFloat)));
+  const r1 = r0 + 1;
+  const dr = rowFloat - r0;
+
+  const c0 = ((Math.floor(colFloat) % EGM96_GRID_COLS) + EGM96_GRID_COLS) % EGM96_GRID_COLS;
+  const c1 = (c0 + 1) % EGM96_GRID_COLS;
   const dc = colFloat - Math.floor(colFloat);
 
-  const sample = (r: number, c: number): number => {
-    const rr = Math.max(0, Math.min(EGM96_GRID_ROWS - 1, r));
-    const cc = ((c % EGM96_GRID_COLS) + EGM96_GRID_COLS) % EGM96_GRID_COLS;
-    return grid[rr * EGM96_GRID_COLS + cc] / 10;
-  };
+  const v00 = grid[r0 * EGM96_GRID_COLS + c0] / EGM96_QUANT_SCALE;
+  const v01 = grid[r0 * EGM96_GRID_COLS + c1] / EGM96_QUANT_SCALE;
+  const v10 = grid[r1 * EGM96_GRID_COLS + c0] / EGM96_QUANT_SCALE;
+  const v11 = grid[r1 * EGM96_GRID_COLS + c1] / EGM96_QUANT_SCALE;
 
-  const rVals: [number, number, number, number] = [0, 0, 0, 0];
-  for (let i = 0; i < 4; i++) {
-    const rr = r1 + i - 1;
-    rVals[i] = catmullRom(
-      sample(rr, c1 - 1),
-      sample(rr, c1),
-      sample(rr, c1 + 1),
-      sample(rr, c1 + 2),
-      dc,
-    );
-  }
-  return catmullRom(rVals[0], rVals[1], rVals[2], rVals[3], dr);
+  const top = v00 * (1 - dc) + v01 * dc;
+  const bottom = v10 * (1 - dc) + v11 * dc;
+  return top * (1 - dr) + bottom * dr;
 }
 
 export interface AltitudeContext {

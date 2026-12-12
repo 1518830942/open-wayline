@@ -34,6 +34,20 @@ describe('WaylineWorkerClient (Fallback & Latest-Wins Cancellation)', () => {
     const safety = await client.validate(mission);
     expect(safety.passed).toBe(true);
 
+    const djiReport = await client.validateDjiCompliance(kmzRes.kmzBytes, {
+      strictTemplate: false,
+    });
+    expect(djiReport.compliant).toBe(true);
+    expect(djiReport.score).toBe(100);
+
+    const strictKmz = await client.compileKmz(mission, { djiStrictMode: true });
+    const strictReport = await client.validateDjiCompliance(strictKmz.kmzBytes, {
+      strictTemplate: true,
+    });
+    expect(strictReport.compliant).toBe(true);
+    expect(strictReport.checkedRules).toBe(19);
+    expect(strictReport.passedRules).toBe(19);
+
     const frustum = await client.computeFrustum(
       { lng: CENTER.lng, lat: CENTER.lat, alt: 80 },
       0,

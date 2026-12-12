@@ -207,6 +207,7 @@ export function planSolidOrbitMission(
       capSpacing,
       capPhotoStep,
       remaining,
+      false,
     );
     if (capTrunc) truncated = true;
     const capStart = waypoints.length;

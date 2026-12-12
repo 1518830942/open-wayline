@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.1.0] - 2026-12-12
+
+**DJI Real-Hardware & Dock WPML 1.0.6 Precision** release upgrading geoid accuracy, aircraft/payload coverage, flight-controller kinematic invariants, continuous capture triggers, strict export mode, and an independent 18+1-rule hardware compliance linter across all 5 workspaces.
+
+### Added
+- **18+1-Rule Real-Hardware WPML Compliance Linter (`@open-wayline/core`, `@open-wayline/worker`)**: Added `validateDjiWpmlCompliance(kmzBytes, { strictTemplate? })` independently auditing compiled `.kmz` archives across 18 core DJI Pilot 2 / Dock 2 / Dock 3 rules (`ARCHIVE_XML_NAMESPACE`, `DRONE_PAYLOAD_PAIRING`, `MISSION_CONFIG_BOUNDS`, `CONTIGUOUS_WAYPOINT_INDEX`, `MIN_WAYPOINT_SPACING`, `WAYPOINT_SPEED_BOUNDS`, `FIRST_LAST_STOP_TURN`, `TURN_DAMPING_INVARIANT`, `TOWARD_POI_VALID`, `EXECUTE_HEIGHT_MODE`, `CONTIGUOUS_ACTION_GROUP_ID`, `ACTION_GROUP_INDEX_BOUNDS`, `CONTINUOUS_TRIGGER_PARAM`, `BETWEEN_POINTS_SPAN`, `GIMBAL_ANGLE_BOUNDS`, `ZOOM_FOCAL_LENGTH_BOUNDS`, `ORIENTED_SHOOT_MD5`, `FINITE_NUMERIC_VALUES`) plus `STRICT_TEMPLATE_SCHEMA` (`19` rules total in strict mode). Verified **288/288** hardware matrix combinations (16 DJI aircraft × 9 mission modes × default/strict).
+- **Strict DJI Export Mode (`djiStrictMode`)**: Available across `compileMissionToKmz`, `@open-wayline/sdk` `exportKmz({ djiStrictMode: true })`, `@open-wayline/server` (`GET /api/missions/:id/kmz?djiStrict=true` emitting `X-OpenWayline-Dji-Compliant` & `X-OpenWayline-Dji-Score` headers, `POST /api/kmz/validate?strictTemplate=true`), `apps/web` KMZ Inspector modal toggle & live EN/中文 compliance panel, and `examples/embed-host.html` (`Export Strict DJI .kmz`). Strips `<ExtendedData>` and maps extended templates cleanly to official WPML 1.0.6 `<wpml:templateType>` schemas.
+- **Expanded 17-Profile Aircraft & Dock Catalog (`@open-wayline/core`, `@open-wayline/web`)**: Added **Mavic 3 Multispectral (`m3m`: `77/2, 68`)**, **Matrice 350 RTK + Zenmuse H20T (`m350_h20t`: `89/0, 43`)**, and **Matrice 350 RTK + Zenmuse H30T (`m350_h30t`: `89/0, 83`)**; corrected **Mavic 3 Thermal Advanced (`m3ta`)** `payloadEnumValue` to `129`; added `isDockAircraft` Dock 2 / Dock 3 flagging (rendered with `Dock` / `机场` badge in UI) and per-payload `defaultImageFormat` (`<wpml:payloadParam>`).
+- **Continuous Capture Trigger Controls (`@open-wayline/core`, `@open-wayline/web`, `@open-wayline/server`)**: Added `multipleDistance` (equal distance) and `multipleTiming` (equal time) `<wpml:actionTriggerParam>` capture triggers plus `Hover & Stop at Waypoints` (`hoverAtWaypoints`) toggles for Area 2D/3D and Corridor Strip missions, persisted via `Mission.actionTriggers`.
+
+### Changed & Improved
+- **15-Arcminute (`0.25°`) Public-Domain U.S. NGA EGM96 Geoid Grid (`@open-wayline/core`)**: Upgraded embedded geoid undulation model from 1°×1° to the official **15-arcminute (`721 × 1440`) U.S. NGA / NASA EGM96 grid** (`us_nga_egm96_15.tif`, Public Domain `17 U.S.C. § 105`, ~468 KB DEFLATE, Catmull-Rom bicubic interpolation) reducing global RMS error from `~0.35 m` to **`0.0058 m`** (`0.01 m` max).
+- **Strict Real-Hardware Kinematic & XML Compiler Invariants (`@open-wayline/core`)**: Enforced `>= 0.6 m` 3D consecutive waypoint deduplication (preserving actions & remapping trigger spans), stop turn mode with `waypointTurnDampingDist = 0` on first/last waypoints, pairwise curved damping `< segmentLength3D`, speed clamping to `[1, maxHorizontalSpeedMs]`, `<wpml:isRisky>0</wpml:isRisky>` on every executable `Placemark`, `<wpml:payloadParam>` emission, official `mapping2d + facadeWaylineEnable=1` for `facade`, `useFocalFactor` on `zoom`, and universal `gimbalRotate` + `takePhoto` defaults on `surfaceInspect` (`useOrientedShoot: false`, zero external reference images required).
+- **SDK, Server & OpenAPI 3.1 Alignment**: Synchronized all 5 workspaces, `package-lock.json`, `apps/server/openapi.yaml`, and `/api/health` to `1.1.0`; added `ExportKmzOptions`, `BridgeDjiComplianceReport`, and `BridgeDjiComplianceIssue` exports to `@open-wayline/sdk`.
+
+---
+
 ## [1.0.0] - 2026-12-12
 
 Production-ready GitHub release of **OpenWayline** (`v1.0.0`) following full adversarial security, protocol, accuracy, UX, and real-browser performance hardening.

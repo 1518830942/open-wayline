@@ -8,6 +8,7 @@ import {
 import { findDroneByWpmlEnum, getDroneProfile } from '../drones.js';
 import { getEgm96UndulationM, isValidWgs84Coord } from '../geodesy.js';
 import { planMission } from '../planners/index.js';
+import { computeFlightStats } from '../stats.js';
 import type {
   ExitOnRcLostAction,
   FinishAction,
@@ -21,6 +22,7 @@ import type {
   MissionType,
   ParseKmzResult,
   RcLostAction,
+  SegmentActionTrigger,
   Waypoint,
   WaypointAction,
   WaypointActionType,
@@ -166,6 +168,12 @@ function parseSingleActionGroup(
     if (param['wpml:focalLength'] !== undefined) {
       parsed.focalLengthMm = num(param['wpml:focalLength'], 0);
     }
+    if (param['wpml:isUseFocalFactor'] !== undefined) {
+      parsed.useFocalFactor = num(param['wpml:isUseFocalFactor'], 0) === 1;
+      if (parsed.useFocalFactor && parsed.focalLengthMm !== undefined) {
+        parsed.zoomRatio = parsed.focalLengthMm;
+      }
+    }
     if (param['wpml:hoverTime'] !== undefined) {
       parsed.hoverTimeSec = num(param['wpml:hoverTime'], 2);
     }
@@ -194,22 +202,46 @@ function parseSingleActionGroup(
   return actions;
 }
 
-function parseActionGroups(rawGroups: unknown): WaypointAction[] {
+function parseActionGroups(
+  rawGroups: unknown,
+  folderStartIdx: number,
+  passIndex: number,
+): { actions: WaypointAction[]; triggers: SegmentActionTrigger[] } {
   const actions: WaypointAction[] = [];
+  const triggers: SegmentActionTrigger[] = [];
   for (const grp of asArray<Record<string, unknown>>(
     rawGroups as Record<string, unknown>[],
   )) {
-    actions.push(...parseSingleActionGroup(grp, actions.length));
+    const trigger = (grp['wpml:actionTrigger'] ?? {}) as Record<string, unknown>;
+    const triggerType = String(trigger['wpml:actionTriggerType'] ?? '');
+    const parsed = parseSingleActionGroup(grp, actions.length);
+
+    if (
+      (triggerType === 'multipleDistance' || triggerType === 'multipleTiming') &&
+      parsed.length > 0
+    ) {
+      triggers.push({
+        startIndex: folderStartIdx + Math.max(0, Math.floor(num(grp['wpml:actionGroupStartIndex'], 0))),
+        endIndex: folderStartIdx + Math.max(0, Math.floor(num(grp['wpml:actionGroupEndIndex'], 0))),
+        triggerType,
+        triggerParam: Math.max(0.1, num(trigger['wpml:actionTriggerParam'], 10)),
+        action: parsed[0],
+        passIndex,
+      });
+    } else {
+      actions.push(...parsed);
+    }
   }
-  return actions;
+  return { actions, triggers };
 }
 
 function parseWaypointsFromFolders(
   folders: Array<Record<string, unknown>>,
   defaultSpeed: number,
   defaultTurnMode: WaypointTurnMode,
-): Waypoint[] {
+): { waypoints: Waypoint[]; actionTriggers: SegmentActionTrigger[] } {
   const waypoints: Waypoint[] = [];
+  const actionTriggers: SegmentActionTrigger[] = [];
 
   for (let fIdx = 0; fIdx < folders.length; fIdx++) {
     const folder = folders[fIdx];
@@ -258,6 +290,16 @@ function parseWaypointsFromFolders(
           : undefined;
 
       const poiPoint = parseLatLngAltTriplet(headingParam['wpml:waypointPoiPoint']);
+      const rawHeadingMode = String(
+        headingParam['wpml:waypointHeadingMode'] ?? 'followWayline',
+      );
+      const headingMode: WaypointHeadingMode =
+        rawHeadingMode === 'towardsPOI'
+          ? 'towardPOI'
+          : (rawHeadingMode as WaypointHeadingMode);
+
+      const pmGroups = parseActionGroups(pm['wpml:actionGroup'], folderStartIdx, fIdx);
+      actionTriggers.push(...pmGroups.triggers);
 
       const idx = waypoints.length;
       waypoints.push({
@@ -276,9 +318,7 @@ function parseWaypointsFromFolders(
           headingParam['wpml:waypointHeadingAngle'] !== undefined
             ? num(headingParam['wpml:waypointHeadingAngle'], 0)
             : undefined,
-        headingMode:
-          (headingParam['wpml:waypointHeadingMode'] as WaypointHeadingMode) ??
-          'followWayline',
+        headingMode,
         poiPoint,
         turnMode:
           (turnParam['wpml:waypointTurnMode'] as WaypointTurnMode) ??
@@ -290,17 +330,44 @@ function parseWaypointsFromFolders(
         useStraightLine: pm['wpml:useStraightLine'] !== 0,
         gimbalPitchDeg: gimbalPitch,
         gimbalYawDeg: gimbalYaw,
-        actions: parseActionGroups(pm['wpml:actionGroup']),
+        actions: pmGroups.actions,
         passIndex: fIdx,
       });
     }
 
-    // Also attach Folder-level `<wpml:actionGroup>` definitions (used by some external DJI tools, C-08)
+    // Also attach Folder-level `<wpml:actionGroup>` definitions (both discrete and continuous triggers)
     const folderCount = waypoints.length - folderStartIdx;
     if (folderCount > 0 && folder['wpml:actionGroup']) {
       for (const grp of asArray<Record<string, unknown>>(
         folder['wpml:actionGroup'] as Record<string, unknown>[],
       )) {
+        const trigger = (grp['wpml:actionTrigger'] ?? {}) as Record<string, unknown>;
+        const triggerType = String(trigger['wpml:actionTriggerType'] ?? '');
+        const parsedActs = parseSingleActionGroup(grp, 0);
+        if (
+          (triggerType === 'multipleDistance' || triggerType === 'multipleTiming') &&
+          parsedActs.length > 0
+        ) {
+          actionTriggers.push({
+            startIndex:
+              folderStartIdx +
+              Math.max(
+                0,
+                Math.min(folderCount - 1, Math.floor(num(grp['wpml:actionGroupStartIndex'], 0))),
+              ),
+            endIndex:
+              folderStartIdx +
+              Math.max(
+                0,
+                Math.min(folderCount - 1, Math.floor(num(grp['wpml:actionGroupEndIndex'], 0))),
+              ),
+            triggerType,
+            triggerParam: Math.max(0.1, num(trigger['wpml:actionTriggerParam'], 10)),
+            action: parsedActs[0],
+            passIndex: fIdx,
+          });
+          continue;
+        }
         const startLocal = Math.max(
           0,
           Math.min(folderCount - 1, Math.floor(num(grp['wpml:actionGroupStartIndex'], 0))),
@@ -315,7 +382,7 @@ function parseWaypointsFromFolders(
     }
   }
 
-  return waypoints;
+  return { waypoints, actionTriggers };
 }
 
 function validateSafeArchiveEntryPath(rawName: string): string {
@@ -344,7 +411,7 @@ function validateSafeArchiveEntryPath(rawName: string): string {
  * - path traversal
  * - cumulative uncompressed bytes & extreme zip-bomb expansion ratio (C-01)
  */
-function safeUnzipKmz(bytes: Uint8Array): Record<string, Uint8Array> {
+export function safeUnzipKmz(bytes: Uint8Array): Record<string, Uint8Array> {
   if (bytes.byteLength === 0) {
     throw new Error('Failed to unzip KMZ archive: empty buffer');
   }
@@ -657,14 +724,20 @@ export function parseKmzToMission(
     (primaryFolder['wpml:globalWaypointTurnMode'] as WaypointTurnMode) ??
     'toPointAndStopWithDiscontinuityCurvature';
 
-  const tplWaypoints =
+  const tplParsed =
     tplFolders.length > 0
       ? parseWaypointsFromFolders(tplFolders, globalSpeedMs, globalTurnMode)
-      : [];
-  const wlWaypoints =
+      : { waypoints: [], actionTriggers: [] };
+  const wlParsed =
     wlFolders.length > 0
       ? parseWaypointsFromFolders(wlFolders, globalSpeedMs, globalTurnMode)
-      : [];
+      : { waypoints: [], actionTriggers: [] };
+  const tplWaypoints = tplParsed.waypoints;
+  const wlWaypoints = wlParsed.waypoints;
+  const importedTriggers =
+    wlParsed.actionTriggers.length > 0
+      ? wlParsed.actionTriggers
+      : tplParsed.actionTriggers;
 
   // Reconcile altitude datum between template.kml and waylines.wpml (C-04)
   let waylineWaypoints: Waypoint[];
@@ -934,7 +1007,27 @@ export function parseKmzToMission(
     };
   }
 
+  if (missionType === 'waypoint' && importedTriggers.length > 0) {
+    mission.actionTriggers = importedTriggers;
+  }
+
   const compiled = planMission(mission);
+
+  // Preserve parsed continuous triggers from external DJI waylines.wpml when planner didn't generate them
+  if (
+    (!compiled.actionTriggers || compiled.actionTriggers.length === 0) &&
+    importedTriggers.length > 0 &&
+    compiled.waypoints.length > 0
+  ) {
+    compiled.actionTriggers = importedTriggers;
+    compiled.stats = computeFlightStats(
+      mission,
+      compiled.waypoints,
+      compiled.drone,
+      undefined,
+      importedTriggers,
+    );
+  }
 
   return {
     mission,

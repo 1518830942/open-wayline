@@ -61,7 +61,7 @@ describe('@open-wayline/server REST API integration', () => {
     const health = (await healthRes.json()) as Record<string, unknown>;
     expect(health.status).toBe('ok');
     expect(health.service).toBe('open-wayline-server');
-    expect(health.version).toBe('1.0.0');
+    expect(health.version).toBe('1.1.0');
     expect(health.storage).toBe('file');
 
     const preflight = await fetch(`${baseUrl}/api/missions`, { method: 'OPTIONS' });
@@ -610,6 +610,188 @@ describe('@open-wayline/server REST API integration', () => {
     });
     expect(resRfc5987.status).toBe(200);
     expect(((await resRfc5987.json()) as { valid: boolean }).valid).toBe(true);
+  });
+
+  it('v1.1.0: supports ?djiStrict=true/1 KMZ export, ?strictTemplate=true DJI compliance validation, and actionTriggers persistence', async () => {
+    const { baseUrl } = await startTestServer();
+    const inspectMission = createDefaultMission(
+      'surfaceInspect',
+      { lng: 113.9435, lat: 22.5328 },
+      'm4e',
+    );
+    inspectMission.id = 'strict-inspect-1';
+
+    const createRes = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(inspectMission),
+    });
+    expect(createRes.status).toBe(201);
+
+    // 1. Default KMZ keeps <ExtendedData> -> passes default validate, fails ?strictTemplate=true
+    const defaultKmzRes = await fetch(`${baseUrl}/api/missions/strict-inspect-1/kmz`);
+    expect(defaultKmzRes.status).toBe(200);
+    expect(defaultKmzRes.headers.get('x-openwayline-dji-compliant')).toBe('true');
+    expect(defaultKmzRes.headers.get('x-openwayline-dji-score')).toBe('100');
+    const defaultKmzBytes = new Uint8Array(await defaultKmzRes.arrayBuffer());
+
+    const valDefault = (await (
+      await fetch(`${baseUrl}/api/kmz/validate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/vnd.google-earth.kmz' },
+        body: defaultKmzBytes,
+      })
+    ).json()) as {
+      valid: boolean;
+      djiCompliance: { compliant: boolean; score: number; strictTemplate: boolean };
+    };
+    expect(valDefault.valid).toBe(true);
+    expect(valDefault.djiCompliance.compliant).toBe(true);
+    expect(valDefault.djiCompliance.strictTemplate).toBe(false);
+
+    const valDefaultStrict = (await (
+      await fetch(`${baseUrl}/api/kmz/validate?strictTemplate=true`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/vnd.google-earth.kmz' },
+        body: defaultKmzBytes,
+      })
+    ).json()) as {
+      valid: boolean;
+      djiCompliance: {
+        compliant: boolean;
+        strictTemplate: boolean;
+        issues: Array<{ ruleId: string }>;
+      };
+    };
+    expect(valDefaultStrict.valid).toBe(false);
+    expect(valDefaultStrict.djiCompliance.compliant).toBe(false);
+    expect(valDefaultStrict.djiCompliance.strictTemplate).toBe(true);
+    expect(
+      valDefaultStrict.djiCompliance.issues.some((i) => i.ruleId === 'STRICT_TEMPLATE_SCHEMA'),
+    ).toBe(true);
+
+    // 2. ?djiStrict=true (and ?djiStrict=1) strips <ExtendedData> and passes ?strictTemplate=true 100/100
+    for (const flag of ['true', '1']) {
+      const strictKmzRes = await fetch(
+        `${baseUrl}/api/missions/strict-inspect-1/kmz?djiStrict=${flag}`,
+      );
+      expect(strictKmzRes.status).toBe(200);
+      expect(strictKmzRes.headers.get('x-openwayline-dji-compliant')).toBe('true');
+      expect(strictKmzRes.headers.get('x-openwayline-dji-score')).toBe('100');
+      const strictKmzBytes = new Uint8Array(await strictKmzRes.arrayBuffer());
+
+      const parsedStrict = (await (
+        await fetch(`${baseUrl}/api/kmz/parse?strictTemplate=true`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/vnd.google-earth.kmz' },
+          body: strictKmzBytes,
+        })
+      ).json()) as {
+        templateKml: string;
+        djiCompliance: { compliant: boolean; score: number; checkedRules: number };
+      };
+      expect(parsedStrict.templateKml).not.toContain('<ExtendedData>');
+      expect(parsedStrict.templateKml).toContain('<wpml:templateType>waypoint</wpml:templateType>');
+      expect(parsedStrict.djiCompliance.compliant).toBe(true);
+      expect(parsedStrict.djiCompliance.score).toBe(100);
+      expect(parsedStrict.djiCompliance.checkedRules).toBe(19);
+
+      const valStrict = (await (
+        await fetch(`${baseUrl}/api/kmz/validate?strictTemplate=true`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/vnd.google-earth.kmz' },
+          body: strictKmzBytes,
+        })
+      ).json()) as {
+        valid: boolean;
+        djiCompliance: { compliant: boolean; score: number; passedRules: number; checkedRules: number };
+      };
+      expect(valStrict.valid).toBe(true);
+      expect(valStrict.djiCompliance).toMatchObject({
+        compliant: true,
+        score: 100,
+        passedRules: 19,
+        checkedRules: 19,
+      });
+    }
+
+    // 3. Generic drone (0/0/0) fails strict DJI DRONE_PAYLOAD_PAIRING via JSON strictTemplate: true
+    const genericMission = createDefaultMission('mapping2d', { lng: 113.9435, lat: 22.5328 }, 'generic');
+    const genericKmz = compileMissionToKmz(genericMission, { djiStrictMode: true }).kmzBytes;
+    const genericVal = (await (
+      await fetch(`${baseUrl}/api/kmz/validate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kmzBase64: Buffer.from(genericKmz).toString('base64'),
+          strictTemplate: true,
+        }),
+      })
+    ).json()) as {
+      valid: boolean;
+      djiCompliance: { compliant: boolean; issues: Array<{ ruleId: string }> };
+    };
+    expect(genericVal.valid).toBe(false);
+    expect(genericVal.djiCompliance.compliant).toBe(false);
+    expect(genericVal.djiCompliance.issues.some((i) => i.ruleId === 'DRONE_PAYLOAD_PAIRING')).toBe(
+      true,
+    );
+
+    // 4. Preserves v1.1.0 actionTriggers & useFocalFactor through mission persistence + KMZ export
+    const trigMission = makeSampleMission({
+      id: 'trig-persist-1',
+      actionTriggers: [
+        {
+          startIndex: 0,
+          endIndex: 1,
+          triggerType: 'multipleDistance',
+          triggerParam: 15,
+          action: { id: 'act-trig-1', type: 'takePhoto' },
+        },
+      ],
+    });
+    const savedTrig = (await (
+      await fetch(`${baseUrl}/api/missions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(trigMission),
+      })
+    ).json()) as Mission;
+    expect(savedTrig.actionTriggers?.length).toBe(1);
+    const trigKmz = new Uint8Array(
+      await (await fetch(`${baseUrl}/api/missions/trig-persist-1/kmz?djiStrict=true`)).arrayBuffer(),
+    );
+    const trigParsed = (await (
+      await fetch(`${baseUrl}/api/kmz/parse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/vnd.google-earth.kmz' },
+        body: trigKmz,
+      })
+    ).json()) as { waylinesWpml: string };
+    expect(trigParsed.waylinesWpml).toContain('multipleDistance');
+
+    // 5. S11-02: Zero-span actionTriggers (startIndex === endIndex) must be rejected with 400
+    const zeroSpanRes = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(
+        makeSampleMission({
+          id: 'trig-zero-span-1',
+          actionTriggers: [
+            {
+              startIndex: 1,
+              endIndex: 1,
+              triggerType: 'multipleDistance',
+              triggerParam: 5,
+              action: { id: 'act-zero', type: 'takePhoto' },
+            },
+          ],
+        }),
+      ),
+    });
+    expect(zeroSpanRes.status).toBe(400);
+    const zeroSpanBody = (await zeroSpanRes.json()) as { error: { code: string } };
+    expect(zeroSpanBody.error.code).toBe('INVALID_ACTION_TRIGGER');
   });
 });
 

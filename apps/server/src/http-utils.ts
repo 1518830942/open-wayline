@@ -52,7 +52,7 @@ export function applyCorsHeaders(
   );
   res.setHeader(
     'Access-Control-Expose-Headers',
-    'Content-Disposition, X-OpenWayline-Waypoints, X-OpenWayline-Safety-Passed',
+    'Content-Disposition, X-OpenWayline-Waypoints, X-OpenWayline-Safety-Passed, X-OpenWayline-Dji-Compliant, X-OpenWayline-Dji-Score',
   );
 }
 

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DRONE_CATALOG,
   compileMissionToKmz,
+  type DjiComplianceIssue,
   type MissionType,
   type SafetyDomain,
   type SafetyIssue,
@@ -14,8 +16,18 @@ import {
 } from '../cesium/demoCampus';
 import { CAMPUS_SAMPLE_PRESETS, createCampusPresetMission } from '../data/sampleMissions';
 import { createDroneSvgDataUrl, createWaypointBadgeDataUrl } from '../cesium/droneVisual';
-import { resolveBridgeAllowedParentOrigins } from '../bridge/sdkBridge';
-import { localizeSafetyIssue } from '../i18n/safetyI18n';
+import {
+  resolveBridgeAllowedParentOrigins,
+  resolveBridgeExportStrictMode,
+} from '../bridge/sdkBridge';
+import {
+  compileCurrentMission,
+  compileKmzSnapshot,
+  djiCompliance,
+  djiStrictMode,
+  importKmzBytes,
+} from '../store/studioStore';
+import { localizeDjiComplianceIssue, localizeSafetyIssue } from '../i18n/safetyI18n';
 import {
   getAllowedGizmoAxesForMission,
   getWaypointVisualAlt,
@@ -57,6 +69,13 @@ describe('OpenWayline Web Studio helpers & hardening', () => {
       expect(res.kmzBytes.byteLength).toBeGreaterThan(100);
       expect(res.templateKml).toContain('http://www.dji.com/wpmz/1.0.6');
       expect(res.waylinesWpml).toContain('waylineId');
+
+      const strictRes = compileMissionToKmz(mission, { djiStrictMode: true });
+      expect(
+        strictRes.djiCompliance.compliant,
+        `Preset ${type} failed strict DJI compliance: ${JSON.stringify(strictRes.djiCompliance.issues)}`,
+      ).toBe(true);
+      expect(strictRes.djiCompliance.score).toBe(100);
     }
   });
 
@@ -159,5 +178,59 @@ describe('OpenWayline Web Studio helpers & hardening', () => {
     expect(getAllowedGizmoAxesForMission('mapping3d')).toEqual(['up']);
     expect(getAllowedGizmoAxesForMission('facade')).toEqual([]);
     expect(getAllowedGizmoAxesForMission('surfaceInspect')).toEqual([]);
+  });
+
+  it('exposes all 17 verified drones, continuous multipleTiming mode, and localized DJI compliance diagnostics', () => {
+    expect(DRONE_CATALOG.length).toBeGreaterThanOrEqual(17);
+    const m3ta = DRONE_CATALOG.find((d) => d.id === 'm3ta');
+    expect(m3ta?.payloadEnumValue).toBe(129);
+    const dockIds = DRONE_CATALOG.filter((d) => d.isDockAircraft).map((d) => d.id);
+    expect(dockIds).toEqual(expect.arrayContaining(['m3d', 'm3td', 'm4d', 'm4td']));
+
+    // Area 2D switching from distance -> time emits multipleTiming
+    const areaMission = createCampusPresetMission('mapping2d');
+    areaMission.areaParams!.shootMode = 'time';
+    const timeRes = compileMissionToKmz(areaMission, { djiStrictMode: true });
+    expect(timeRes.waylinesWpml).toContain('multipleTiming');
+    expect(timeRes.templateKml).not.toContain('<ExtendedData>');
+    expect(timeRes.djiCompliance.compliant).toBe(true);
+    expect(timeRes.djiCompliance.score).toBe(100);
+
+    // Localizes DJI compliance issues cleanly in 中文 mode
+    const issue: DjiComplianceIssue = {
+      ruleId: 'DRONE_PAYLOAD_PAIRING',
+      severity: 'error',
+      message: 'Unrecognized drone/payload enum pairing',
+      file: 'template.kml',
+      actualValue: '0/0/0',
+    };
+    const zh = localizeDjiComplianceIssue(issue, 'zh');
+    expect(/[\u4e00-\u9fa5]/.test(zh.ruleLabel)).toBe(true);
+    expect(/[\u4e00-\u9fa5]/.test(zh.message)).toBe(true);
+
+    // W11-02: Omitted exportKmz({}) returns undefined (inherits UI toggle); explicit booleans override
+    expect(resolveBridgeExportStrictMode({})).toBeUndefined();
+    expect(resolveBridgeExportStrictMode(undefined)).toBeUndefined();
+    expect(resolveBridgeExportStrictMode({ djiStrictMode: true })).toBe(true);
+    expect(resolveBridgeExportStrictMode({ djiStrictMode: false })).toBe(false);
+  });
+
+  it('recomputes djiCompliance on importKmzBytes so stale reports never persist (W11-01)', async () => {
+    djiStrictMode.value = true;
+    await compileCurrentMission();
+    expect(djiCompliance.value?.compliant).toBe(true);
+    expect(djiCompliance.value?.score).toBe(100);
+
+    // Import a non-DJI generic KMZ under strict mode -> compliance MUST flip to false (95/100)
+    const genericKmz = compileMissionToKmz(createCampusPresetMission('waypoint', 'generic'), {
+      djiStrictMode: true,
+    }).kmzBytes;
+    await importKmzBytes(genericKmz);
+    expect(djiCompliance.value?.compliant).toBe(false);
+    expect(djiCompliance.value?.score).toBeLessThan(100);
+
+    const snap = await compileKmzSnapshot();
+    expect(snap.djiCompliance.compliant).toBe(false);
+    djiStrictMode.value = false;
   });
 });

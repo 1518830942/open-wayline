@@ -9,17 +9,14 @@ import { setLocale } from '../i18n';
 import { createCampusPresetMission } from '../data/sampleMissions';
 import {
   applyTheme,
-  compileCurrentMission,
+  compileKmzSnapshot,
   importKmzBytes,
-  kmzBytes,
   load3DTilesUrl,
   loadMissionIntoEditor,
   mission,
   setBasemap,
   setBridgeObserver,
   setNoFlyZones,
-  templateKml,
-  waylinesWpml,
 } from '../store/studioStore';
 
 const VALID_MISSION_TYPES = new Set<MissionType>([
@@ -128,6 +125,21 @@ export function resolveBridgeAllowedParentOrigins(options: {
   return Array.from(new Set(origins));
 }
 
+/**
+ * Extracts an explicit boolean `djiStrictMode` override from an SDK `exportKmz` payload.
+ * Returns `undefined` when omitted (e.g. `{}`) so the editor inherits the active UI toggle.
+ */
+export function resolveBridgeExportStrictMode(payload: unknown): boolean | undefined {
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    typeof (payload as { djiStrictMode?: unknown }).djiStrictMode === 'boolean'
+  ) {
+    return (payload as { djiStrictMode: boolean }).djiStrictMode;
+  }
+  return undefined;
+}
+
 let activeBridge: ChildBridgeHandle | null = null;
 
 /**
@@ -178,18 +190,18 @@ export function initSdkBridge(): ChildBridgeHandle | null {
             warnings: res.warnings,
           };
         },
-        exportKmz: async () => {
-          await compileCurrentMission();
-          const bytes = kmzBytes.value ?? new Uint8Array();
-          const safeName = (mission.value.name || 'openwayline-mission')
-            .replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]+/g, '_')
-            .slice(0, 64);
+        exportKmz: async (payload) => {
+          const strict = resolveBridgeExportStrictMode(payload);
+          const result = await compileKmzSnapshot(
+            strict !== undefined ? { djiStrictMode: strict } : undefined,
+          );
           return {
-            kmzBytes: bytes,
-            fileName: `${safeName}.kmz`,
-            sizeBytes: bytes.byteLength,
-            templateKml: templateKml.value,
-            waylinesWpml: waylinesWpml.value,
+            kmzBytes: result.kmzBytes,
+            fileName: result.fileName,
+            sizeBytes: result.kmzBytes.byteLength,
+            templateKml: result.templateKml,
+            waylinesWpml: result.waylinesWpml,
+            djiCompliance: result.djiCompliance,
           };
         },
         setTheme: ({ theme: nextTheme }) => {

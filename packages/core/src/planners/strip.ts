@@ -10,9 +10,11 @@ import type {
   DroneProfile,
   GeoPoint3D,
   Mission,
+  SegmentActionTrigger,
   StripMappingParams,
   WaylineSegment,
   Waypoint,
+  WaypointAction,
 } from '../types.js';
 import {
   MAX_PLANNED_WAYPOINTS,
@@ -24,9 +26,6 @@ import type { PlannerOutput } from './waypoint.js';
 
 const MAX_STRIP_BLOCKS = 500;
 
-/**
- * Splits a 2D ENU polyline into sub-polylines of length at most `cuttingDistanceM`.
- */
 function splitPolylineEnu(
   pts: Point2D[],
   cuttingDistanceM: number,
@@ -77,9 +76,6 @@ function splitPolylineEnu(
   return { blocks, truncated };
 }
 
-/**
- * Offsets an open polyline laterally by `offsetM` (positive = right of travel, negative = left).
- */
 function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
   if (pts.length < 2 || Math.abs(offsetM) < 1e-6) {
     return pts.map((p) => ({ ...p }));
@@ -147,14 +143,18 @@ export function planStripMission(
   const polyline = filterValidGeoPoints(params?.polyline, 'strip polyline', warnings);
   if (!params || polyline.length < 2) {
     warnings.push('Corridor strip mission requires a valid polyline with at least 2 vertices.');
-    return { waypoints: [], segments: [], warnings };
+    return { waypoints: [], segments: [], actionTriggers: [], warnings };
   }
 
   const altitudeM = Math.max(
     5,
     Number.isFinite(params.altitudeM) && params.altitudeM > 0
       ? params.altitudeM
-      : (mission.config.globalAltitudeM || 80),
+      : mission.config.globalAltitudeM || 80,
+  );
+  const frontOverlap = Math.min(
+    95,
+    Math.max(10, Number.isFinite(params.frontOverlapPct) ? params.frontOverlapPct : 80),
   );
   const sideOverlap = Math.min(
     95,
@@ -162,9 +162,16 @@ export function planStripMission(
   );
   const footprint = computeCameraFootprintSize(altitudeM, drone.camera);
   const trackSpacingM = Math.max(3, footprint.widthM * (1 - sideOverlap / 100));
+  const photoSpacingM = Math.max(2, footprint.heightM * (1 - frontOverlap / 100));
 
-  const leftExtend = Math.max(0, Math.min(2000, Number.isFinite(params.leftExtendM) ? params.leftExtendM : 0));
-  const rightExtend = Math.max(0, Math.min(2000, Number.isFinite(params.rightExtendM) ? params.rightExtendM : 0));
+  const leftExtend = Math.max(
+    0,
+    Math.min(2000, Number.isFinite(params.leftExtendM) ? params.leftExtendM : 0),
+  );
+  const rightExtend = Math.max(
+    0,
+    Math.min(2000, Number.isFinite(params.rightExtendM) ? params.rightExtendM : 0),
+  );
 
   let cuttingDistanceM = Number.isFinite(params.cuttingDistanceM)
     ? Math.max(0, params.cuttingDistanceM)
@@ -208,6 +215,7 @@ export function planStripMission(
 
   const waypoints: Waypoint[] = [];
   const segments: WaylineSegment[] = [];
+  const allTriggers: SegmentActionTrigger[] = [];
   const speedMs = sanitizePositiveSpeed(
     mission.config.globalSpeedMs,
     drone.flight.defaultSpeedMs,
@@ -215,11 +223,17 @@ export function planStripMission(
     warnings,
     'strip flight speed',
   );
+  const gimbalPitchDeg = Number.isFinite(params.gimbalPitchDeg)
+    ? params.gimbalPitchDeg
+    : -90;
+  const continuousCapture = !params.hoverAtWaypoints;
+  const lensFormat = drone.camera.defaultImageFormat ?? 'wide';
   let truncated = blocksTruncated;
 
   for (let bIdx = 0; bIdx < blocks.length && !truncated; bIdx++) {
     const block = blocks[bIdx];
     const segStartIdx = waypoints.length;
+    const blockTriggers: SegmentActionTrigger[] = [];
     let forward = true;
 
     for (let oIdx = 0; oIdx < uniqueOffsets.length && !truncated; oIdx++) {
@@ -229,6 +243,8 @@ export function planStripMission(
         shifted = [...shifted].reverse();
       }
       forward = !forward;
+
+      const trackStartIdx = waypoints.length;
 
       for (let i = 0; i < shifted.length; i++) {
         if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
@@ -241,14 +257,36 @@ export function planStripMission(
         const prevPt = shifted[i - 1];
         let headingDeg = 0;
         if (nextPt) {
-          const nextGeo = enuToWgs84({ east: nextPt.east, north: nextPt.north, up: 0 }, origin);
+          const nextGeo = enuToWgs84(
+            { east: nextPt.east, north: nextPt.north, up: 0 },
+            origin,
+          );
           headingDeg = bearingDeg(geo, nextGeo);
         } else if (prevPt) {
-          const prevGeo = enuToWgs84({ east: prevPt.east, north: prevPt.north, up: 0 }, origin);
+          const prevGeo = enuToWgs84(
+            { east: prevPt.east, north: prevPt.north, up: 0 },
+            origin,
+          );
           headingDeg = bearingDeg(prevGeo, geo);
         }
 
         const idx = waypoints.length;
+        const actions: WaypointAction[] = [];
+        if (oIdx === 0 && i === 0) {
+          actions.push({
+            id: `act_strip_gimbal_b${bIdx}`,
+            type: 'gimbalRotate',
+            gimbalPitchDeg,
+          });
+        }
+        if (!continuousCapture) {
+          actions.push({
+            id: `act_strip_${idx}`,
+            type: 'takePhoto',
+            payloadLensIndex: lensFormat,
+          });
+        }
+
         waypoints.push({
           id: `strip_b${bIdx}_l${oIdx}_w${idx}`,
           index: idx,
@@ -259,13 +297,42 @@ export function planStripMission(
           useGlobalSpeed: true,
           headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),
           headingMode: 'followWayline',
-          gimbalPitchDeg: Number.isFinite(params.gimbalPitchDeg) ? params.gimbalPitchDeg : -90,
-          turnMode: 'coordinateTurn',
+          gimbalPitchDeg,
+          turnMode: params.hoverAtWaypoints
+            ? 'toPointAndStopWithDiscontinuityCurvature'
+            : 'coordinateTurn',
           useStraightLine: true,
-          actions: [{ id: `act_strip_${idx}`, type: 'takePhoto' }],
+          actions,
           passIndex: bIdx,
           label: `Strip Block ${bIdx + 1} Track ${oIdx + 1}`,
         });
+      }
+
+      const trackEndIdx = waypoints.length - 1;
+      if (continuousCapture && trackEndIdx > trackStartIdx) {
+        const isTiming = params.shootMode === 'time';
+        const triggerParam = isTiming
+          ? Number(
+              Math.max(
+                drone.camera.minShutterIntervalSec,
+                photoSpacingM / Math.max(1, speedMs),
+              ).toFixed(2),
+            )
+          : Number(Math.max(1, photoSpacingM).toFixed(2));
+        const trig: SegmentActionTrigger = {
+          startIndex: trackStartIdx,
+          endIndex: trackEndIdx,
+          triggerType: isTiming ? 'multipleTiming' : 'multipleDistance',
+          triggerParam,
+          action: {
+            id: `trig_strip_b${bIdx}_l${oIdx}`,
+            type: 'takePhoto',
+            payloadLensIndex: lensFormat,
+          },
+          passIndex: bIdx,
+        };
+        blockTriggers.push(trig);
+        allTriggers.push(trig);
       }
     }
 
@@ -275,6 +342,7 @@ export function planStripMission(
         endIndex: waypoints.length - 1,
         label: `Corridor Segment ${bIdx + 1}`,
         passIndex: bIdx,
+        actionTriggers: blockTriggers.length > 0 ? blockTriggers : undefined,
       });
     }
   }
@@ -285,5 +353,5 @@ export function planStripMission(
     );
   }
 
-  return { waypoints, segments, warnings };
+  return { waypoints, segments, actionTriggers: allTriggers, warnings };
 }

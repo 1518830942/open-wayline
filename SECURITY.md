@@ -6,8 +6,8 @@ OpenWayline follows [Semantic Versioning](https://semver.org/). Security fixes a
 
 | Version | Supported |
 | :--- | :---: |
-| `1.0.x` | Yes |
-| `< 1.0.0` | No |
+| `1.1.x` | Yes |
+| `< 1.1.0` | No |
 
 ---
 
@@ -35,7 +35,7 @@ Please include as much of the following information as possible so maintainers c
 
 We particularly welcome security reports covering:
 
-1. **Archive & Raster Parsing (`@open-wayline/core`)**: Streaming ZIP decompression with strict compressed/uncompressed size, entry-count, zip-bomb ratio, and path-traversal limits, XML validation for `template.kml` / `waylines.wpml`, and bounded GeoTIFF pixel allocation and DataView checks.
+1. **Archive & Raster Parsing (`@open-wayline/core`)**: Streaming ZIP decompression with strict compressed/uncompressed size, entry-count, zip-bomb ratio, and path-traversal limits, XML validation (including custom `<!ENTITY>` protection) for `template.kml` / `waylines.wpml`, independent 18+1-rule WPML hardware compliance linting (`validateDjiWpmlCompliance`), and bounded GeoTIFF pixel allocation and DataView checks.
 2. **Cross-Origin Iframe Bridge (`@open-wayline/sdk` & `apps/web`)**: Strict `targetOrigin` / `parentOrigin` allowlist verification, `event.source` checking, `javascript:`/wildcard/opaque origin rejection, and defensive `postMessage` envelope validation.
 3. **Optional REST Server (`@open-wayline/server`)**: Request body size enforcement (both `Content-Length` pre-check and chunked streaming), route parameter validation, field-allowlist JSON sanitization against prototype pollution, keyed write/delete serialization, multipart upload handling, CORS headers, and S3 bucket/key validation & SigV4 signing.
 4. **Pre-Flight Safety Validator (`@open-wayline/core`)**: Full-segment DEM terrain clearance scanning, 3D NFZ segment-polygon altitude interval intersection, altitude/speed/coordinate bounds, gimbal mechanical limits, and shutter motion-blur validation.

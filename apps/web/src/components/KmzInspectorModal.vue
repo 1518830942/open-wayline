@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { messages } from '../i18n';
+import { locale, messages } from '../i18n';
+import { localizeDjiComplianceIssue } from '../i18n/safetyI18n';
 import {
+  djiCompliance,
+  djiStrictMode,
   exportCurrentKmz,
   importKmzFile,
   kmzBytes,
   kmzModalOpen,
+  setDjiStrictMode,
   templateKml,
   waylinesWpml,
 } from '../store/studioStore';
@@ -31,6 +35,24 @@ const activeXml = computed(() =>
 const sizeKb = computed(() => {
   const bytes = kmzBytes.value?.byteLength ?? 0;
   return `${(bytes / 1024).toFixed(2)} KB`;
+});
+
+const complianceSummaryText = computed(() => {
+  const rep = djiCompliance.value;
+  if (!rep) return '';
+  return messages.value.kmz.complianceChecks
+    .replace('{passed}', String(rep.passedRules))
+    .replace('{total}', String(rep.checkedRules))
+    .replace('{score}', String(rep.score));
+});
+
+const localizedComplianceIssues = computed(() => {
+  const issues = djiCompliance.value?.issues ?? [];
+  return issues.map((issue, idx) => ({
+    key: `${issue.ruleId}-${issue.waypointIndex ?? 'all'}-${idx}`,
+    raw: issue,
+    text: localizeDjiComplianceIssue(issue, locale.value),
+  }));
 });
 
 const previewMeta = computed(() => {
@@ -141,6 +163,67 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
         </button>
       </header>
 
+      <!-- Strict DJI Export Bar + Live Hardware Compliance Linter -->
+      <div class="compliance-panel" data-testid="dji-compliance-panel">
+        <div class="strict-row">
+          <div class="strict-copy">
+            <span class="strict-label">{{ messages.kmz.strictModeLabel }}</span>
+            <span class="strict-hint">{{ messages.kmz.strictModeHint }}</span>
+          </div>
+          <button
+            type="button"
+            class="switch"
+            role="switch"
+            :aria-checked="djiStrictMode"
+            :aria-label="messages.kmz.strictModeLabel"
+            data-testid="toggle-dji-strict-mode"
+            @click="setDjiStrictMode(!djiStrictMode)"
+          />
+        </div>
+
+        <div v-if="djiCompliance" class="compliance-status-row">
+          <div class="compliance-left">
+            <span
+              class="badge"
+              :class="djiCompliance.compliant ? 'badge-pass' : 'badge-error'"
+              data-testid="dji-compliance-badge"
+            >
+              <AppIcon :name="djiCompliance.compliant ? 'shield' : 'alert'" :size="12" />
+              {{
+                djiCompliance.compliant
+                  ? messages.kmz.compliancePass
+                  : messages.kmz.complianceFail
+              }}
+            </span>
+            <span class="compliance-meta mono" data-testid="dji-compliance-score">
+              {{ complianceSummaryText }}
+            </span>
+          </div>
+          <span v-if="localizedComplianceIssues.length === 0" class="compliance-clean">
+            {{ messages.kmz.complianceAllClean }}
+          </span>
+        </div>
+
+        <div v-if="localizedComplianceIssues.length > 0" class="compliance-issues">
+          <div
+            v-for="item in localizedComplianceIssues"
+            :key="item.key"
+            class="compliance-issue-row"
+            :class="`sev-${item.raw.severity}`"
+            data-testid="dji-compliance-issue"
+          >
+            <span
+              class="badge"
+              :class="item.raw.severity === 'error' ? 'badge-error' : 'badge-warn'"
+            >
+              {{ item.text.ruleLabel }}
+            </span>
+            <span class="issue-loc mono">{{ item.text.locationLabel }}</span>
+            <span class="issue-msg">{{ item.text.message }}</span>
+          </div>
+        </div>
+      </div>
+
       <div class="modal-toolbar">
         <div class="file-tabs">
           <button
@@ -169,7 +252,12 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
             <AppIcon :name="copied ? 'check' : 'copy'" :size="12" />
             {{ copied ? messages.kmz.copied : messages.kmz.copyXml }}
           </button>
-          <button type="button" class="btn btn-sm btn-primary" @click="exportCurrentKmz">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            data-testid="btn-modal-export-kmz"
+            @click="exportCurrentKmz()"
+          >
             <AppIcon name="download" :size="12" />
             {{ messages.kmz.exportBtn }}
           </button>
@@ -234,8 +322,8 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
 }
 
 .modal-card {
-  width: min(920px, 100%);
-  max-height: 88vh;
+  width: min(940px, 100%);
+  max-height: 90vh;
   display: flex;
   flex-direction: column;
   background: var(--bg-modal);
@@ -262,6 +350,103 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
 .modal-sub {
   margin: 2px 0 0 0;
   font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.compliance-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.strict-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.strict-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.strict-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.strict-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.compliance-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.compliance-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.compliance-meta {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.compliance-clean {
+  font-size: 11px;
+  color: var(--success);
+}
+
+.compliance-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.compliance-issue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: 11.5px;
+}
+
+.compliance-issue-row.sev-error {
+  border-color: rgba(239, 68, 68, 0.42);
+}
+
+.compliance-issue-row.sev-warning {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.issue-loc {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.issue-msg {
   color: var(--text-secondary);
 }
 
@@ -316,8 +501,8 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
 
 .xml-viewer {
   flex: 1;
-  min-height: 220px;
-  max-height: 52vh;
+  min-height: 180px;
+  max-height: 44vh;
   margin: 0;
   padding: 12px 14px;
   overflow: auto;

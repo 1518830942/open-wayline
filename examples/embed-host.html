@@ -316,6 +316,11 @@
               <button id="btn-export-kmz" class="primary" data-testid="btn-export-kmz">
                 Export .kmz
               </button>
+              <button id="btn-export-strict-kmz" data-testid="btn-export-strict-kmz">
+                Export Strict DJI .kmz
+              </button>
+            </div>
+            <div class="row">
               <label class="btn" for="input-import-kmz">
                 Import .kmz
                 <input
@@ -659,20 +664,39 @@
           runCommand('loadMission(area)', () => editor.loadMission(createDemoAreaMission())),
         );
 
-        $('btn-export-kmz').addEventListener('click', async () => {
+        async function handleExportKmz(djiStrictMode) {
           let exported = null;
-          const summary = await runCommand('exportKmz', async () => {
-            exported = await editor.exportKmz();
+          const rpcLabel = djiStrictMode ? 'exportKmz(strict)' : 'exportKmz';
+          const summary = await runCommand(rpcLabel, async () => {
+            exported = djiStrictMode
+              ? await editor.exportKmz({ djiStrictMode: true })
+              : await editor.exportKmz();
             lastExport = exported;
+            const c = exported.djiCompliance;
             return {
               fileName: exported.fileName,
               sizeBytes: exported.sizeBytes,
+              djiStrictMode: Boolean(djiStrictMode),
               hasKml: Boolean(exported.templateKml),
               hasWpml: Boolean(exported.waylinesWpml),
+              ...(c
+                ? {
+                    djiCompliance: {
+                      compliant: c.compliant,
+                      score: c.score,
+                      passedRules: c.passedRules,
+                      checkedRules: c.checkedRules,
+                      strictTemplate: c.strictTemplate,
+                    },
+                  }
+                : {}),
             };
           });
           if (summary && exported && exported.kmzBytes) {
-            exportSummary.textContent = `Exported ${exported.fileName} (${exported.sizeBytes} bytes)`;
+            const compNote = exported.djiCompliance
+              ? ` · DJI ${exported.djiCompliance.score}/100 (${exported.djiCompliance.passedRules}/${exported.djiCompliance.checkedRules})`
+              : '';
+            exportSummary.textContent = `Exported ${exported.fileName} (${exported.sizeBytes} bytes${compNote})`;
             const blob = new Blob([exported.kmzBytes], {
               type: 'application/vnd.google-earth.kmz',
             });
@@ -683,7 +707,10 @@
             anchor.click();
             setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
           }
-        });
+        }
+
+        $('btn-export-kmz').addEventListener('click', () => handleExportKmz(false));
+        $('btn-export-strict-kmz').addEventListener('click', () => handleExportKmz(true));
 
         $('input-import-kmz').addEventListener('change', async (e) => {
           const file = e.target.files && e.target.files[0];

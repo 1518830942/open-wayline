@@ -3,7 +3,7 @@ import type { DroneProfile } from './types.js';
 export const DEFAULT_DRONE_ID = 'm3e';
 
 /**
- * Clean-room catalog of publicly documented enterprise drones and payloads.
+ * Clean-room catalog of publicly documented enterprise & dock drones and payloads.
  * WPML enum identifiers follow the public DJI Open WPML 1.0.6 specification;
  * optical and flight specifications follow publicly published hardware datasheets.
  */
@@ -13,6 +13,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Mavic 3 Enterprise (M3E)',
     manufacturer: 'DJI',
     category: 'mapping',
+    isDockAircraft: false,
     droneEnumValue: 77,
     droneSubEnumValue: 0,
     payloadEnumValue: 66,
@@ -29,6 +30,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: false,
       hasLrf: false,
+      defaultImageFormat: 'wide',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -53,6 +55,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Mavic 3 Thermal (M3T)',
     manufacturer: 'DJI',
     category: 'enterprise',
+    isDockAircraft: false,
     droneEnumValue: 77,
     droneSubEnumValue: 1,
     payloadEnumValue: 67,
@@ -69,6 +72,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 1.0,
       hasThermal: true,
       hasLrf: false,
+      defaultImageFormat: 'wide,ir',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -89,13 +93,56 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     },
   },
   {
+    id: 'm3m',
+    name: 'Mavic 3 Multispectral (M3M)',
+    manufacturer: 'DJI',
+    category: 'mapping',
+    isDockAircraft: false,
+    droneEnumValue: 77,
+    droneSubEnumValue: 2,
+    payloadEnumValue: 68,
+    payloadSubEnumValue: 0,
+    payloadPositionIndex: 0,
+    camera: {
+      sensorWidthMm: 17.3,
+      sensorHeightMm: 13.0,
+      focalLengthMm: 12.29,
+      imageWidthPx: 5280,
+      imageHeightPx: 3956,
+      minZoom: 1,
+      maxZoom: 8,
+      minShutterIntervalSec: 0.7,
+      hasThermal: false,
+      hasLrf: false,
+      defaultImageFormat: 'wide',
+    },
+    gimbal: {
+      minPitchDeg: -90,
+      maxPitchDeg: 35,
+      minYawDeg: -20,
+      maxYawDeg: 20,
+      supportsFreeYaw: false,
+    },
+    flight: {
+      maxHorizontalSpeedMs: 15,
+      defaultSpeedMs: 8,
+      maxAscentSpeedMs: 6,
+      maxDescentSpeedMs: 6,
+      maxFlightTimeMin: 43,
+      maxServiceCeilingM: 6000,
+      usableBatteryRatio: 0.8,
+      rtkSupported: true,
+    },
+  },
+  {
     id: 'm3ta',
     name: 'Mavic 3 Thermal Advanced (M3TA)',
     manufacturer: 'DJI',
     category: 'enterprise',
+    isDockAircraft: false,
     droneEnumValue: 77,
     droneSubEnumValue: 3,
-    payloadEnumValue: 98,
+    payloadEnumValue: 129,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
     camera: {
@@ -109,6 +156,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 1.0,
       hasThermal: true,
       hasLrf: false,
+      defaultImageFormat: 'wide,ir',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -133,6 +181,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 30 (M30)',
     manufacturer: 'DJI',
     category: 'enterprise',
+    isDockAircraft: false,
     droneEnumValue: 67,
     droneSubEnumValue: 0,
     payloadEnumValue: 52,
@@ -149,6 +198,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 1.0,
       hasThermal: false,
       hasLrf: true,
+      defaultImageFormat: 'wide,zoom',
     },
     gimbal: {
       minPitchDeg: -120,
@@ -173,6 +223,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 30T (M30T)',
     manufacturer: 'DJI',
     category: 'enterprise',
+    isDockAircraft: false,
     droneEnumValue: 67,
     droneSubEnumValue: 1,
     payloadEnumValue: 53,
@@ -189,6 +240,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 1.0,
       hasThermal: true,
       hasLrf: true,
+      defaultImageFormat: 'wide,zoom,ir',
     },
     gimbal: {
       minPitchDeg: -120,
@@ -213,6 +265,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 3D (Dock 2)',
     manufacturer: 'DJI',
     category: 'dock',
+    isDockAircraft: true,
     droneEnumValue: 91,
     droneSubEnumValue: 0,
     payloadEnumValue: 80,
@@ -229,6 +282,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: false,
       hasLrf: false,
+      defaultImageFormat: 'wide',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -253,6 +307,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 3TD (Dock 2)',
     manufacturer: 'DJI',
     category: 'dock',
+    isDockAircraft: true,
     droneEnumValue: 91,
     droneSubEnumValue: 1,
     payloadEnumValue: 81,
@@ -269,6 +324,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 1.0,
       hasThermal: true,
       hasLrf: false,
+      defaultImageFormat: 'wide,ir',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -293,6 +349,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 4E (M4E)',
     manufacturer: 'DJI',
     category: 'mapping',
+    isDockAircraft: false,
     droneEnumValue: 99,
     droneSubEnumValue: 0,
     payloadEnumValue: 88,
@@ -309,6 +366,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.5,
       hasThermal: false,
       hasLrf: true,
+      defaultImageFormat: 'wide',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -333,6 +391,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 4T (M4T)',
     manufacturer: 'DJI',
     category: 'enterprise',
+    isDockAircraft: false,
     droneEnumValue: 99,
     droneSubEnumValue: 1,
     payloadEnumValue: 89,
@@ -349,6 +408,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: true,
       hasLrf: true,
+      defaultImageFormat: 'wide,zoom,ir',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -373,6 +433,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 4D (Dock 3)',
     manufacturer: 'DJI',
     category: 'dock',
+    isDockAircraft: true,
     droneEnumValue: 100,
     droneSubEnumValue: 0,
     payloadEnumValue: 98,
@@ -389,6 +450,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.5,
       hasThermal: false,
       hasLrf: true,
+      defaultImageFormat: 'wide',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -413,6 +475,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 4TD (Dock 3)',
     manufacturer: 'DJI',
     category: 'dock',
+    isDockAircraft: true,
     droneEnumValue: 100,
     droneSubEnumValue: 1,
     payloadEnumValue: 99,
@@ -429,6 +492,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: true,
       hasLrf: true,
+      defaultImageFormat: 'wide,zoom,ir',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -453,6 +517,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Matrice 350 RTK + Zenmuse H20',
     manufacturer: 'DJI',
     category: 'enterprise',
+    isDockAircraft: false,
     droneEnumValue: 89,
     droneSubEnumValue: 0,
     payloadEnumValue: 42,
@@ -469,6 +534,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 1.0,
       hasThermal: false,
       hasLrf: true,
+      defaultImageFormat: 'wide,zoom',
     },
     gimbal: {
       minPitchDeg: -120,
@@ -489,10 +555,95 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     },
   },
   {
+    id: 'm350_h20t',
+    name: 'Matrice 350 RTK + Zenmuse H20T',
+    manufacturer: 'DJI',
+    category: 'enterprise',
+    isDockAircraft: false,
+    droneEnumValue: 89,
+    droneSubEnumValue: 0,
+    payloadEnumValue: 43,
+    payloadSubEnumValue: 0,
+    payloadPositionIndex: 0,
+    camera: {
+      sensorWidthMm: 6.17,
+      sensorHeightMm: 4.55,
+      focalLengthMm: 4.5,
+      imageWidthPx: 4056,
+      imageHeightPx: 3040,
+      minZoom: 1,
+      maxZoom: 23,
+      minShutterIntervalSec: 1.0,
+      hasThermal: true,
+      hasLrf: true,
+      defaultImageFormat: 'wide,zoom,ir',
+    },
+    gimbal: {
+      minPitchDeg: -120,
+      maxPitchDeg: 30,
+      minYawDeg: -320,
+      maxYawDeg: 320,
+      supportsFreeYaw: true,
+    },
+    flight: {
+      maxHorizontalSpeedMs: 15,
+      defaultSpeedMs: 10,
+      maxAscentSpeedMs: 6,
+      maxDescentSpeedMs: 5,
+      maxFlightTimeMin: 55,
+      maxServiceCeilingM: 7000,
+      usableBatteryRatio: 0.8,
+      rtkSupported: true,
+    },
+  },
+  {
+    id: 'm350_h30t',
+    name: 'Matrice 350 RTK + Zenmuse H30T',
+    manufacturer: 'DJI',
+    category: 'enterprise',
+    isDockAircraft: false,
+    droneEnumValue: 89,
+    droneSubEnumValue: 0,
+    payloadEnumValue: 83,
+    payloadSubEnumValue: 0,
+    payloadPositionIndex: 0,
+    camera: {
+      sensorWidthMm: 9.6,
+      sensorHeightMm: 7.2,
+      focalLengthMm: 6.7,
+      imageWidthPx: 4032,
+      imageHeightPx: 3024,
+      minZoom: 1,
+      maxZoom: 34,
+      minShutterIntervalSec: 1.0,
+      hasThermal: true,
+      hasLrf: true,
+      defaultImageFormat: 'wide,zoom,ir',
+    },
+    gimbal: {
+      minPitchDeg: -120,
+      maxPitchDeg: 40,
+      minYawDeg: -320,
+      maxYawDeg: 320,
+      supportsFreeYaw: true,
+    },
+    flight: {
+      maxHorizontalSpeedMs: 15,
+      defaultSpeedMs: 10,
+      maxAscentSpeedMs: 6,
+      maxDescentSpeedMs: 5,
+      maxFlightTimeMin: 50,
+      maxServiceCeilingM: 7000,
+      usableBatteryRatio: 0.8,
+      rtkSupported: true,
+    },
+  },
+  {
     id: 'm350_p1',
     name: 'Matrice 350 RTK + Zenmuse P1 (35mm)',
     manufacturer: 'DJI',
     category: 'mapping',
+    isDockAircraft: false,
     droneEnumValue: 89,
     droneSubEnumValue: 0,
     payloadEnumValue: 50,
@@ -509,6 +660,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: false,
       hasLrf: false,
+      defaultImageFormat: 'wide',
     },
     gimbal: {
       minPitchDeg: -130,
@@ -533,6 +685,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     name: 'Generic Open Drone (1" Mapping Camera)',
     manufacturer: 'OpenWayline',
     category: 'generic',
+    isDockAircraft: false,
     droneEnumValue: 0,
     droneSubEnumValue: 0,
     payloadEnumValue: 0,
@@ -549,6 +702,7 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 1.0,
       hasThermal: false,
       hasLrf: false,
+      defaultImageFormat: 'wide',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -603,4 +757,21 @@ export function findDroneByWpmlEnum(
   if (byDrone) return byDrone;
   const byMain = DRONE_CATALOG.find((d) => d.droneEnumValue === droneEnumValue);
   return byMain ?? getDroneProfile('generic');
+}
+
+/**
+ * Checks whether a `(droneEnumValue, droneSubEnumValue, payloadEnumValue)` tuple
+ * matches an official known DJI hardware pairing in the catalog (or open generic `0/0/0`).
+ */
+export function isKnownDronePayloadPairing(
+  droneEnumValue: number,
+  droneSubEnumValue: number,
+  payloadEnumValue: number,
+): boolean {
+  return DRONE_CATALOG.some(
+    (d) =>
+      d.droneEnumValue === droneEnumValue &&
+      d.droneSubEnumValue === droneSubEnumValue &&
+      d.payloadEnumValue === payloadEnumValue,
+  );
 }

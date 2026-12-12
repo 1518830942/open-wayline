@@ -67,15 +67,21 @@ function createInspectionActions(
       fileSuffix: `inspect_${String(index + 1).padStart(3, '0')}`,
     });
   } else {
+    // Hardware-universal inspection sequence accepted by all DJI Pilot 2 / Dock 2 / Dock 3 aircraft
+    actions.push({
+      id: `act_si_yaw_${index}`,
+      type: 'rotateYaw',
+      aircraftHeadingDeg: headingDeg,
+    });
     actions.push({
       id: `act_si_gimbal_${index}`,
       type: 'gimbalRotate',
       gimbalPitchDeg,
-      gimbalYawDeg: headingDeg,
     });
     actions.push({
       id: `act_si_photo_${index}`,
       type: 'takePhoto',
+      payloadLensIndex: drone.camera.defaultImageFormat ?? 'wide',
       fileSuffix: `inspect_${String(index + 1).padStart(3, '0')}`,
     });
   }

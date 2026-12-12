@@ -109,7 +109,9 @@ export function createDefaultMission(
             headingMode: 'followWayline',
             gimbalPitchDeg: -50,
             actions: [
-              { id: 'act_2_0', type: 'orientedShoot', gimbalPitchDeg: -50, gimbalYawDeg: 225, aircraftHeadingDeg: 225 },
+              { id: 'act_2_0', type: 'rotateYaw', aircraftHeadingDeg: 225 },
+              { id: 'act_2_1', type: 'gimbalRotate', gimbalPitchDeg: -50 },
+              { id: 'act_2_2', type: 'takePhoto', fileSuffix: 'wp3' },
             ],
           },
           {
@@ -282,7 +284,7 @@ export function createDefaultMission(
         ...common,
         name: 'Campus Building Envelope Inspection',
         description:
-          'Normal-oriented 3D building envelope inspection compiled to universal WPML waypoint with orientedShoot.',
+          'Normal-oriented 3D building envelope inspection compiled to universal WPML waypoint actions (rotateYaw + gimbalRotate + takePhoto).',
         config: { ...config, globalSpeedMs: 4 },
         surfaceInspectParams: {
           volumes: [
@@ -303,8 +305,8 @@ export function createDefaultMission(
           standoffDistanceM: 15,
           horizontalSpacingM: 14,
           verticalSpacingM: 14,
-          minClearanceM: 8,
-          useOrientedShoot: true,
+          minClearanceM: 12,
+          useOrientedShoot: false,
           zoomRatio: 2,
           hoverTimeSec: 1.5,
         },

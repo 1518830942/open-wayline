@@ -123,6 +123,41 @@ export interface BridgeFlightStats {
   recommendedBatteries?: number;
 }
 
+/**
+ * Matches `@open-wayline/core` `DjiComplianceIssue` structurally.
+ */
+export interface BridgeDjiComplianceIssue {
+  ruleId: string;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+  file?: 'archive' | 'template.kml' | 'waylines.wpml';
+  folderIndex?: number;
+  waypointIndex?: number;
+  actualValue?: number | string;
+  expected?: string;
+}
+
+/**
+ * Matches `@open-wayline/core` `DjiComplianceReport` structurally.
+ */
+export interface BridgeDjiComplianceReport {
+  compliant: boolean;
+  score: number;
+  checkedRules: number;
+  passedRules: number;
+  strictTemplate: boolean;
+  issues: BridgeDjiComplianceIssue[];
+  summary: string;
+}
+
+export interface ExportKmzOptions {
+  /**
+   * When true, strips `<ExtendedData>` from `template.kml` and emits strictly
+   * official WPML 1.0.6 templateTypes for DJI Pilot 2 / FlightHub 2 / Dock 2 / Dock 3.
+   */
+  djiStrictMode?: boolean;
+}
+
 export interface BridgeErrorPayload {
   code: string;
   message: string;
@@ -145,7 +180,9 @@ export interface HostCommandPayloads {
     kmzBytes: KmzBinaryData;
     fileName?: string;
   };
-  exportKmz: Record<string, never>;
+  exportKmz: {
+    djiStrictMode?: boolean;
+  };
   setTheme: {
     theme: EditorTheme;
   };
@@ -189,6 +226,7 @@ export interface HostCommandResults {
     sizeBytes: number;
     templateKml?: string;
     waylinesWpml?: string;
+    djiCompliance?: BridgeDjiComplianceReport;
   };
   setTheme: {
     theme: EditorTheme;

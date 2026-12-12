@@ -78,6 +78,7 @@ export function planPatrolMission(
       spacing,
       spacing,
       MAX_PLANNED_WAYPOINTS,
+      false,
     );
     if (truncated) {
       warnings.push(

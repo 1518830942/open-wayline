@@ -18,6 +18,7 @@ import type {
   ElevationSample,
   FlightStats,
   Mission,
+  SegmentActionTrigger,
   Waypoint,
 } from './types.js';
 
@@ -127,6 +128,7 @@ export function computeFlightStats(
   waypoints: Waypoint[],
   drone: DroneProfile,
   elevationGrid?: ElevationGrid,
+  actionTriggers?: SegmentActionTrigger[],
 ): FlightStats {
   if (waypoints.length === 0) {
     return {
@@ -381,7 +383,50 @@ export function computeFlightStats(
 
   const explicitPhotos = countExplicitPhotoActions(waypoints);
   let photogrammetryPhotos = explicitPhotos;
-  if (
+
+  // Compute exact hardware captures from WPML multipleDistance / multipleTiming triggers (v1.1.0)
+  if (actionTriggers && actionTriggers.length > 0) {
+    let triggerPhotos = 0;
+    for (const trig of actionTriggers) {
+      if (
+        trig.action.type !== 'takePhoto' &&
+        trig.action.type !== 'orientedShoot' &&
+        trig.action.type !== 'accurateShoot' &&
+        trig.action.type !== 'panoShot'
+      ) {
+        continue;
+      }
+      const s = Math.max(0, Math.min(waypoints.length - 1, trig.startIndex));
+      const e = Math.max(s, Math.min(waypoints.length - 1, trig.endIndex));
+      let legDistM = 0;
+      let legDurSec = 0;
+      for (let i = s; i < e; i++) {
+        const a = waypoints[i];
+        const b = waypoints[i + 1];
+        const h =
+          isValidWgs84Coord(a.lng, a.lat) && isValidWgs84Coord(b.lng, b.lat)
+            ? haversineDistanceM(a, b)
+            : 0;
+        const dz =
+          (b.egm96Alt ?? (Number.isFinite(b.alt) ? b.alt : 0)) -
+          (a.egm96Alt ?? (Number.isFinite(a.alt) ? a.alt : 0));
+        const d3 = Math.hypot(h, dz);
+        legDistM += d3;
+        const spd = Math.max(
+          0.5,
+          a.speedMs ?? mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs,
+        );
+        legDurSec += d3 / spd;
+      }
+      const param = Math.max(0.1, trig.triggerParam);
+      if (trig.triggerType === 'multipleDistance') {
+        triggerPhotos += Math.floor(legDistM / param) + 1;
+      } else {
+        triggerPhotos += Math.floor(legDurSec / param) + 1;
+      }
+    }
+    photogrammetryPhotos = explicitPhotos + triggerPhotos;
+  } else if (
     (mission.type === 'mapping2d' || mission.type === 'mapping3d') &&
     mission.areaParams
   ) {

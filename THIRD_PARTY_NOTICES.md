@@ -1,6 +1,6 @@
 # Third-Party Open-Source Notices
 
-OpenWayline (`v1.0.0`) is licensed under the **MIT License** (see [`LICENSE`](./LICENSE)).
+OpenWayline (`v1.1.0`) is licensed under the **MIT License** (see [`LICENSE`](./LICENSE)).
 All third-party packages resolved in `package-lock.json` are permissively licensed open-source software compatible with MIT redistribution. Zero GPL, LGPL, AGPL, source-available, or proprietary packages are included.
 
 ## 1. Dependency License Summary
@@ -71,6 +71,9 @@ Licensed under the MIT License.
 - **`fast-xml-parser`** — Copyright (c) Amit Kumar Gupta — MIT License
 - **`fflate`** — Copyright (c) Arjun Barrett — MIT License
 - **`geotiff`** — Copyright (c) Fabian Schindler — MIT License
+
+### Public-Domain Geodetic Dataset — U.S. NGA / NASA EGM96 15-Arcminute Grid
+- **`packages/core/src/egm96-data.ts`** embeds a quantized, DEFLATE-compressed derivative of the official U.S. National Geospatial-Intelligence Agency (NGA) / NASA EGM96 15-arcminute (`0.25°`) geoid undulation grid (`us_nga_egm96_15.tif`, distributed via OSGeo PROJ-data). U.S. Federal Government work in the Public Domain under **17 U.S.C. § 105**.
 
 ## 5. Complete Runtime Dependency Inventory (74 Entries)
 

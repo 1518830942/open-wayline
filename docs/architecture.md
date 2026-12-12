@@ -13,7 +13,7 @@ OpenWayline is a browser-first, clean-room 3D drone wayline editor, WPML 1.0.6 c
 ```text
 open-wayline/
 ├── packages/
-│   ├── core/          # @open-wayline/core   — Pure TS geodesy, 7 planners, WPML 1.0.6 KMZ compiler/parser, FOV math, 6-domain safety validator
+│   ├── core/          # @open-wayline/core   — Pure TS geodesy, 15' NGA EGM96, 17 profiles, 9 planners, WPML 1.0.6 compiler/parser, 18+1-rule DJI linter, FOV math, 6-domain safety validator
 │   ├── worker/        # @open-wayline/worker — Dedicated Web Worker runtime + Latest-Wins WaylineWorkerClient (with sync Node fallback)
 │   └── sdk/           # @open-wayline/sdk    — Embeddable ESM + UMD (window.OpenWayline) iframe postMessage bridge SDK
 ├── apps/
@@ -48,8 +48,8 @@ flowchart TD
         end
 
         subgraph WorkerThread["Dedicated Web Worker — @open-wayline/worker"]
-            WorkerClient["WaylineWorkerClient (Latest-Wins Cancellation + Transferable ArrayBuffer)"]
-            CoreEngine["@open-wayline/core (Planners + Geodesy/EGM96/GeoTIFF + WPML 1.0.6 Compiler + Safety Validator)"]
+            WorkerClient["WaylineWorkerClient (Burst Coalescing + Latest-Wins + Transferable ArrayBuffer)"]
+            CoreEngine["@open-wayline/core (Planners + 15' EGM96/GeoTIFF + WPML Compiler + 18+1 DJI Linter + Safety)"]
         end
     end
 
@@ -102,11 +102,11 @@ sequenceDiagram
     UI->>Worker: compileMissionToKmz(mission)
     Worker-->>UI: Transferable ArrayBuffer (.kmz) + template.kml + waylines.wpml
     alt Local Browser Export
-        UI->>User: Download standard WPML 1.0.6 .kmz archive
+        UI->>User: Download standard or Strict DJI WPML 1.0.6 .kmz archive
     else Optional Server Sync & Stateless Verification
-        UI->>Server: POST /api/kmz/validate or PUT /api/missions/:id
-        Server->>Server: Parse & verify .kmz via @open-wayline/core
-        Server-->>UI: Authoritative validation summary + stored mission ID
+        UI->>Server: POST /api/kmz/validate?strictTemplate=true or PUT /api/missions/:id
+        Server->>Server: Verify 6-domain safety + 19-rule DJI compliance via @open-wayline/core
+        Server-->>UI: Authoritative validation + djiCompliance score + stored mission ID
     end
 ```
 
@@ -116,16 +116,16 @@ sequenceDiagram
 
 `@open-wayline/core` is organized into pure, deterministic modules with zero runtime dependency on DOM globals or Node-specific I/O:
 
-### 4.1 Drone & Payload Catalog
-A declarative registry of public hardware specifications and WPML integer identifiers (`droneEnumValue`, `droneSubEnumValue`, `payloadEnumValue`, `payloadPositionIndex`). Each profile captures:
-- CMOS sensor physical width/height (`mm`), image resolution (`px`), physical focal length (`mm`), 35mm equivalent focal length, and optical/hybrid zoom bounds.
+### 4.1 Drone & Payload Catalog (17 Verified Profiles)
+A declarative registry of 17 public hardware profiles (including 4 Dock 2 / Dock 3 aircraft flagged with `isDockAircraft`) and verified WPML integer identifiers (`droneEnumValue`, `droneSubEnumValue`, `payloadEnumValue`, `payloadPositionIndex`). Each profile captures:
+- CMOS sensor physical width/height (`mm`), image resolution (`px`), physical focal length (`mm`), optical/hybrid zoom bounds, and default `<wpml:imageFormat>`.
 - Mechanical gimbal pitch and yaw limits (`deg`), minimum shutter interval (`s`), max horizontal/ascent/descent speeds (`m/s`), and nominal hover/cruise endurance (`min`).
-- Mission planners, FOV frustum math, and safety guardrails query the active `DroneProfile` dynamically—avoiding hardcoded per-aircraft conditionals across business logic.
+- Mission planners, FOV frustum math, safety guardrails, and the DJI hardware linter query the active `DroneProfile` dynamically—avoiding hardcoded per-aircraft conditionals across business logic.
 
-### 4.2 Geodesy, EGM96 & GeoTIFF Elevation Engine
+### 4.2 Geodesy, 15-Arcminute NGA EGM96 & GeoTIFF Elevation Engine
 - **Local ENU Tangent Projection**: Converts `(lon, lat, alt)` geodesics to local East-North-Up Cartesian meters centered at a mission reference origin so polygon offsetting, sweep-line clipping, facade planes, and 3D orbits operate in exact Euclidean geometry before projecting back to WGS84.
 - **Distance, Area & Polygon Math**: Great-circle Haversine/Vincenty distances, forward/reverse bearings, signed shoelace area, winding normalization, centroid extraction, and miter-clamped polygon inset/outset buffering.
-- **Embedded EGM96 Geoid Undulation**: Embedded 1°×1° public-domain U.S. NGA EGM96 grid (`181×360`, DEFLATE-compressed ~43 KB, lazy-decoded on first query) with Catmull-Rom bicubic interpolation delivering ~0.35 m global RMS geoid separation (`N`, where `h_WGS84 = H_EGM96 + N`) with zero external data files required.
+- **Embedded 15-Arcminute NGA EGM96 Geoid Undulation**: Embedded `0.25° × 0.25°` (`721 × 1440`) public-domain U.S. NGA / NASA EGM96 grid (`us_nga_egm96_15.tif`, 17 U.S.C. § 105, quantized to `0.02 m` and DEFLATE-compressed ~468 KB, lazy-decoded on first query) with Catmull-Rom bicubic interpolation delivering **`0.0058 m` global RMS** geoid separation (`N`, where `h_WGS84 = H_EGM96 + N`) with zero external data files required.
 - **Client-Side GeoTIFF DEM/DSM Parser**: Uses `geotiff` (MIT) with a direct Float32/Int16 raw TIFF fallback to build an in-memory `ElevationGrid` supporting bilinear ground sampling at any `(lon, lat)`.
 - **5-Mode Altitude Datum Conversion**: Cleanly maps between `relativeToStartPoint`, `EGM96`, `WGS84`, `aboveGroundLevel`, and `realTimeFollowSurface`, plus terrain-following waypoint densification when DEM data is supplied.
 
@@ -151,9 +151,10 @@ flowchart LR
   - Motion-blur safe speed limit $v_{\max} = \frac{d_{\text{front}}}{t_{\text{shutter\_min}}}$
 - **Surface Inspection Universal Compilation**: `surfaceInspect` generates normal-oriented camera viewpoints around a 3D building bounding volume or sampled surface geometry with `orientedShoot` actions and compiles cleanly into standard WPML `waypoint` execution paths so any WPML 1.0.6-compatible aircraft can fly it without proprietary extensions.
 
-### 4.4 Bidirectional WPML 1.0.6 Compiler & Parser
-- Uses `fast-xml-parser` (MIT) and `fflate` (MIT) to compile `Mission` objects into compressed `.kmz` archives (`wpmz/template.kml` + `wpmz/waylines.wpml`) and parse existing `.kmz` archives back into canonical `Mission` objects with warnings reported for unknown or clamped parameters.
-- See [`docs/wpml-spec-coverage.md`](./wpml-spec-coverage.md) for the complete element-by-element wire specification.
+### 4.4 Bidirectional WPML 1.0.6 Compiler, Parser & 18+1-Rule Hardware Linter
+- Uses `fast-xml-parser` (MIT) and streaming `fflate` (MIT) to compile `Mission` objects into compressed `.kmz` archives (`wpmz/template.kml` + `wpmz/waylines.wpml`), enforcing real flight-controller kinematic invariants (`>= 0.6 m` 3D consecutive spacing deduplication, first/last stop turn with `dampingDist=0`, pairwise curved damping `< segLen`, hardware speed clamping, `<wpml:isRisky>0</wpml:isRisky>`, continuous `multipleDistance` / `multipleTiming` capture triggers, and optional `djiStrictMode` stripping `<ExtendedData>`).
+- Includes an independent archive linter `validateDjiWpmlCompliance(kmzBytes, { strictTemplate? })` that verifies raw `.kmz` bytes against 18 (+1 strict template) real-hardware DJI Pilot 2 / Dock 2 / Dock 3 WPML 1.0.6 rules.
+- See [`docs/wpml-spec-coverage.md`](./wpml-spec-coverage.md) for the complete element-by-element wire specification and 19-rule linter table.
 
 ### 4.5 Camera Optical FOV Frustum Math
 Pure trigonometry computing the 4 optical pyramid rays from sensor dimensions, focal length, zoom factor, aircraft heading (`yaw`), and gimbal `pitch`, intersecting them with the local ground plane (or target distance) to output 3D frustum vertices and ground footprint coordinates for Cesium rendering.
@@ -200,4 +201,4 @@ Built with **Vue 3 + TypeScript + Vite + CesiumJS (Apache-2.0)**:
 ## 7. Embeddable SDK & Optional Backend (`packages/sdk` & `apps/server`)
 
 - **`@open-wayline/sdk`**: Publishes both ESM and UMD (`window.OpenWayline`) bundles so any web app (Vue, React, Angular, or server-rendered Java Spring Boot / Go portals) can embed the full 3D workbench inside an origin-verified `iframe` with typed methods and event callbacks. See [`docs/sdk-embedding.md`](./sdk-embedding.md).
-- **`@open-wayline/server`**: A zero-external-database Node.js TypeScript service using `@open-wayline/core` for authoritative server-side `.kmz` validation, parsing, mission CRUD, NFZ storage, and 3D model catalog metadata. Ships with a local JSON/file `StorageAdapter` (`.openwayline-data/`) for instant local startup, a pluggable `StorageAdapter` interface (including an S3-compatible presigned URL adapter pattern), and an **OpenAPI 3.1** specification (`apps/server/openapi.yaml`) so enterprise Java/Go teams can implement the identical HTTP contract on their existing infrastructure.
+- **`@open-wayline/server`**: A zero-external-database Node.js TypeScript service using `@open-wayline/core` for authoritative server-side `.kmz` safety + DJI hardware compliance validation (`POST /api/kmz/validate?strictTemplate=true`), strict DJI `.kmz` compilation (`GET /api/missions/:id/kmz?djiStrict=true` with `X-OpenWayline-Dji-Compliant` & `X-OpenWayline-Dji-Score` headers), mission CRUD, NFZ storage, and 3D model catalog metadata. Ships with a local JSON/file `StorageAdapter` (`.openwayline-data/`) for instant local startup, a keyed per-ID write/delete concurrency mutex, an AWS SigV4 S3-compatible presigned URL adapter, and an **OpenAPI 3.1** specification (`apps/server/openapi.yaml`) so enterprise Java/Go teams can implement the identical HTTP contract on their existing infrastructure.

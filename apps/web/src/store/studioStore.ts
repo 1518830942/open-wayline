@@ -9,6 +9,7 @@ import {
   bearingDeg,
   type CameraFrustum,
   type CompiledWayline,
+  type DjiComplianceReport,
   type DroneProfile,
   type ElevationGrid,
   type GeoPoint2D,
@@ -187,6 +188,8 @@ export const compiled = shallowRef<CompiledWayline | null>(null);
 export const templateKml = ref<string>('');
 export const waylinesWpml = ref<string>('');
 export const kmzBytes = shallowRef<Uint8Array | null>(null);
+export const djiStrictMode = ref<boolean>(false);
+export const djiCompliance = shallowRef<DjiComplianceReport | null>(null);
 export const isCompiling = ref<boolean>(false);
 
 export const selectedWaypointIndex = ref<number | null>(0);
@@ -276,7 +279,7 @@ export const activeFrustum = computed<CameraFrustum | null>(() => {
 export function pushToast(kind: ToastMessage['kind'], text: string, ttlMs = 3600): void {
   const id = `t_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
   toasts.value = [...toasts.value.slice(-3), { id, kind, text }];
-  window.setTimeout(() => {
+  globalThis.setTimeout(() => {
     toasts.value = toasts.value.filter((t) => t.id !== id);
   }, ttlMs);
 }
@@ -453,6 +456,7 @@ export async function compileCurrentMission(): Promise<void> {
     const result = await workerClient.compileKmz(snapshot, {
       elevationGrid: rawDem,
       noFlyZones: snapshot.noFlyZones,
+      djiStrictMode: djiStrictMode.value,
     });
     if (gen !== compileGeneration) return;
 
@@ -460,6 +464,7 @@ export async function compileCurrentMission(): Promise<void> {
     templateKml.value = result.templateKml;
     waylinesWpml.value = result.waylinesWpml;
     kmzBytes.value = result.kmzBytes;
+    djiCompliance.value = result.djiCompliance;
 
     const wpCount = result.compiled.waypoints.length;
     if (wpCount === 0) {
@@ -1092,39 +1097,86 @@ export function targetAllCampusVolumes(): void {
 }
 
 // ---- KMZ Export & Import Round-Trip ----
-export async function exportCurrentKmz(): Promise<{
+export function setDjiStrictMode(enabled: boolean): void {
+  if (djiStrictMode.value === enabled) return;
+  djiStrictMode.value = enabled;
+  scheduleCompile(true);
+}
+
+export async function compileKmzSnapshot(options?: {
+  djiStrictMode?: boolean;
+}): Promise<{
   kmzBytes: Uint8Array;
   fileName: string;
   templateKml: string;
   waylinesWpml: string;
+  djiCompliance: DjiComplianceReport;
 }> {
-  if (!kmzBytes.value) {
-    await compileCurrentMission();
-  }
-  const bytes = kmzBytes.value ?? new Uint8Array();
+  const strict = options?.djiStrictMode ?? djiStrictMode.value;
   const safeName = (mission.value.name || 'openwayline-mission')
     .replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]+/g, '_')
     .slice(0, 64);
   const fileName = `${safeName}.kmz`;
 
-  const blob = new Blob([new Uint8Array(bytes)], { type: 'application/vnd.google-earth.kmz' });
+  // Reuse already-compiled bytes when strict mode matches and artifacts are ready
+  if (strict === djiStrictMode.value && kmzBytes.value && djiCompliance.value) {
+    return {
+      kmzBytes: kmzBytes.value,
+      fileName,
+      templateKml: templateKml.value,
+      waylinesWpml: waylinesWpml.value,
+      djiCompliance: djiCompliance.value,
+    };
+  }
+
+  const snapshot: Mission = cloneJson(mission.value);
+  snapshot.noFlyZones = cloneJson(nfzs.value);
+  const rawDem = elevationGrid.value ? toRaw(elevationGrid.value) : undefined;
+  const result = await workerClient.compileKmz(
+    snapshot,
+    {
+      elevationGrid: rawDem,
+      noFlyZones: snapshot.noFlyZones,
+      djiStrictMode: strict,
+    },
+    { channel: null },
+  );
+
+  return {
+    kmzBytes: result.kmzBytes,
+    fileName,
+    templateKml: result.templateKml,
+    waylinesWpml: result.waylinesWpml,
+    djiCompliance: result.djiCompliance,
+  };
+}
+
+export async function exportCurrentKmz(options?: {
+  djiStrictMode?: boolean;
+}): Promise<{
+  kmzBytes: Uint8Array;
+  fileName: string;
+  templateKml: string;
+  waylinesWpml: string;
+  djiCompliance: DjiComplianceReport;
+}> {
+  const result = await compileKmzSnapshot(options);
+
+  const blob = new Blob([new Uint8Array(result.kmzBytes)], {
+    type: 'application/vnd.google-earth.kmz',
+  });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = fileName;
+  a.download = result.fileName;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
 
-  bridgeObserver?.onSaveRequested?.(mission.value, bytes);
-  pushToast('success', `${messages.value.toast.kmzExported} (${fileName})`);
-  return {
-    kmzBytes: bytes,
-    fileName,
-    templateKml: templateKml.value,
-    waylinesWpml: waylinesWpml.value,
-  };
+  bridgeObserver?.onSaveRequested?.(mission.value, result.kmzBytes);
+  pushToast('success', `${messages.value.toast.kmzExported} (${result.fileName})`);
+  return result;
 }
 
 export async function importKmzBytes(bytes: Uint8Array | ArrayBuffer): Promise<{
@@ -1132,15 +1184,20 @@ export async function importKmzBytes(bytes: Uint8Array | ArrayBuffer): Promise<{
   warnings: string[];
 }> {
   try {
-    const parsed = await workerClient.parseKmz(bytes);
+    const rawBytes =
+      bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes.slice(0));
+    const parsed = await workerClient.parseKmz(rawBytes);
+    const compliance = await workerClient.validateDjiCompliance(rawBytes, {
+      strictTemplate: djiStrictMode.value,
+    });
     commitUndoSnapshot();
     parsed.mission.updatedAt = new Date().toISOString();
     mission.value = parsed.mission;
     compiled.value = parsed.compiled;
     templateKml.value = parsed.templateKml;
     waylinesWpml.value = parsed.waylinesWpml;
-    const rawBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     kmzBytes.value = rawBytes;
+    djiCompliance.value = compliance;
     selectedWaypointIndex.value = parsed.compiled.waypoints.length > 0 ? 0 : null;
     await persistCurrentMissionLocally();
     syncSceneVisuals();

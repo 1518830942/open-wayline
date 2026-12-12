@@ -28,8 +28,8 @@ Include the built UMD bundle from `packages/sdk/dist/` (see [`examples/embed-hos
       console.log('Mission updated:', mission.name, stats);
     },
     onSaveRequest: async ({ mission, kmzBytes, fileName }) => {
-      // Upload compiled .kmz directly to your Java/Go/S3 backend
-      await fetch('/api/kmz/validate', {
+      // Validate & upload compiled .kmz directly to your Java/Go/S3 backend
+      await fetch('/api/kmz/validate?strictTemplate=true', {
         method: 'POST',
         body: kmzBytes,
         headers: { 'Content-Type': 'application/vnd.google-earth.kmz' }
@@ -75,8 +75,17 @@ await editor.waitUntilReady();
 
 await editor.loadMission(initialMission);
 
-// Export compiled WPML 1.0.6 .kmz on demand
-const { kmzBytes, fileName, sizeBytes, templateKml, waylinesWpml } = await editor.exportKmz();
+// Export compiled WPML 1.0.6 .kmz in Strict DJI Mode (strips <ExtendedData>, official templates)
+const {
+  kmzBytes,
+  fileName,
+  sizeBytes,
+  templateKml,
+  waylinesWpml,
+  djiCompliance
+} = await editor.exportKmz({ djiStrictMode: true });
+
+console.log('DJI compliance:', djiCompliance?.compliant, djiCompliance?.score);
 
 // Clean teardown on unmount
 editor.destroy();
@@ -90,7 +99,7 @@ editor.destroy();
 
 | Option | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
-| `editorUrl` | `string` | Yes | Base URL of the hosted OpenWayline web app (`embed=1`, `parentOrigin`, and initial `theme`/`locale` query params are appended automatically) |
+| `editorUrl` | `string` | Yes | Base URL of the hosted OpenWayline web app (`embed=1`, `parentOrigin`, and initial `theme`/`locale` query params are appended automatically; `javascript:` and non-HTTP(S) schemes are rejected) |
 | `targetOrigin` | `string` | Recommended | Explicit strict origin (e.g. `'https://wayline.example.com'`); defaults to normalized `new URL(editorUrl).origin`. Wildcard `'*'` and opaque `'null'` origins are rejected |
 | `theme` | `'dark' \| 'light'` | No | Initial UI theme passed to the embedded editor |
 | `locale` | `'zh' \| 'en'` | No | Initial UI language passed to the embedded editor |
@@ -116,7 +125,7 @@ editor.destroy();
 | `loadMission` | `loadMission(mission): Promise<{ loaded, missionId? }>` | Loads a canonical `@open-wayline/core` `Mission` payload into the 3D workbench |
 | `getMission` | `getMission(): Promise<{ mission }>` | Fetches the active mission state from the embedded workbench |
 | `importKmz` | `importKmz(kmzBytes, fileName?): Promise<{ mission, warnings? }>` | Transfers binary `.kmz` bytes (`Uint8Array` or `ArrayBuffer`) as a Transferable buffer and parses it in the workbench |
-| `exportKmz` | `exportKmz(): Promise<{ kmzBytes, fileName, sizeBytes, templateKml?, waylinesWpml? }>` | Compiles the active mission to a standard WPML 1.0.6 `.kmz` archive and returns `Uint8Array` bytes plus optional XML strings |
+| `exportKmz` | `exportKmz(options?: ExportKmzOptions): Promise<ExportKmzResult>` | Compiles the active mission to a standard WPML 1.0.6 `.kmz` archive and returns `{ kmzBytes, fileName, sizeBytes, templateKml?, waylinesWpml?, djiCompliance? }`. Pass `{ djiStrictMode: true }` to strip `<ExtendedData>` and enforce strict official WPML 1.0.6 template schemas (`19/19` rules); omit options to inherit the active workbench toggle |
 | `setTheme` | `setTheme(theme: 'dark' \| 'light'): Promise<{ theme }>` | Switches workbench theme dynamically at runtime |
 | `setLocale` | `setLocale(locale: 'zh' \| 'en'): Promise<{ locale }>` | Switches workbench UI language dynamically at runtime |
 | `setBasemap` | `setBasemap(config: BasemapConfig): Promise<{ provider }>` | Selects built-in basemap (`carto-dark`, `carto-light`, `osm`, `esri-imagery`, `offline-grid`) or `'custom'` with XYZ/TMS `url` |
@@ -128,7 +137,7 @@ editor.destroy();
 
 ## 3. Bridge Wire Protocol (`@open-wayline/sdk/protocol` & `@open-wayline/sdk/child-bridge`)
 
-Both the host SDK (`OpenWaylineEditor`) and the embedded editor (`apps/web`, wired via `attachChildBridge`) share exact wire definitions from `packages/sdk/src/protocol.ts`.
+Both the host SDK (`OpenWaylineEditor`) and the embedded editor (`apps/web`, wired via `attachChildBridge`) share exact wire definitions from `packages/sdk/src/protocol.ts` (including `ExportKmzOptions`, `BridgeDjiComplianceReport`, and `BridgeDjiComplianceIssue`).
 
 ```mermaid
 sequenceDiagram
@@ -143,8 +152,8 @@ sequenceDiagram
     Iframe-->>Host: response (id=owl_2): ok=true, result={ loaded: true }
     Iframe-->>Host: event "missionChange" { mission, stats }
     Iframe-->>Host: event "validationChange" { passed, errorCount, issues }
-    Host->>Iframe: request (id=owl_3): command="exportKmz" {}
-    Iframe-->>Host: response (id=owl_3): ok=true, result={ kmzBytes, fileName, sizeBytes }
+    Host->>Iframe: request (id=owl_3): command="exportKmz" { djiStrictMode: true }
+    Iframe-->>Host: response (id=owl_3): ok=true, result={ kmzBytes, fileName, sizeBytes, djiCompliance }
 ```
 
 Every `postMessage` envelope is validated before dispatch:
@@ -152,14 +161,14 @@ Every `postMessage` envelope is validated before dispatch:
 - **`version`**: `'1.0.0'` (`BRIDGE_PROTOCOL_VERSION`).
 - **`kind`**: `'request'` | `'response'` | `'event'`.
 - **`id`**: unique correlation ID linking `'request'` and `'response'` pairs with deterministic timeout rejection (`OpenWaylineBridgeError` with code `'TIMEOUT'`).
-- **`command`** (requests/responses) or **`event`** (pushed notifications): strictly allowlisted against `VALID_COMMANDS` and `VALID_EVENTS`.
+- **`command`** (requests/responses) or **`event`** (pushed notifications): strictly allowlisted against `VALID_COMMANDS` and `VALID_EVENTS`, with defensive error/payload validation so malformed frames never leave unsettled promises or uncaught exceptions.
 - **Origin & Source Check**: Both ends enforce `isOriginAllowed(event.origin, expectedOrigin)` AND `event.source === expectedWindow` on every single message.
 
 ---
 
 ## 4. Integrating with Java Spring Boot / Go Backends
 
-Because OpenWayline executes all geometry planning and WPML `.kmz` compilation inside the browser's Web Worker, **your Java or Go backend does not need to re-implement polygon sweeping, DEM sampling, or 3D projections**.
+Because OpenWayline executes all geometry planning, hardware compliance linting, and WPML `.kmz` compilation inside the browser's Web Worker, **your Java or Go backend does not need to re-implement polygon sweeping, DEM sampling, or 3D projections**.
 
 ### Recommended Enterprise Integration Pattern
 
@@ -168,28 +177,31 @@ flowchart LR
     Portal["Enterprise Web Portal (Spring Boot / Go / Vue / React)"]
     Iframe["Embedded OpenWayline Editor (iframe)"]
     BizAPI["Your Java / Go Mission Service"]
-    ValSvc["Optional @open-wayline/server (Stateless KMZ Validator)"]
+    ValSvc["Optional @open-wayline/server (Stateless KMZ + DJI Linter)"]
     ObjStore["S3 / MinIO Object Storage"]
     Fleet["Drone / Dock Fleet Gateway"]
 
     Portal -->|"Embed via @open-wayline/sdk"| Iframe
-    Iframe -->|"onSaveRequest(mission, kmzBytes)"| Portal
+    Iframe -->|"exportKmz({ djiStrictMode: true }) / onSaveRequest"| Portal
     Portal -->|"1. Request Presigned PUT URL"| BizAPI
     Portal -.->|"2. Direct PUT .kmz"| ObjStore
     Portal -->|"3. Commit mission metadata + objectKey"| BizAPI
-    BizAPI -->|"4. Optional POST /api/kmz/validate"| ValSvc
+    BizAPI -->|"4. POST /api/kmz/validate?strictTemplate=true"| ValSvc
     BizAPI -->|"5. Dispatch signed .kmz URL"| Fleet
 ```
 
-1. **Direct Object Storage Upload**: When `onSaveRequest` fires with `kmzBytes`, request a short-lived S3/MinIO presigned PUT URL from your Java/Go API and upload `.kmz` directly from the browser so large archives never saturate backend JVM/Go heap memory.
-2. **Authoritative Server-Side Validation**: Either run `@open-wayline/server` (default `http://localhost:3100/api`) as a lightweight stateless sidecar (`POST /api/kmz/validate` and `POST /api/kmz/parse`) or implement the exact OpenAPI 3.1 contract documented in [`apps/server/openapi.yaml`](../apps/server/openapi.yaml) on your existing backend.
-3. **Fleet Dispatch**: Persist the compiled `.kmz` URL, checksum, and flight statistics (`totalDistanceM`, `estimatedDurationSec`, `photoCount`) in your mission database and dispatch the standard WPML 1.0.6 `.kmz` package to aircraft or automated docks.
+1. **Direct Object Storage Upload**: When `onSaveRequest` fires or `exportKmz({ djiStrictMode: true })` resolves, request a short-lived S3/MinIO presigned PUT URL from your Java/Go API and upload `.kmz` directly from the browser so large archives never saturate backend JVM/Go heap memory.
+2. **Authoritative Server-Side Validation & Strict Export**:
+   - **`POST /api/kmz/validate?strictTemplate=true`** (accepts raw binary `.kmz`, `multipart/form-data`, or JSON): executes BOTH `validateMissionSafety` (6 domains) and `validateDjiWpmlCompliance` (19 hardware rules), returning `{ valid, safety, djiCompliance, stats }` where `valid = safety.passed && djiCompliance.compliant`.
+   - **`GET /api/missions/:id/kmz?djiStrict=true`**: compiles and downloads a strict DJI `.kmz` and attaches CORS-exposed headers `X-OpenWayline-Dji-Compliant` and `X-OpenWayline-Dji-Score`.
+   - Or implement the exact OpenAPI 3.1 contract documented in [`apps/server/openapi.yaml`](../apps/server/openapi.yaml) on your existing Java/Go backend.
+3. **Fleet Dispatch**: Persist the compiled `.kmz` URL, checksum, `djiCompliance.score`, and flight statistics (`totalDistanceM`, `estimatedDurationSec`, `photoCount`) in your mission database and dispatch the standard WPML 1.0.6 `.kmz` package to aircraft or automated docks.
 
 ---
 
 ## 5. Production Security Checklist
 
-- **Always Specify Exact `targetOrigin`**: Wildcard `'*'` and opaque `'null'` origins are rejected by `OpenWaylineEditor` and `attachChildBridge`.
+- **Always Specify Exact `targetOrigin`**: Wildcard `'*'`, opaque `'null'`, and non-HTTP(S) schemes (such as `javascript:`) are rejected by `OpenWaylineEditor` and `attachChildBridge`.
 - **Restrict Framing with CSP**: Serve `apps/web` with an explicit `Content-Security-Policy: frame-ancestors https://your-portal.example.com;` header so unauthorized third-party sites cannot frame your workbench deployment.
 - **Avoid Sensitive Tokens in URLs**: Keep auth tokens in your host application session and perform authenticated uploads in `onSaveRequest` rather than putting bearer tokens into the `iframe` query string.
-- **Server-Side Safety Re-Check**: Treat browser-side safety validation as instant operator guidance and always re-validate `.kmz` packages server-side before automated fleet dispatch.
+- **Server-Side Safety & Hardware Compliance Re-Check**: Treat browser-side safety and DJI compliance checks as instant operator guidance and always re-validate `.kmz` packages via `POST /api/kmz/validate?strictTemplate=true` before automated fleet or dock dispatch.

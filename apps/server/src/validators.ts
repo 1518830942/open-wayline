@@ -24,6 +24,7 @@ import type {
   PatrolTargetType,
   RcLostAction,
   SafetyValidatorOptions,
+  SegmentActionTrigger,
   SolidOrbitParams,
   StripMappingParams,
   SurfaceInspectParams,
@@ -280,6 +281,7 @@ function validateWaypointAction(value: unknown, fieldPath: string): WaypointActi
   if (aircraftHeadingDeg !== undefined) action.aircraftHeadingDeg = aircraftHeadingDeg;
   if (focalLengthMm !== undefined) action.focalLengthMm = focalLengthMm;
   if (zoomRatio !== undefined) action.zoomRatio = zoomRatio;
+  if (typeof value.useFocalFactor === 'boolean') action.useFocalFactor = value.useFocalFactor;
   if (hoverTimeSec !== undefined) {
     if (hoverTimeSec < 0) {
       throw new HttpError(400, 'INVALID_ACTION', `${fieldPath}.hoverTimeSec must be >= 0.`);
@@ -444,6 +446,9 @@ function validateStripParams(value: unknown): StripMappingParams {
     includeCenterLine: Boolean(value.includeCenterLine),
     gimbalPitchDeg: requireFiniteNumber(value.gimbalPitchDeg, 'stripParams.gimbalPitchDeg'),
     shootMode,
+    ...(typeof value.hoverAtWaypoints === 'boolean'
+      ? { hoverAtWaypoints: value.hoverAtWaypoints }
+      : {}),
   };
 }
 
@@ -474,6 +479,9 @@ function validateFacadeParams(value: unknown): FacadeParams {
     scanPattern: value.scanPattern,
     gimbalPitchDeg: requireFiniteNumber(value.gimbalPitchDeg, 'facadeParams.gimbalPitchDeg'),
     ...(extendEndsM !== undefined ? { extendEndsM } : {}),
+    ...(typeof value.hoverAtWaypoints === 'boolean'
+      ? { hoverAtWaypoints: value.hoverAtWaypoints }
+      : {}),
   };
 }
 
@@ -629,6 +637,43 @@ function validatePatrolParams(value: unknown): PatrolParams {
   };
 }
 
+function validateActionTrigger(value: unknown, idx: number): SegmentActionTrigger {
+  const path = `actionTriggers[${idx}]`;
+  if (!isRecord(value)) {
+    throw new HttpError(400, 'INVALID_ACTION_TRIGGER', `${path} must be a plain object.`);
+  }
+  const startIndex = Math.floor(requireFiniteNumber(value.startIndex, `${path}.startIndex`));
+  const endIndex = Math.floor(requireFiniteNumber(value.endIndex, `${path}.endIndex`));
+  if (startIndex < 0 || endIndex <= startIndex) {
+    throw new HttpError(
+      400,
+      'INVALID_ACTION_TRIGGER',
+      `${path} requires 0 <= startIndex < endIndex (at least 2 waypoints).`,
+    );
+  }
+  if (value.triggerType !== 'multipleDistance' && value.triggerType !== 'multipleTiming') {
+    throw new HttpError(
+      400,
+      'INVALID_ACTION_TRIGGER',
+      `${path}.triggerType must be "multipleDistance" or "multipleTiming".`,
+    );
+  }
+  const triggerParam = requireFiniteNumber(value.triggerParam, `${path}.triggerParam`);
+  if (triggerParam <= 0) {
+    throw new HttpError(400, 'INVALID_ACTION_TRIGGER', `${path}.triggerParam must be > 0.`);
+  }
+  const action = validateWaypointAction(value.action, `${path}.action`);
+  const passIndex = optionalFiniteNumber(value.passIndex, `${path}.passIndex`);
+  return {
+    startIndex,
+    endIndex,
+    triggerType: value.triggerType,
+    triggerParam,
+    action,
+    ...(passIndex !== undefined ? { passIndex } : {}),
+  };
+}
+
 export function normalizeSafeId(rawId: unknown): string {
   if (rawId === undefined || rawId === null || rawId === '') {
     return randomUUID();
@@ -770,6 +815,18 @@ export function validateMissionPayload(
     ? payload.waypoints.map((wp, idx) => validateWaypoint(wp, idx))
     : [];
 
+  let actionTriggers: SegmentActionTrigger[] | undefined;
+  if (payload.actionTriggers !== undefined) {
+    if (!Array.isArray(payload.actionTriggers)) {
+      throw new HttpError(
+        400,
+        'INVALID_ACTION_TRIGGER',
+        'Mission `actionTriggers` must be an array.',
+      );
+    }
+    actionTriggers = payload.actionTriggers.map((trig, idx) => validateActionTrigger(trig, idx));
+  }
+
   const areaParams =
     payload.areaParams !== undefined ? validateAreaParams(payload.areaParams) : undefined;
   const stripParams =
@@ -823,6 +880,7 @@ export function validateMissionPayload(
     ...(typeof payload.author === 'string' ? { author: payload.author } : {}),
     config,
     waypoints,
+    ...(actionTriggers ? { actionTriggers } : {}),
     ...(areaParams ? { areaParams } : {}),
     ...(stripParams ? { stripParams } : {}),
     ...(facadeParams ? { facadeParams } : {}),

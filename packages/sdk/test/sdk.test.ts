@@ -661,4 +661,72 @@ describe('OpenWaylineEditor <-> attachChildBridge full end-to-end handshake & RP
     editor.destroy();
     await expect(rpcPromise).rejects.toMatchObject({ code: 'DESTROYED' });
   });
+
+  it('v1.1.0: exportKmz forwards { djiStrictMode: true } and returns djiCompliance report', async () => {
+    const hostOrigin = 'https://platform.example.com';
+    const editorOrigin = 'https://editor.openwayline.dev';
+    const { hostWin, childWin } = createMockWindowPair(hostOrigin, editorOrigin);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+
+    const receivedOptions: Array<{ djiStrictMode?: boolean }> = [];
+    const childBridge = attachChildBridge({
+      allowedParentOrigins: [hostOrigin],
+      targetWindow: childWin,
+      handlers: {
+        exportKmz: (payload) => {
+          receivedOptions.push(payload);
+          const strict = Boolean(payload?.djiStrictMode);
+          const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, strict ? 0x01 : 0x00]);
+          return {
+            kmzBytes: bytes,
+            fileName: strict ? 'campus-strict-dji.kmz' : 'campus.kmz',
+            sizeBytes: bytes.byteLength,
+            templateKml: strict ? '<kml/>' : '<kml><ExtendedData/></kml>',
+            waylinesWpml: '<kml/>',
+            djiCompliance: {
+              compliant: true,
+              score: 100,
+              checkedRules: strict ? 19 : 18,
+              passedRules: strict ? 19 : 18,
+              strictTemplate: strict,
+              issues: [],
+              summary: strict ? '19/19 strict DJI checks passed' : '18/18 checks passed',
+            },
+          };
+        },
+      },
+    });
+
+    const editor = new OpenWaylineEditor({
+      editorUrl: editorOrigin,
+      hostWindow: hostWin,
+    });
+    editor.mount(container);
+    childBridge.emitReady();
+    await editor.waitUntilReady();
+
+    // Default call (backward-compatible)
+    const standard = await editor.exportKmz();
+    expect(standard.fileName).toBe('campus.kmz');
+    expect(standard.djiCompliance?.strictTemplate).toBe(false);
+    expect(standard.djiCompliance?.score).toBe(100);
+
+    // Strict DJI Mode call
+    const strictRes = await editor.exportKmz({ djiStrictMode: true });
+    expect(receivedOptions).toEqual([{}, { djiStrictMode: true }]);
+    expect(strictRes.fileName).toBe('campus-strict-dji.kmz');
+    expect(strictRes.sizeBytes).toBe(5);
+    expect(strictRes.djiCompliance).toMatchObject({
+      compliant: true,
+      score: 100,
+      checkedRules: 19,
+      passedRules: 19,
+      strictTemplate: true,
+    });
+
+    editor.destroy();
+    childBridge.destroy();
+  });
 });

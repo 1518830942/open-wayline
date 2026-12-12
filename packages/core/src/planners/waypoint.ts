@@ -2,6 +2,7 @@ import { bearingDeg, isValidWgs84Coord, normalizeHeadingDeg } from '../geodesy.j
 import type {
   DroneProfile,
   Mission,
+  SegmentActionTrigger,
   WaylineSegment,
   Waypoint,
 } from '../types.js';
@@ -10,6 +11,7 @@ import { MAX_PLANNED_WAYPOINTS } from './limits.js';
 export interface PlannerOutput {
   waypoints: Waypoint[];
   segments: WaylineSegment[];
+  actionTriggers?: SegmentActionTrigger[];
   warnings: string[];
 }
 
@@ -76,6 +78,16 @@ export function planWaypointMission(
     };
   });
 
+  const validTriggers = (mission.actionTriggers ?? []).filter(
+    (t) =>
+      t &&
+      t.startIndex >= 0 &&
+      t.endIndex < waypoints.length &&
+      t.endIndex > t.startIndex &&
+      Number.isFinite(t.triggerParam) &&
+      t.triggerParam > 0,
+  );
+
   return {
     waypoints,
     segments: [
@@ -84,8 +96,10 @@ export function planWaypointMission(
         endIndex: waypoints.length - 1,
         label: 'Waypoint Route',
         passIndex: 0,
+        actionTriggers: validTriggers.length > 0 ? validTriggers : undefined,
       },
     ],
+    actionTriggers: validTriggers.length > 0 ? validTriggers : undefined,
     warnings,
   };
 }

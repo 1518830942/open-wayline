@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import {
   compileMissionToKmz,
   parseKmzToMission,
+  validateDjiWpmlCompliance,
   validateMissionSafety,
   type NoFlyZone,
   type SafetyValidatorOptions,
@@ -37,7 +38,13 @@ import {
   validateNoFlyZonePayload,
 } from './validators.js';
 
-export const SERVER_VERSION = '1.0.0';
+export const SERVER_VERSION = '1.1.0';
+
+function isTruthyQueryFlag(value: string | null): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'true' || normalized === '1';
+}
 
 export interface OpenWaylineServerOptions {
   /** Custom StorageAdapter (defaults to FileStorageAdapter under `.openwayline-data/`) */
@@ -190,6 +197,9 @@ export function createOpenWaylineServer(
       }
 
       const includeNfz = url.searchParams.get('includeNfz') !== 'false';
+      const djiStrictMode =
+        isTruthyQueryFlag(url.searchParams.get('djiStrict')) ||
+        isTruthyQueryFlag(url.searchParams.get('djiStrictMode'));
       const storedNfzs = includeNfz ? await storage.listNoFlyZones() : [];
       const mergedNfzs: NoFlyZone[] = [
         ...(mission.noFlyZones ?? []),
@@ -200,6 +210,7 @@ export function createOpenWaylineServer(
       try {
         compiled = compileMissionToKmz(mission, {
           noFlyZones: mergedNfzs.length > 0 ? mergedNfzs : undefined,
+          djiStrictMode,
         });
       } catch (err) {
         throw new HttpError(
@@ -222,6 +233,8 @@ export function createOpenWaylineServer(
       res.setHeader('Content-Length', String(kmzBuffer.byteLength));
       res.setHeader('X-OpenWayline-Waypoints', String(compiled.compiled.waypoints.length));
       res.setHeader('X-OpenWayline-Safety-Passed', String(compiled.safety.passed));
+      res.setHeader('X-OpenWayline-Dji-Compliant', String(compiled.djiCompliance.compliant));
+      res.setHeader('X-OpenWayline-Dji-Score', String(compiled.djiCompliance.score));
       res.end(kmzBuffer);
       return;
     }
@@ -274,6 +287,9 @@ export function createOpenWaylineServer(
     if (pathname === '/api/kmz/validate' && method === 'POST') {
       const { kmzBytes, extraJson } = await readKmzUpload(req, maxBodyBytes);
       const { noFlyZones: requestNfzs, safetyLimits } = extractOptionalSafetyOptions(extraJson);
+      const strictTemplate =
+        isTruthyQueryFlag(url.searchParams.get('strictTemplate')) ||
+        extraJson?.strictTemplate === true;
 
       let parsed;
       try {
@@ -286,7 +302,7 @@ export function createOpenWaylineServer(
         );
       }
 
-      const useStoredNfz = url.searchParams.get('useStoredNfz') === 'true';
+      const useStoredNfz = isTruthyQueryFlag(url.searchParams.get('useStoredNfz'));
       const storedNfzs = useStoredNfz ? await storage.listNoFlyZones() : [];
       const mergedNfzs: NoFlyZone[] = [
         ...(parsed.mission.noFlyZones ?? []),
@@ -309,9 +325,12 @@ export function createOpenWaylineServer(
             )
           : parsed.compiled.safety;
 
+      const djiCompliance = validateDjiWpmlCompliance(kmzBytes, { strictTemplate });
+
       sendJson(res, 200, {
-        valid: safety.passed,
+        valid: safety.passed && djiCompliance.compliant,
         safety,
+        djiCompliance,
         issues: safety.issues,
         stats: parsed.compiled.stats,
         summary: {
@@ -333,7 +352,10 @@ export function createOpenWaylineServer(
     }
 
     if (pathname === '/api/kmz/parse' && method === 'POST') {
-      const { kmzBytes } = await readKmzUpload(req, maxBodyBytes);
+      const { kmzBytes, extraJson } = await readKmzUpload(req, maxBodyBytes);
+      const strictTemplate =
+        isTruthyQueryFlag(url.searchParams.get('strictTemplate')) ||
+        extraJson?.strictTemplate === true;
 
       let parsed;
       try {
@@ -346,11 +368,14 @@ export function createOpenWaylineServer(
         );
       }
 
+      const djiCompliance = validateDjiWpmlCompliance(kmzBytes, { strictTemplate });
+
       sendJson(res, 200, {
         mission: parsed.mission,
         compiled: parsed.compiled,
         stats: parsed.compiled.stats,
         safety: parsed.compiled.safety,
+        djiCompliance,
         templateKml: parsed.templateKml,
         waylinesWpml: parsed.waylinesWpml,
         warnings: parsed.warnings,

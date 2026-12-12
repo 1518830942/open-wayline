@@ -337,14 +337,14 @@ describe('Pre-Release Security & Protocol Hardening Regressions (C-01..C-14 + UX
     expect(stripRes.waypoints.length).toBeLessThan(2000);
     expect(stripRes.warnings.some((w) => /cuttingDistanceM/i.test(w))).toBe(true);
 
-    // Huge 5.5km x 5.5km area @ 10m alt & 95% overlap capped cleanly <= MAX_PLANNED_WAYPOINTS
+    // Huge 15km x 15km area @ 10m alt & 95% overlap capped cleanly <= MAX_PLANNED_WAYPOINTS
     const origin = { lng: CENTER.lng, lat: CENTER.lat, alt: 0 };
     const huge = createDefaultMission('mapping2d', CENTER);
     huge.areaParams!.polygon = [
-      enuToWgs84({ east: -2750, north: -2750, up: 0 }, origin),
-      enuToWgs84({ east: 2750, north: -2750, up: 0 }, origin),
-      enuToWgs84({ east: 2750, north: 2750, up: 0 }, origin),
-      enuToWgs84({ east: -2750, north: 2750, up: 0 }, origin),
+      enuToWgs84({ east: -7500, north: -7500, up: 0 }, origin),
+      enuToWgs84({ east: 7500, north: -7500, up: 0 }, origin),
+      enuToWgs84({ east: 7500, north: 7500, up: 0 }, origin),
+      enuToWgs84({ east: -7500, north: 7500, up: 0 }, origin),
     ].map((p) => ({ lng: p.lng, lat: p.lat }));
     huge.areaParams!.altitudeM = 10;
     huge.areaParams!.frontOverlapPct = 95;
