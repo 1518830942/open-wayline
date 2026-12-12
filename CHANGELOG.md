@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.0.0] - 2026-12-12
+
+Production-ready GitHub release of **OpenWayline** (`v1.0.0`) following full adversarial security, protocol, accuracy, UX, and real-browser performance hardening.
+
+### Security & Robustness
+- **Streaming KMZ Parser Hardening (`@open-wayline/core`)**: Replaced unbounded archive extraction with streaming `fflate.Unzip` enforcing strict compressed (`25 MiB`), uncompressed (`32 MiB`), entry count (`<= 256`), and decompression-ratio (`<= 200×` above `1 MiB`) zip-bomb caps, rejecting path traversal (`..`, leading `/` or `\`, drive paths), running `XMLValidator.validate()` on both `template.kml` and `waylines.wpml`, and guarding Unix millisecond timestamps against `RangeError`.
+- **GeoTIFF Allocation & Bounds Safety (`@open-wayline/core`)**: Enforced `MAX_GEOTIFF_PIXELS` (`64,000,000`) and buffer-size verification before allocation, strict DataView bounds checking, negative `ModelPixelScale` row/column normalization, tag `42113` (`GDAL_NODATA`) round-trip preservation, and safe single-pixel / zero-span sampling.
+- **Iframe Bridge Hardening (`@open-wayline/sdk`, `@open-wayline/web`)**: Enforced strict `parentOrigin` allowlisting, blocked `javascript:` and wildcard/opaque origins even with explicit `targetOrigin`, guarded malformed `postMessage` response/event payloads against zombie promises or uncaught exceptions, and eliminated listener leaks on mount errors.
+- **REST Server & S3 Adapter Hardening (`@open-wayline/server`)**: Enforced JSON body size caps (`Content-Length` pre-check + streaming limit) and field-allowlist sanitization (stripping `__proto__`/`constructor`/`prototype`), added `KeyedMutex` per-ID write/delete serialization to eliminate PUT/DELETE TOCTOU races, returned `409 Conflict` on duplicate `POST` IDs, fixed malformed `Host` header crashes and RFC 5987 / unquoted multipart parsing, validated S3 bucket names & rejected `..` key traversal, preserved endpoint base paths, unescaped XML entities, and added `NextContinuationToken` pagination.
+
+### Geodesy, WPML 1.0.6 Fidelity & Safety Accuracy
+- **1°×1° Embedded NGA EGM96 Geoid Grid (`@open-wayline/core`)**: Upgraded geoid separation modeling from a coarse table to an embedded 1°×1° public-domain U.S. NGA EGM96 grid (`181×360`, ~43 KB DEFLATE) with Catmull-Rom bicubic interpolation (~0.35 m global RMS) and `NaN`/`Infinity` input guards.
+- **Full-Leg DEM Terrain Clearance & Exact 3D NFZ Validation (`@open-wayline/core`)**: Decoupled safety DEM scanning from the 300-point elevation chart downsample so every flight leg is checked against loaded terrain; added exact 2D segment-polygon intersection intervals before 3D altitude overlap testing; added `gimbalYawDeg` envelope checks and `useGsd` shutter-blur altitude resolution.
+- **Planner & External WPML 1.0.6 Fixes (`@open-wayline/core`)**: Fixed `facade` `inclinationDeg` sign so overhangs push outward while backward tilts follow the wall; fixed external DJI `.kmz` altitude datum parsing (zero double-geoid/double-ground shift); added `MIN_CUTTING_DISTANCE_M` (`20 m`) and `MAX_PLANNED_WAYPOINTS` (`10,000`) caps; emitted RFC 4122 UUIDs on `orientedShoot`, `betweenAdjacentPoints` on `gimbalEvenlyRotate`, and full concave-polygon interval pairing; fixed high-altitude takeoff climb duration calculation and prism clockwise orientation.
+
+### Performance & Interactive UX
+- **60fps DEM + AGL Slider Responsiveness (`@open-wayline/web`, `@open-wayline/worker`)**: Fixed reactive proxy `DataCloneError` so 100% of planning tasks execute in the Dedicated Web Worker; added microtask burst coalescing (50-call burst posts 1 worker message) and automatic in-thread replay on `worker.onerror`; moved Cesium `removeAll()` before `suspendEvents()` to prevent stale entity retention across mode switches; added incremental selection updates and SVG badge memoization (`57.6–60.0 FPS`, `0` Long Tasks on an 839-WP DEM+AGL mission).
+- **O(N) Safety Validation & Capped KMZ Inspector**: Replaced O(N²) profile lookups with `Map` indexing (`validateMissionSafety` @ 4,000 WPs in `~1.5 ms`); capped KMZ XML Inspector syntax-highlighted DOM preview (`1,222` spans, `0` Long Tasks on `~1.7 MB` XML) with a `Show Full Raw` toggle and intact full Copy/Download.
+- **3D Editing, Keyboard & i18n Polish (`@open-wayline/web`)**: Upgraded ENU 3D Gizmo picking to `scene.drillPick(pos, 10)` so drag handles always win over crossing waylines/buildings; added live rubber-band drawing + double-click polygon completion, unified MSL elevation profile curves, FPV `flyToMission` cancellation, inline waypoint action parameter editors, Undo/Redo (`Cmd/Ctrl+Z`), `Escape`/`Delete` shortcuts, `step="any"` numeric inputs (zero false `:invalid` states), localized error toasts on corrupt files, opaque Light Clean 3D buildings, auto-probing local server sync, and 100% 中文 UI parity (0 English leaks across panels, turn modes, and all 6 safety domains).
+
+### Governance, CI & Documentation
+- Added `.github/workflows/ci.yml` (Node 20 & 22 matrix + automated clean-room, binary, SPDX license, and doc-link audit), `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/{bug_report,feature_request}.yml`, `.github/PULL_REQUEST_TEMPLATE.md`, and `.editorconfig`.
+- Synchronized all 5 workspaces, `package-lock.json`, `apps/server/openapi.yaml`, and `/api/health` to `1.0.0`.
+- Added 3 verified `1440×900` showcase screenshots in `docs/images/` and updated `README.md`, `docs/architecture.md`, `SECURITY.md`, and `THIRD_PARTY_NOTICES.md`.
+
+---
+
 ## [0.1.0] - 2026-12-12
 
 Initial clean-room open-source release of **OpenWayline** under the MIT License.
@@ -15,7 +42,7 @@ Initial clean-room open-source release of **OpenWayline** under the MIT License.
 
 #### Core Engine (`@open-wayline/core`)
 - **14 Public Aircraft & Payload Profiles**: Matrice 30, Matrice 30T, Mavic 3E, Mavic 3T, Mavic 3TA, Matrice 3D, Matrice 3TD, Matrice 4E, Matrice 4T, Matrice 4D, Matrice 4TD, Matrice 350 RTK (H20 & P1), plus a vendor-neutral Generic Open Drone profile.
-- **Geodesy, EGM96 & GeoTIFF DEM/DSM Engine**: WGS84 ↔ ECEF ↔ local ENU tangent transforms, Haversine & Vincenty distances, polygon area/centroid/winding/buffering, embedded mathematical EGM96 geoid undulation interpolation, pure-JS GeoTIFF DEM/DSM decoding (`geotiff` + Float32/Int16 raw TIFF fallback), 5-mode altitude datum converter (`relativeToStartPoint`, `EGM96`, `WGS84`, `aboveGroundLevel`, `realTimeFollowSurface`), and terrain-following waypoint densification.
+- **Geodesy, EGM96 & GeoTIFF DEM/DSM Engine**: WGS84 ↔ ECEF ↔ local ENU tangent transforms, Haversine & Vincenty distances, polygon area/centroid/winding/buffering, embedded EGM96 geoid undulation interpolation, pure-JS GeoTIFF DEM/DSM decoding (`geotiff` + Float32/Int16 raw TIFF fallback), 5-mode altitude datum converter (`relativeToStartPoint`, `EGM96`, `WGS84`, `aboveGroundLevel`, `realTimeFollowSurface`), and terrain-following waypoint densification.
 - **7 Mission Modes / 9 Planners**: `waypoint`, `mapping2d`, `mapping3d` (5-way oblique), `mappingStrip` (corridor buffer + `cuttingDistance` segmentation), `facade` (vertical/inclined wall scan), `mappingPrism` & `mappingCylinder` (layered 3D orbit + roof scan), `surfaceInspect` (building/surface-normal envelope compiling to universal WPML `waypoint` with `orientedShoot`), and `targetDetection` (AI patrol).
 - **Bidirectional WPML 1.0.6 `.kmz` Compiler & Parser**: Compiles missions to standard DEFLATE `.kmz` archives containing `wpmz/template.kml` and `wpmz/waylines.wpml` (`xmlns="http://www.opengis.net/kml/2.2"`, `xmlns:wpml="http://www.dji.com/wpmz/1.0.6"`), and round-trip parses both OpenWayline and external third-party `.kmz` files.
 - **Optical Camera FOV Frustum Math & Flight Statistics**: Pure geometric 3D camera frustum & ground footprint calculation, GSD/altitude solvers, distance/duration/photo/battery estimation, and elevation profile sampling.

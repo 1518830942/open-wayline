@@ -1,4 +1,4 @@
-import { ref, computed, watch } from 'vue';
+import { ref, shallowRef, computed, watch, toRaw } from 'vue';
 import {
   DRONE_CATALOG,
   getDroneProfile,
@@ -23,11 +23,13 @@ import {
 import { WaylineWorkerClient, WorkerCancelledError } from '@open-wayline/worker';
 import type { BasemapConfig, EditorTheme } from '@open-wayline/sdk/protocol';
 import {
+  getWaypointVisualAlt,
   type CursorReadout,
   type LoadedAssetItem,
   type MapInteractionTool,
   type WaylineSceneController,
 } from '../cesium/sceneController';
+import type { EnuAxis } from '../cesium/enuGizmo';
 import {
   DEMO_CAMPUS_CENTER,
   DEMO_CAMPUS_VOLUMES,
@@ -51,7 +53,7 @@ import {
   fetchMissionsFromServer,
   saveMissionToServer,
 } from '../data/serverSync';
-import { messages } from '../i18n';
+import { locale, messages } from '../i18n';
 
 export interface ToastMessage {
   id: string;
@@ -76,6 +78,7 @@ export type LeftTab = 'missions' | 'models' | 'nfz' | 'map';
 export type BottomTab = 'safety' | 'profile' | 'table';
 
 const THEME_STORAGE_KEY = 'openwayline:theme';
+const MAX_UNDO_HISTORY = 40;
 
 function detectInitialTheme(): EditorTheme {
   try {
@@ -102,6 +105,10 @@ function createWorkerClient(): WaylineWorkerClient {
   });
 }
 
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export const workerClient = createWorkerClient();
 
 // ---- Core Reactive Studio State ----
@@ -125,14 +132,29 @@ export const leftDrawerOpen = ref<boolean>(!isNarrowViewport() && !isCompactEmbe
 export const rightDrawerOpen = ref<boolean>(!isNarrowViewport());
 
 let lastWasNarrow = isNarrowViewport();
+let savedDesktopDrawers = {
+  left: !isCompactEmbedViewport(),
+  right: true,
+};
 
 export function syncDrawersToViewport(): void {
   const narrow = isNarrowViewport();
   if (narrow) {
-    if (!lastWasNarrow || (leftDrawerOpen.value && rightDrawerOpen.value)) {
+    if (!lastWasNarrow) {
+      savedDesktopDrawers = {
+        left: leftDrawerOpen.value,
+        right: rightDrawerOpen.value,
+      };
+      leftDrawerOpen.value = false;
+      rightDrawerOpen.value = false;
+    } else if (leftDrawerOpen.value && rightDrawerOpen.value) {
       leftDrawerOpen.value = false;
       rightDrawerOpen.value = false;
     }
+  } else if (lastWasNarrow) {
+    // Restore pre-narrow desktop drawer states when widening back past 900px
+    leftDrawerOpen.value = savedDesktopDrawers.left;
+    rightDrawerOpen.value = savedDesktopDrawers.right;
   }
   lastWasNarrow = narrow;
 }
@@ -148,6 +170,7 @@ watch(rightDrawerOpen, (open) => {
     leftDrawerOpen.value = false;
   }
 });
+
 export const leftTab = ref<LeftTab>('missions');
 export const bottomDrawerOpen = ref<boolean>(false);
 export const bottomTab = ref<BottomTab>('safety');
@@ -156,19 +179,26 @@ export const kmzModalOpen = ref<boolean>(false);
 export const mission = ref<Mission>(createCampusPresetMission('waypoint'));
 export const savedMissions = ref<Mission[]>([]);
 export const nfzs = ref<NoFlyZone[]>([]);
-export const elevationGrid = ref<ElevationGrid | null>(null);
+// MUST be shallowRef so Float32Array inside ElevationGrid is never wrapped in a Vue Proxy (prevents Worker DataCloneError)
+export const elevationGrid = shallowRef<ElevationGrid | null>(null);
 export const loadedAssets = ref<LoadedAssetItem[]>([]);
 
-export const compiled = ref<CompiledWayline | null>(null);
+export const compiled = shallowRef<CompiledWayline | null>(null);
 export const templateKml = ref<string>('');
 export const waylinesWpml = ref<string>('');
-export const kmzBytes = ref<Uint8Array | null>(null);
+export const kmzBytes = shallowRef<Uint8Array | null>(null);
 export const isCompiling = ref<boolean>(false);
 
 export const selectedWaypointIndex = ref<number | null>(0);
 export const interactionTool = ref<MapInteractionTool>('select');
 export const draftVertices = ref<GeoPoint2D[]>([]);
 export const cursorReadout = ref<CursorReadout | null>(null);
+
+// Undo / Redo bounded history stack
+const undoStack = shallowRef<Mission[]>([]);
+const redoStack = shallowRef<Mission[]>([]);
+export const canUndo = computed(() => undoStack.value.length > 0);
+export const canRedo = computed(() => redoStack.value.length > 0);
 
 // Server sync state
 export const serverUrl = ref<string>(DEFAULT_SERVER_API_URL);
@@ -184,12 +214,17 @@ export const simTelemetry = ref<SimulationTelemetry | null>(null);
 // Notifications
 export const toasts = ref<ToastMessage[]>([]);
 
-// Scene controller registry
+// Scene controller & timers
 let sceneCtrl: WaylineSceneController | null = null;
 let compileDebounceTimer: number | null = null;
 let saveDebounceTimer: number | null = null;
+let flyToMissionTimer: number | null = null;
+let compileGeneration = 0;
 let simRafId: number | null = null;
 let simLastFrameTime = 0;
+
+// Cached cumulative path distances per compiled waypoints array (eliminates O(N) Haversine every rAF frame)
+const cumDistCache = new WeakMap<Waypoint[], number[]>();
 
 // External bridge notification hook
 type StudioObserver = {
@@ -217,7 +252,7 @@ export const selectedWaypoint = computed<Waypoint | null>(() => {
 });
 
 export const activeFrustum = computed<CameraFrustum | null>(() => {
-  if (!showFov.value) return null;
+  if (!showFov.value || fpvActive.value) return null;
   const wp = selectedWaypoint.value;
   if (!wp) return null;
   const drone = activeDrone.value;
@@ -225,8 +260,9 @@ export const activeFrustum = computed<CameraFrustum | null>(() => {
   const pitch = wp.gimbalPitchDeg ?? -45;
   const zoomAction = wp.actions.find((a) => a.type === 'zoom' && a.zoomRatio);
   const zoomRatio = zoomAction?.zoomRatio ?? 1;
+  const visualAlt = getWaypointVisualAlt(wp, mission.value.config.heightMode);
   return computeCameraFrustum(
-    { lng: wp.lng, lat: wp.lat, alt: wp.alt },
+    { lng: wp.lng, lat: wp.lat, alt: visualAlt },
     yaw,
     pitch,
     drone.camera,
@@ -243,6 +279,48 @@ export function pushToast(kind: ToastMessage['kind'], text: string, ttlMs = 3600
   window.setTimeout(() => {
     toasts.value = toasts.value.filter((t) => t.id !== id);
   }, ttlMs);
+}
+
+// ---- Undo / Redo ----
+export function commitUndoSnapshot(): void {
+  const snap = cloneJson(mission.value);
+  const next = [...undoStack.value, snap];
+  if (next.length > MAX_UNDO_HISTORY) {
+    next.shift();
+  }
+  undoStack.value = next;
+  redoStack.value = [];
+}
+
+export function undoMission(): boolean {
+  if (undoStack.value.length === 0) return false;
+  const nextUndo = [...undoStack.value];
+  const prev = nextUndo.pop()!;
+  undoStack.value = nextUndo;
+  redoStack.value = [...redoStack.value.slice(-(MAX_UNDO_HISTORY - 1)), cloneJson(mission.value)];
+  mission.value = prev;
+  scheduleCompile(true);
+  pushToast('info', messages.value.toast.undone, 2200);
+  return true;
+}
+
+export function redoMission(): boolean {
+  if (redoStack.value.length === 0) return false;
+  const nextRedo = [...redoStack.value];
+  const nextState = nextRedo.pop()!;
+  redoStack.value = nextRedo;
+  undoStack.value = [...undoStack.value.slice(-(MAX_UNDO_HISTORY - 1)), cloneJson(mission.value)];
+  mission.value = nextState;
+  scheduleCompile(true);
+  pushToast('info', messages.value.toast.redone, 2200);
+  return true;
+}
+
+function cancelPendingFlyTo(): void {
+  if (flyToMissionTimer !== null) {
+    window.clearTimeout(flyToMissionTimer);
+    flyToMissionTimer = null;
+  }
 }
 
 export function applyTheme(next: EditorTheme): void {
@@ -282,9 +360,11 @@ export function toggleFov(next?: boolean): void {
 }
 
 export function toggleFpv(): void {
+  cancelPendingFlyTo();
   if (fpvActive.value) {
     fpvActive.value = false;
     sceneCtrl?.exitFpvView();
+    sceneCtrl?.renderFrustum(activeFrustum.value);
     return;
   }
   const wp = selectedWaypoint.value ?? activeWaypoints.value[0] ?? null;
@@ -294,7 +374,13 @@ export function toggleFpv(): void {
   }
   const frustum = activeFrustum.value;
   fpvActive.value = true;
-  sceneCtrl?.enterFpvView(wp, frustum?.vfovDeg ?? 48);
+  sceneCtrl?.enterFpvView(wp, frustum?.vfovDeg ?? 48, mission.value.config.heightMode);
+}
+
+export function exitFpvIfActive(): boolean {
+  if (!fpvActive.value) return false;
+  toggleFpv();
+  return true;
 }
 
 export function setTool(tool: MapInteractionTool): void {
@@ -343,43 +429,48 @@ export function syncSceneVisuals(): void {
   );
   sceneCtrl.renderFrustum(activeFrustum.value);
   if (fpvActive.value && selectedWaypoint.value) {
-    sceneCtrl.enterFpvView(selectedWaypoint.value, activeFrustum.value?.vfovDeg ?? 48);
+    sceneCtrl.enterFpvView(
+      selectedWaypoint.value,
+      activeFrustum.value?.vfovDeg ?? 48,
+      mission.value.config.heightMode,
+    );
   }
 }
 
 /**
  * Compiles the active mission asynchronously in the Web Worker (Latest-Wins cancellation).
+ * Uses `toRaw(elevationGrid.value)` so structured cloning to the Web Worker NEVER fails with DataCloneError.
  */
 export async function compileCurrentMission(): Promise<void> {
+  const gen = ++compileGeneration;
   isCompiling.value = true;
-  const snapshot: Mission = JSON.parse(JSON.stringify(mission.value)) as Mission;
-  snapshot.noFlyZones = JSON.parse(JSON.stringify(nfzs.value)) as NoFlyZone[];
+
+  const snapshot: Mission = cloneJson(mission.value);
+  snapshot.noFlyZones = cloneJson(nfzs.value);
+  const rawDem = elevationGrid.value ? toRaw(elevationGrid.value) : undefined;
 
   try {
     const result = await workerClient.compileKmz(snapshot, {
-      elevationGrid: elevationGrid.value ?? undefined,
+      elevationGrid: rawDem,
       noFlyZones: snapshot.noFlyZones,
     });
+    if (gen !== compileGeneration) return;
+
     compiled.value = result.compiled;
     templateKml.value = result.templateKml;
     waylinesWpml.value = result.waylinesWpml;
     kmzBytes.value = result.kmzBytes;
 
-    // Keep selected waypoint index within bounds
     const wpCount = result.compiled.waypoints.length;
     if (wpCount === 0) {
       selectedWaypointIndex.value = null;
-    } else if (
-      selectedWaypointIndex.value === null ||
-      selectedWaypointIndex.value >= wpCount
-    ) {
+    } else if (selectedWaypointIndex.value === null || selectedWaypointIndex.value >= wpCount) {
       selectedWaypointIndex.value = 0;
     }
 
     syncSceneVisuals();
     bridgeObserver?.onMissionCompiled?.(snapshot, result.compiled);
   } catch (err) {
-    // Ignore superseding cancellation errors from Latest-Wins worker client
     if (err instanceof WorkerCancelledError) {
       return;
     }
@@ -388,7 +479,9 @@ export async function compileCurrentMission(): Promise<void> {
       console.error('[OpenWayline] Compile error:', err);
     }
   } finally {
-    isCompiling.value = false;
+    if (gen === compileGeneration) {
+      isCompiling.value = false;
+    }
   }
 }
 
@@ -420,7 +513,7 @@ function scheduleAutoSave(): void {
 }
 
 export async function persistCurrentMissionLocally(): Promise<void> {
-  const snap = JSON.parse(JSON.stringify(mission.value)) as Mission;
+  const snap = cloneJson(mission.value);
   await saveMissionToDb(snap);
   const existingIdx = savedMissions.value.findIndex((m) => m.id === snap.id);
   if (existingIdx >= 0) {
@@ -434,8 +527,15 @@ export async function persistCurrentMissionLocally(): Promise<void> {
 
 export async function initStudio(): Promise<void> {
   applyTheme(theme.value);
-  // Start compiling the default campus mission immediately so KPIs & 3D path appear right away
   const initialCompile = compileCurrentMission();
+
+  // Non-blocking loopback health probe so live server badge reflects Connected immediately when running
+  if (
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname)
+  ) {
+    void probeLocalServer();
+  }
 
   const [storedMissions, storedNfzs] = await Promise.all([
     loadAllMissionsFromDb(),
@@ -446,7 +546,7 @@ export async function initStudio(): Promise<void> {
 
   if (storedMissions.length > 0) {
     savedMissions.value = storedMissions;
-    mission.value = JSON.parse(JSON.stringify(storedMissions[0])) as Mission;
+    mission.value = cloneJson(storedMissions[0]!);
     await compileCurrentMission();
   } else {
     void persistCurrentMissionLocally();
@@ -458,19 +558,26 @@ export async function initStudio(): Promise<void> {
   }
 }
 
-export function loadMissionIntoEditor(nextMission: Mission, fly = true): void {
+export function loadMissionIntoEditor(nextMission: Mission, fly = true, recordUndo = false): void {
+  if (recordUndo) {
+    commitUndoSnapshot();
+  }
   stopSimulation();
+  cancelPendingFlyTo();
   if (fpvActive.value) {
     fpvActive.value = false;
     sceneCtrl?.exitFpvView();
   }
   setTool('select');
-  mission.value = JSON.parse(JSON.stringify(nextMission)) as Mission;
+  mission.value = cloneJson(nextMission);
   selectedWaypointIndex.value = 0;
   scheduleCompile(true);
   if (fly) {
-    window.setTimeout(() => {
-      sceneCtrl?.flyToMission(activeWaypoints.value);
+    flyToMissionTimer = window.setTimeout(() => {
+      flyToMissionTimer = null;
+      if (!fpvActive.value) {
+        sceneCtrl?.flyToMission(activeWaypoints.value, mission.value.config.heightMode);
+      }
     }, 180);
   }
 }
@@ -481,18 +588,19 @@ export function switchMissionMode(nextType: MissionType): void {
   preset.id = mission.value.id;
   preset.createdAt = mission.value.createdAt;
   preset.config.heightMode = mission.value.config.heightMode;
-  loadMissionIntoEditor(preset, true);
+  loadMissionIntoEditor(preset, true, true);
 }
 
 export function loadCampusSample(type: MissionType): void {
   const sample = createCampusPresetMission(type, mission.value.droneId);
-  loadMissionIntoEditor(sample, true);
+  loadMissionIntoEditor(sample, true, true);
 }
 
 export function createNewMission(type: MissionType = 'waypoint'): void {
   const fresh = createCampusPresetMission(type, mission.value.droneId);
-  fresh.name = `Mission ${savedMissions.value.length + 1}`;
-  loadMissionIntoEditor(fresh, true);
+  const num = savedMissions.value.length + 1;
+  fresh.name = locale.value === 'zh' ? `新建航线任务 ${num}` : `Mission ${num}`;
+  loadMissionIntoEditor(fresh, true, true);
   pushToast('success', messages.value.toast.missionSaved);
 }
 
@@ -511,10 +619,20 @@ export async function removeSavedMission(id: string): Promise<void> {
 // ---- Waypoint Manipulation & ENU Dragging ----
 export function selectWaypoint(index: number | null): void {
   selectedWaypointIndex.value = index;
-  syncSceneVisuals();
+  // Incremental highlight + gizmo move WITHOUT full entity removeAll() rebuild!
+  sceneCtrl?.updateSelectedWaypointVisual(index);
+  sceneCtrl?.renderFrustum(activeFrustum.value);
+  if (fpvActive.value && selectedWaypoint.value) {
+    sceneCtrl?.enterFpvView(
+      selectedWaypoint.value,
+      activeFrustum.value?.vfovDeg ?? 48,
+      mission.value.config.heightMode,
+    );
+  }
 }
 
 export function addWaypointAt(pos: GeoPoint3D): void {
+  commitUndoSnapshot();
   if (mission.value.type !== 'waypoint') {
     switchMissionMode('waypoint');
   }
@@ -547,26 +665,59 @@ export function updateWaypointAt(index: number, patch: Partial<Waypoint>, immedi
   scheduleCompile(immediate);
 }
 
-export function handleWaypointEnuDrag(index: number, pos: GeoPoint3D, isFinal: boolean): void {
+let dragSnapshotCommitted = false;
+
+export function handleWaypointEnuDrag(
+  index: number,
+  pos: GeoPoint3D,
+  axis: EnuAxis,
+  isFinal: boolean,
+): void {
+  if (!dragSnapshotCommitted) {
+    commitUndoSnapshot();
+    dragSnapshotCommitted = true;
+  }
+  if (isFinal) {
+    dragSnapshotCommitted = false;
+  }
+
+  const heightMode = mission.value.config.heightMode;
+  const curWp = activeWaypoints.value[index];
+  const groundOffset =
+    (heightMode === 'aboveGroundLevel' || heightMode === 'realTimeFollowSurface') &&
+    curWp?.groundAlt
+      ? curWp.groundAlt
+      : 0;
+  const logicalAlt = Math.max(2, Number((pos.alt - groundOffset).toFixed(1)));
+
   if (mission.value.type === 'waypoint') {
     updateWaypointAt(
       index,
       {
         lng: Number(pos.lng.toFixed(7)),
         lat: Number(pos.lat.toFixed(7)),
-        alt: Number(pos.alt.toFixed(1)),
+        alt: logicalAlt,
       },
       isFinal,
     );
-  } else if (compiled.value && compiled.value.waypoints[index]) {
-    // Allow dragging compiled points seamlessly by converting to custom waypoint edits on drag end
-    compiled.value.waypoints[index]!.lng = pos.lng;
-    compiled.value.waypoints[index]!.lat = pos.lat;
-    compiled.value.waypoints[index]!.alt = pos.alt;
-    syncSceneVisuals();
-    if (isFinal) {
-      mission.value.config.globalAltitudeM = Number(pos.alt.toFixed(1));
-      scheduleCompile(true);
+    return;
+  }
+
+  // Parametric altitude modes: Blue (U) axis updates the mode's real altitude parameter without snapping back!
+  if (axis === 'up') {
+    const clampedAlt = Math.max(15, Math.min(450, Math.round(logicalAlt)));
+    if ((mission.value.type === 'mapping2d' || mission.value.type === 'mapping3d') && mission.value.areaParams) {
+      mission.value.areaParams.altitudeM = clampedAlt;
+      mission.value.config.globalAltitudeM = clampedAlt;
+      scheduleCompile(isFinal);
+    } else if (mission.value.type === 'mappingStrip' && mission.value.stripParams) {
+      mission.value.stripParams.altitudeM = clampedAlt;
+      mission.value.config.globalAltitudeM = clampedAlt;
+      scheduleCompile(isFinal);
+    } else if (mission.value.type === 'targetDetection' && mission.value.patrolParams) {
+      mission.value.patrolParams.altitudeM = clampedAlt;
+      mission.value.config.globalAltitudeM = clampedAlt;
+      scheduleCompile(isFinal);
     }
   }
 }
@@ -575,6 +726,7 @@ export function reorderWaypoint(index: number, delta: -1 | 1): void {
   const target = index + delta;
   const list = [...mission.value.waypoints];
   if (target < 0 || target >= list.length) return;
+  commitUndoSnapshot();
   const [item] = list.splice(index, 1);
   list.splice(target, 0, item!);
   list.forEach((wp, i) => {
@@ -586,6 +738,8 @@ export function reorderWaypoint(index: number, delta: -1 | 1): void {
 }
 
 export function deleteWaypoint(index: number): void {
+  if (index < 0 || index >= mission.value.waypoints.length) return;
+  commitUndoSnapshot();
   const list = mission.value.waypoints.filter((_, i) => i !== index);
   list.forEach((wp, i) => {
     wp.index = i;
@@ -595,12 +749,23 @@ export function deleteWaypoint(index: number): void {
   scheduleCompile(true);
 }
 
+export function deleteSelectedWaypoint(): boolean {
+  if (mission.value.type !== 'waypoint') return false;
+  const idx = selectedWaypointIndex.value;
+  if (idx === null || idx < 0 || idx >= mission.value.waypoints.length) return false;
+  deleteWaypoint(idx);
+  pushToast('info', messages.value.toast.wpDeleted, 2500);
+  return true;
+}
+
 export function addWaypointAction(wpIndex: number, type: WaypointActionType): void {
   const wp = mission.value.waypoints[wpIndex];
   if (!wp) return;
+  commitUndoSnapshot();
   const action: WaypointAction = {
     id: `act_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 5)}`,
     type,
+    ...(type === 'takePhoto' ? { fileSuffix: `shot_${wp.actions.length + 1}` } : {}),
     ...(type === 'gimbalRotate' ? { gimbalPitchDeg: -45 } : {}),
     ...(type === 'orientedShoot'
       ? { gimbalPitchDeg: wp.gimbalPitchDeg ?? -20, aircraftHeadingDeg: wp.headingDeg ?? 0 }
@@ -613,9 +778,21 @@ export function addWaypointAction(wpIndex: number, type: WaypointActionType): vo
   updateWaypointAt(wpIndex, { actions: [...wp.actions, action] }, true);
 }
 
+export function updateWaypointAction(
+  wpIndex: number,
+  actionId: string,
+  patch: Partial<WaypointAction>,
+): void {
+  const wp = mission.value.waypoints[wpIndex];
+  if (!wp) return;
+  const nextActions = wp.actions.map((a) => (a.id === actionId ? { ...a, ...patch } : a));
+  updateWaypointAt(wpIndex, { actions: nextActions }, false);
+}
+
 export function removeWaypointAction(wpIndex: number, actionId: string): void {
   const wp = mission.value.waypoints[wpIndex];
   if (!wp) return;
+  commitUndoSnapshot();
   updateWaypointAt(
     wpIndex,
     { actions: wp.actions.filter((a) => a.id !== actionId) },
@@ -632,6 +809,7 @@ export function handleMapClick(pos: GeoPoint3D): void {
   }
   if (tool === 'pickCenter') {
     if (mission.value.solidParams) {
+      commitUndoSnapshot();
       mission.value.solidParams.center = { lng: pos.lng, lat: pos.lat };
       setTool('select');
       scheduleCompile(true);
@@ -644,10 +822,22 @@ export function handleMapClick(pos: GeoPoint3D): void {
   }
 }
 
-export function finishDrawing(): void {
+export function finishDrawing(): boolean {
   const tool = interactionTool.value;
   const pts = [...draftVertices.value];
-  if (tool === 'drawPolygon' && pts.length >= 3) {
+  const needsPoly = tool === 'drawPolygon' || tool === 'drawNfz';
+  const minPts = needsPoly ? 3 : 2;
+
+  if (pts.length < minPts) {
+    pushToast(
+      'warning',
+      needsPoly ? messages.value.toast.drawNeedMorePolygon : messages.value.toast.drawNeedMorePolyline,
+    );
+    return false;
+  }
+
+  if (tool === 'drawPolygon') {
+    commitUndoSnapshot();
     if ((mission.value.type === 'mapping2d' || mission.value.type === 'mapping3d') && mission.value.areaParams) {
       mission.value.areaParams.polygon = pts;
       scheduleCompile(true);
@@ -656,7 +846,8 @@ export function finishDrawing(): void {
       mission.value.patrolParams.polygon = pts;
       scheduleCompile(true);
     }
-  } else if (tool === 'drawPolyline' && pts.length >= 2) {
+  } else if (tool === 'drawPolyline') {
+    commitUndoSnapshot();
     if (mission.value.type === 'mappingStrip' && mission.value.stripParams) {
       mission.value.stripParams.polyline = pts;
       scheduleCompile(true);
@@ -668,10 +859,11 @@ export function finishDrawing(): void {
       mission.value.patrolParams.route = pts;
       scheduleCompile(true);
     }
-  } else if (tool === 'drawNfz' && pts.length >= 3) {
+  } else if (tool === 'drawNfz') {
+    const idx = nfzs.value.length + 1;
     const newZone: NoFlyZone = {
       id: `nfz_${Date.now().toString(36)}`,
-      name: `NFZ Zone ${nfzs.value.length + 1}`,
+      name: locale.value === 'zh' ? `禁飞区 ${idx}` : `NFZ Zone ${idx}`,
       polygon: pts,
       minAltM: 0,
       maxAltM: 150,
@@ -681,10 +873,34 @@ export function finishDrawing(): void {
     setNoFlyZones([...nfzs.value, newZone]);
   }
   setTool('select');
+  return true;
+}
+
+/**
+ * Consistent draw toggle across RightInspector and LeftSidebar:
+ * - If not active -> enters tool mode.
+ * - If active with 0 vertices -> cancels cleanly back to 'select'.
+ * - If active with vertices -> finishes drawing (or warns if < min vertices).
+ */
+export function toggleDrawingTool(tool: 'drawPolygon' | 'drawPolyline' | 'drawNfz'): void {
+  if (interactionTool.value === tool) {
+    if (draftVertices.value.length === 0) {
+      setTool('select');
+    } else {
+      finishDrawing();
+    }
+    return;
+  }
+  setTool(tool);
+  if (isNarrowViewport()) {
+    leftDrawerOpen.value = false;
+    rightDrawerOpen.value = false;
+  }
 }
 
 // ---- Quick Campus Snaps for Mode Panels ----
 export function applyDemoGeometryForActiveMode(): void {
+  commitUndoSnapshot();
   const t = mission.value.type;
   if ((t === 'mapping2d' || t === 'mapping3d') && mission.value.areaParams) {
     mission.value.areaParams.polygon = DEMO_SURVEY_POLYGON.map((p) => ({ ...p }));
@@ -699,7 +915,7 @@ export function applyDemoGeometryForActiveMode(): void {
     }
   } else if (t === 'surfaceInspect' && mission.value.surfaceInspectParams) {
     mission.value.surfaceInspectParams.volumes = [
-      { ...JSON.parse(JSON.stringify(DEMO_CAMPUS_VOLUMES[0])), baseHeightM: 14 },
+      { ...cloneJson(DEMO_CAMPUS_VOLUMES[0]!), baseHeightM: 14 },
     ];
   } else if (t === 'targetDetection' && mission.value.patrolParams) {
     mission.value.patrolParams.route = DEMO_PATROL_ROUTE.map((p) => ({ ...p }));
@@ -709,7 +925,7 @@ export function applyDemoGeometryForActiveMode(): void {
 }
 
 export function applyGsdToAreaAltitude(targetGsdCm: number): void {
-  if (!mission.value.areaParams) return;
+  if (!mission.value.areaParams || !Number.isFinite(targetGsdCm)) return;
   const alt = computeAltitudeForGsd(targetGsdCm, activeDrone.value.camera, 1);
   mission.value.areaParams.targetGsdCm = targetGsdCm;
   mission.value.areaParams.altitudeM = Math.max(15, Math.min(450, Math.round(alt)));
@@ -727,7 +943,7 @@ export function setNoFlyZones(next: NoFlyZone[]): void {
 export function addDemoNfzNearCampus(): void {
   const zone: NoFlyZone = {
     id: `nfz_demo_${Date.now().toString(36)}`,
-    name: 'East Heliport Restricted Airspace',
+    name: locale.value === 'zh' ? '东侧直升机坪禁飞区' : 'East Heliport Restricted Airspace',
     polygon: DEMO_NFZ_POLYGON.map((p) => ({ ...p })),
     minAltM: 0,
     maxAltM: 140,
@@ -743,58 +959,70 @@ export function removeNfz(id: string): void {
   setNoFlyZones(nfzs.value.filter((z) => z.id !== id));
 }
 
-export async function importNfzGeoJsonFile(file: File): Promise<void> {
-  const text = await file.text();
-  const parsed = JSON.parse(text) as {
-    type?: string;
-    features?: Array<{
-      properties?: { name?: string; maxAltM?: number };
+export async function importNfzGeoJsonFile(file: File): Promise<boolean> {
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text) as {
+      type?: string;
+      features?: Array<{
+        properties?: { name?: string; maxAltM?: number };
+        geometry?: { type?: string; coordinates?: number[][][] };
+      }>;
       geometry?: { type?: string; coordinates?: number[][][] };
-    }>;
-    geometry?: { type?: string; coordinates?: number[][][] };
-    coordinates?: number[][][];
-  };
-  const added: NoFlyZone[] = [];
-  const features =
-    parsed.type === 'FeatureCollection' && Array.isArray(parsed.features)
-      ? parsed.features
-      : [{ properties: { name: file.name.replace(/\.[^.]+$/, '') }, geometry: parsed.geometry ?? parsed }];
+      coordinates?: number[][][];
+    };
+    const added: NoFlyZone[] = [];
+    const features =
+      parsed.type === 'FeatureCollection' && Array.isArray(parsed.features)
+        ? parsed.features
+        : [{ properties: { name: file.name.replace(/\.[^.]+$/, '') }, geometry: parsed.geometry ?? parsed }];
 
-  for (const feat of features) {
-    const geom = feat.geometry as { type?: string; coordinates?: number[][][] } | undefined;
-    if (geom?.type === 'Polygon' && Array.isArray(geom.coordinates?.[0])) {
-      const ring = geom.coordinates[0]
-        .filter((c) => Array.isArray(c) && c.length >= 2)
-        .map((c) => ({ lng: Number(c[0]), lat: Number(c[1]) }));
-      if (ring.length >= 3) {
-        added.push({
-          id: `nfz_gj_${Date.now().toString(36)}_${added.length}`,
-          name: feat.properties?.name || `Imported NFZ ${nfzs.value.length + added.length + 1}`,
-          polygon: ring,
-          minAltM: 0,
-          maxAltM: feat.properties?.maxAltM ?? 150,
-          severity: 'prohibited',
-          source: file.name,
-        });
+    for (const feat of features) {
+      const geom = feat.geometry as { type?: string; coordinates?: number[][][] } | undefined;
+      if (geom?.type === 'Polygon' && Array.isArray(geom.coordinates?.[0])) {
+        const ring = geom.coordinates[0]
+          .filter((c) => Array.isArray(c) && c.length >= 2 && Number.isFinite(Number(c[0])) && Number.isFinite(Number(c[1])))
+          .map((c) => ({ lng: Number(c[0]), lat: Number(c[1]) }));
+        if (ring.length >= 3) {
+          const n = nfzs.value.length + added.length + 1;
+          added.push({
+            id: `nfz_gj_${Date.now().toString(36)}_${added.length}`,
+            name: feat.properties?.name || (locale.value === 'zh' ? `导入禁飞区 ${n}` : `Imported NFZ ${n}`),
+            polygon: ring,
+            minAltM: 0,
+            maxAltM: feat.properties?.maxAltM ?? 150,
+            severity: 'prohibited',
+            source: file.name,
+          });
+        }
       }
     }
-  }
-  if (added.length > 0) {
+    if (added.length === 0) {
+      pushToast('error', messages.value.toast.nfzEmptyError);
+      return false;
+    }
     setNoFlyZones([...nfzs.value, ...added]);
     pushToast('success', `${messages.value.toast.nfzImported} (${added.length})`);
+    return true;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    pushToast('error', `${messages.value.toast.nfzImportError}: ${detail}`);
+    return false;
   }
 }
 
 // ---- 3D Models & GeoTIFF DEM ----
-export async function load3DTilesUrl(url: string, name?: string): Promise<void> {
-  if (!sceneCtrl) return;
+export async function load3DTilesUrl(url: string, name?: string, rethrow = false): Promise<boolean> {
+  if (!sceneCtrl) return false;
   try {
     const item = await sceneCtrl.load3DTileset(url, name);
     loadedAssets.value = [...loadedAssets.value, item];
     pushToast('success', `${messages.value.toast.tilesLoaded}: ${item.name}`);
+    return true;
   } catch (err) {
     pushToast('error', `${messages.value.toast.tilesError}: ${(err as Error).message}`);
-    throw err;
+    if (rethrow) throw err;
+    return false;
   }
 }
 
@@ -810,15 +1038,17 @@ export function removeLoadedAsset(asset: LoadedAssetItem): void {
   loadedAssets.value = loadedAssets.value.filter((a) => a.id !== asset.id);
 }
 
-export async function loadGeoTiffFile(file: File): Promise<void> {
+export async function loadGeoTiffFile(file: File): Promise<boolean> {
   try {
     const buf = await file.arrayBuffer();
     const grid = await workerClient.parseGeoTiff(buf, file.name);
     elevationGrid.value = grid;
     scheduleCompile(true);
     pushToast('success', `${messages.value.toast.demLoaded} (${grid.width}×${grid.height})`);
+    return true;
   } catch (err) {
     pushToast('error', `${messages.value.toast.demError}: ${(err as Error).message}`);
+    return false;
   }
 }
 
@@ -833,7 +1063,8 @@ export function loadSampleCampusDem(): void {
     resolution: 48,
     baseElevationM: 6,
     hillHeightM: 22,
-    sourceName: 'Campus Synthetic Hill DEM (Sample)',
+    sourceName:
+      locale.value === 'zh' ? '园区示例山地高程 (DEM)' : 'Campus Synthetic Hill DEM (Sample)',
   });
   elevationGrid.value = grid;
   bottomDrawerOpen.value = true;
@@ -852,8 +1083,9 @@ export function stepFpvWaypoint(delta: -1 | 1): void {
 
 export function targetAllCampusVolumes(): void {
   if (mission.value.type !== 'surfaceInspect' || !mission.value.surfaceInspectParams) return;
+  commitUndoSnapshot();
   mission.value.surfaceInspectParams.volumes = DEMO_CAMPUS_VOLUMES.map((v) => ({
-    ...JSON.parse(JSON.stringify(v)),
+    ...cloneJson(v),
     baseHeightM: Math.max(14, v.baseHeightM),
   }));
   scheduleCompile(true);
@@ -901,7 +1133,7 @@ export async function importKmzBytes(bytes: Uint8Array | ArrayBuffer): Promise<{
 }> {
   try {
     const parsed = await workerClient.parseKmz(bytes);
-    // Refresh updatedAt so newly imported KMZ missions persist at the top after page reload
+    commitUndoSnapshot();
     parsed.mission.updatedAt = new Date().toISOString();
     mission.value = parsed.mission;
     compiled.value = parsed.compiled;
@@ -912,7 +1144,7 @@ export async function importKmzBytes(bytes: Uint8Array | ArrayBuffer): Promise<{
     selectedWaypointIndex.value = parsed.compiled.waypoints.length > 0 ? 0 : null;
     await persistCurrentMissionLocally();
     syncSceneVisuals();
-    sceneCtrl?.flyToMission(parsed.compiled.waypoints);
+    sceneCtrl?.flyToMission(parsed.compiled.waypoints, parsed.mission.config.heightMode);
     pushToast('success', `${messages.value.toast.kmzImported}: ${parsed.mission.name}`);
     return { mission: parsed.mission, warnings: parsed.warnings };
   } catch (err) {
@@ -921,9 +1153,15 @@ export async function importKmzBytes(bytes: Uint8Array | ArrayBuffer): Promise<{
   }
 }
 
-export async function importKmzFile(file: File): Promise<void> {
-  const buf = await file.arrayBuffer();
-  await importKmzBytes(buf);
+export async function importKmzFile(file: File): Promise<boolean> {
+  try {
+    const buf = await file.arrayBuffer();
+    await importKmzBytes(buf);
+    return true;
+  } catch {
+    // Error toast already displayed by importKmzBytes; prevent unhandled rejection in UI callers
+    return false;
+  }
 }
 
 // ---- Optional Local Server Sync ----
@@ -962,8 +1200,11 @@ export async function pullMissionsFromLocalServer(): Promise<void> {
   }
 }
 
-// ---- Animated 3D Flight Simulation Playback ----
-function buildPathCumulativeDistances(waypoints: Waypoint[]): number[] {
+// ---- Animated 3D Flight Simulation Playback (O(log N) cached cumulative distances) ----
+function getPathCumulativeDistances(waypoints: Waypoint[]): number[] {
+  const cached = cumDistCache.get(waypoints);
+  if (cached) return cached;
+
   const dists = [0];
   let acc = 0;
   for (let i = 1; i < waypoints.length; i += 1) {
@@ -974,7 +1215,22 @@ function buildPathCumulativeDistances(waypoints: Waypoint[]): number[] {
     acc += Math.hypot(horiz, vert);
     dists.push(acc);
   }
+  cumDistCache.set(waypoints, dists);
   return dists;
+}
+
+function findSegmentIndex(cum: number[], targetDist: number): number {
+  let lo = 0;
+  let hi = cum.length - 2;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (cum[mid]! <= targetDist) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
 }
 
 export function setSimulationProgress(progress01: number): void {
@@ -987,24 +1243,24 @@ export function setSimulationProgress(progress01: number): void {
   const clamped = Math.max(0, Math.min(1, progress01));
   simProgress.value = clamped;
 
-  const cum = buildPathCumulativeDistances(wps);
+  const cum = getPathCumulativeDistances(wps);
   const totalDist = cum[cum.length - 1] ?? 1;
   const targetDist = clamped * totalDist;
-
-  let segIdx = 0;
-  while (segIdx < cum.length - 2 && cum[segIdx + 1]! < targetDist) {
-    segIdx += 1;
-  }
+  const segIdx = findSegmentIndex(cum, targetDist);
 
   const a = wps[segIdx]!;
   const b = wps[segIdx + 1]!;
   const segLen = Math.max(0.001, cum[segIdx + 1]! - cum[segIdx]!);
   const t = Math.max(0, Math.min(1, (targetDist - cum[segIdx]!) / segLen));
 
+  const hm = mission.value.config.heightMode;
+  const altA = getWaypointVisualAlt(a, hm);
+  const altB = getWaypointVisualAlt(b, hm);
+
   const pos: GeoPoint3D = {
     lng: a.lng + (b.lng - a.lng) * t,
     lat: a.lat + (b.lat - a.lat) * t,
-    alt: a.alt + (b.alt - a.alt) * t,
+    alt: altA + (altB - altA) * t,
   };
   const hdg = a.headingDeg ?? bearingDeg(a, b);
   const speed = b.speedMs ?? mission.value.config.globalSpeedMs;

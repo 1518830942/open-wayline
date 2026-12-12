@@ -479,4 +479,186 @@ describe('OpenWaylineEditor <-> attachChildBridge full end-to-end handshake & RP
     editor.destroy();
     childBridge.destroy();
   });
+
+  it('S-01: attachChildBridge never trusts ?parentOrigin= to expand allowlist and rejects empty allowlist', async () => {
+    const editorOrigin = 'https://editor.openwayline.dev';
+    const attackerOrigin = 'https://untrusted.attacker.example';
+    const trustedOrigin = 'https://trusted.platform.example';
+    const { childWin, dispatchToChild } = createMockWindowPair(attackerOrigin, editorOrigin);
+
+    // Empty allowlist must throw
+    expect(() =>
+      attachChildBridge({
+        allowedParentOrigins: [],
+        targetWindow: childWin,
+        handlers: {},
+      }),
+    ).toThrow(/at least one/i);
+
+    // Omitting allowedParentOrigins defaults strictly to same-origin even when ?parentOrigin=attacker is in URL
+    const loadSpy = vi.fn(() => ({ loaded: true }));
+    const childBridge = attachChildBridge({
+      targetWindow: childWin,
+      handlers: { loadMission: loadSpy },
+    });
+    expect(childBridge.parentOrigin).toBe(editorOrigin);
+
+    dispatchToChild(
+      {
+        channel: BRIDGE_CHANNEL,
+        version: BRIDGE_PROTOCOL_VERSION,
+        kind: 'request',
+        id: 'atk-1',
+        command: 'loadMission',
+        payload: { mission: DEMO_MISSION },
+      },
+      attackerOrigin,
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(loadSpy).not.toHaveBeenCalled();
+    childBridge.destroy();
+
+    // Explicit multi-origin allowlist honors ?parentOrigin ONLY when it is in the allowlist
+    const pair2 = createMockWindowPair(trustedOrigin, editorOrigin);
+    const bridge2 = attachChildBridge({
+      allowedParentOrigins: ['https://primary.example', trustedOrigin],
+      targetWindow: pair2.childWin,
+      handlers: {},
+    });
+    expect(bridge2.parentOrigin).toBe(trustedOrigin);
+    bridge2.destroy();
+  });
+
+  it('S-02 & S-08: blocks javascript:/data: editorUrl even with explicit targetOrigin and avoids listener leaks on mount failure', () => {
+    const { hostWin } = createMockWindowPair('https://host.example', 'https://editor.example');
+
+    expect(
+      () =>
+        new OpenWaylineEditor({
+          editorUrl: 'javascript:void(0)',
+          targetOrigin: 'https://editor.example',
+          hostWindow: hostWin,
+        }),
+    ).toThrow(/Unsupported origin protocol/i);
+
+    expect(
+      () =>
+        new OpenWaylineEditor({
+          editorUrl: 'data:text/html,<h1>bad</h1>',
+          targetOrigin: 'https://editor.example',
+          hostWindow: hostWin,
+        }),
+    ).toThrow(/Unsupported origin protocol/i);
+
+    // Throwing appendChild must not leak window message listeners
+    const addSpy = vi.spyOn(hostWin, 'addEventListener');
+    const throwingContainer = {
+      appendChild() {
+        throw new Error('DOM append blocked');
+      },
+    } as unknown as HTMLElement;
+
+    const editor = new OpenWaylineEditor({
+      editorUrl: 'https://editor.example',
+      hostWindow: hostWin,
+    });
+    expect(() => editor.mount(throwingContainer)).toThrow('DOM append blocked');
+    expect(editor.isMounted).toBe(false);
+    expect(addSpy).not.toHaveBeenCalled();
+
+    // ALREADY_MOUNTED error message does not claim the same instance can be remounted after destroy
+    const realContainer = document.createElement('div');
+    document.body.appendChild(realContainer);
+    editor.mount(realContainer);
+    expect(() => editor.mount(realContainer)).toThrow(/create a new OpenWaylineEditor/i);
+    editor.destroy();
+  });
+
+  it('S-04: handles malformed postMessage responses and null event payloads without zombie promises or crashes', async () => {
+    const hostOrigin = 'https://platform.example.com';
+    const editorOrigin = 'https://editor.openwayline.dev';
+    const { hostWin, dispatchToHost } = createMockWindowPair(hostOrigin, editorOrigin);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+
+    const errorSpy = vi.fn();
+    const saveSpy = vi.fn();
+    const editor = new OpenWaylineEditor({
+      editorUrl: editorOrigin,
+      hostWindow: hostWin,
+      requestTimeoutMs: 60,
+      onError: errorSpy,
+      onSaveRequest: saveSpy,
+    });
+    editor.mount(container);
+
+    // Malformed ready event with payload: null must be ignored, NOT poison ready state
+    dispatchToHost(
+      {
+        channel: BRIDGE_CHANNEL,
+        version: BRIDGE_PROTOCOL_VERSION,
+        kind: 'event',
+        event: 'ready',
+        payload: null,
+      },
+      editorOrigin,
+    );
+    expect(editor.isReady).toBe(false);
+
+    // Valid ready event resolves waitUntilReady
+    dispatchToHost(
+      createEventMessage('ready', { protocolVersion: BRIDGE_PROTOCOL_VERSION }),
+      editorOrigin,
+    );
+    const info = await editor.waitUntilReady();
+    expect(info.protocolVersion).toBe(BRIDGE_PROTOCOL_VERSION);
+
+    // Malformed saveRequest events (null payload or non-binary kmzBytes) must not crash listener
+    expect(() =>
+      dispatchToHost(
+        {
+          channel: BRIDGE_CHANNEL,
+          version: BRIDGE_PROTOCOL_VERSION,
+          kind: 'event',
+          event: 'saveRequest',
+          payload: null,
+        },
+        editorOrigin,
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      dispatchToHost(
+        {
+          channel: BRIDGE_CHANNEL,
+          version: BRIDGE_PROTOCOL_VERSION,
+          kind: 'event',
+          event: 'saveRequest',
+          payload: { mission: DEMO_MISSION, kmzBytes: 'not-bytes' },
+        },
+        editorOrigin,
+      ),
+    ).not.toThrow();
+    expect(saveSpy).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(expect.objectContaining({ code: 'MALFORMED_EVENT' }));
+
+    // Malformed ok:false response missing error must NOT leave a zombie unsettled promise
+    const rpcPromise = editor.setTheme('light');
+    // Dispatch malformed error response (missing `error` object)
+    dispatchToHost(
+      {
+        channel: BRIDGE_CHANNEL,
+        version: BRIDGE_PROTOCOL_VERSION,
+        kind: 'response',
+        id: 'non-matching-or-malformed',
+        command: 'setTheme',
+        ok: false,
+      },
+      editorOrigin,
+    );
+    // Destroy must cleanly settle rpcPromise rather than leaving a zombie
+    editor.destroy();
+    await expect(rpcPromise).rejects.toMatchObject({ code: 'DESTROYED' });
+  });
 });

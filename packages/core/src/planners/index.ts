@@ -123,6 +123,10 @@ export function planMission(
 }
 
 export {
+  MAX_PLANNED_WAYPOINTS,
+  MIN_CUTTING_DISTANCE_M,
+} from './limits.js';
+export {
   planAreaMission,
   planFacadeMission,
   planPatrolMission,

@@ -46,7 +46,7 @@ export type EventListener<E extends EditorEventType> = (payload: EditorEventPayl
 
 export interface OpenWaylineEditorOptions {
   /**
-   * Full URL of the hosted OpenWayline web editor
+   * Full http(s) URL of the hosted OpenWayline web editor
    * (e.g. "https://wayline.example.com" or "http://localhost:5173").
    */
   editorUrl: string;
@@ -93,6 +93,10 @@ function generateRequestId(): string {
   requestSequence += 1;
   const rand = Math.random().toString(16).slice(2, 10);
   return `owl_${Date.now().toString(36)}_${requestSequence}_${rand}`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export class OpenWaylineEditor {
@@ -143,7 +147,9 @@ export class OpenWaylineEditor {
     this.options = options;
 
     const resolvedUrl = new URL(options.editorUrl, win.location?.href || 'http://localhost');
-    this.targetOrigin = normalizeOrigin(options.targetOrigin ?? resolvedUrl.origin);
+    // Unconditionally validate editorUrl protocol/origin so javascript:/data:/file: are always blocked
+    const editorOrigin = normalizeOrigin(resolvedUrl.href);
+    this.targetOrigin = options.targetOrigin ? normalizeOrigin(options.targetOrigin) : editorOrigin;
     this.editorUrl = this.buildIframeSrc(resolvedUrl);
 
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
@@ -188,7 +194,7 @@ export class OpenWaylineEditor {
     if (this.mounted) {
       throw new OpenWaylineBridgeError(
         'ALREADY_MOUNTED',
-        'OpenWaylineEditor is already mounted. Call destroy() before remounting.',
+        'OpenWaylineEditor is already mounted. Destroy this instance and create a new OpenWaylineEditor to mount again.',
       );
     }
 
@@ -217,10 +223,20 @@ export class OpenWaylineEditor {
       iframe.setAttribute('sandbox', this.options.sandbox);
     }
 
-    this.hostWindow.addEventListener('message', this.boundMessageHandler);
-    iframe.addEventListener('load', this.boundLoadHandler);
-
+    // Attach to DOM before binding listeners so a throwing appendChild cannot leak listeners
     targetEl.appendChild(iframe);
+    try {
+      this.hostWindow.addEventListener('message', this.boundMessageHandler);
+      iframe.addEventListener('load', this.boundLoadHandler);
+    } catch (err) {
+      this.hostWindow.removeEventListener('message', this.boundMessageHandler);
+      iframe.removeEventListener('load', this.boundLoadHandler);
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+      throw err;
+    }
+
     this.container = targetEl;
     this.iframe = iframe;
     this.mounted = true;
@@ -269,6 +285,7 @@ export class OpenWaylineEditor {
     this.destroyed = true;
     this.mounted = false;
     this.ready = false;
+    this.readyInfo = null;
 
     this.hostWindow.removeEventListener('message', this.boundMessageHandler);
     if (this.iframe) {
@@ -366,7 +383,14 @@ export class OpenWaylineEditor {
   async exportKmz(): Promise<HostCommandResults['exportKmz']> {
     await this.waitUntilReady();
     const result = await this.sendRawCommand('exportKmz', {});
-    const bytes = toUint8Array(result.kmzBytes);
+    if (!isPlainObject(result) || !('kmzBytes' in result)) {
+      throw new OpenWaylineBridgeError(
+        'INVALID_RESPONSE',
+        'Malformed exportKmz response from editor.',
+        'exportKmz',
+      );
+    }
+    const bytes = toUint8Array(result.kmzBytes as KmzBinaryData | number[]);
     return {
       ...result,
       kmzBytes: bytes,
@@ -429,8 +453,13 @@ export class OpenWaylineEditor {
     // Probe readiness in case the child emitted `ready` before host finished binding
     this.sendRawCommand('ping', {}, 3_000)
       .then((res) => {
-        if (res.ready && !this.ready && !this.destroyed) {
-          this.markReady({ protocolVersion: res.protocolVersion });
+        if (isPlainObject(res) && res.ready && !this.ready && !this.destroyed) {
+          this.markReady({
+            protocolVersion:
+              typeof res.protocolVersion === 'string'
+                ? res.protocolVersion
+                : BRIDGE_PROTOCOL_VERSION,
+          });
         }
       })
       .catch(() => {
@@ -462,11 +491,20 @@ export class OpenWaylineEditor {
       if (data.ok) {
         pending.resolve(data.result);
       } else {
+        const errPayload = isPlainObject(data.error) ? data.error : null;
+        const code =
+          errPayload && typeof errPayload.code === 'string'
+            ? errPayload.code
+            : 'MALFORMED_ERROR_RESPONSE';
+        const message =
+          errPayload && typeof errPayload.message === 'string'
+            ? errPayload.message
+            : 'Editor returned a malformed error response.';
         const err = new OpenWaylineBridgeError(
-          data.error.code,
-          data.error.message,
+          code,
+          message,
           data.command,
-          data.error.details,
+          errPayload?.details,
         );
         pending.reject(err);
       }
@@ -475,15 +513,44 @@ export class OpenWaylineEditor {
 
     if (isBridgeEvent(data)) {
       if (data.event === 'ready') {
-        this.markReady(data.payload as EditorEventPayloads['ready']);
+        const raw = data.payload as Partial<EditorEventPayloads['ready']>;
+        const protocolVersion =
+          typeof raw.protocolVersion === 'string' && raw.protocolVersion
+            ? raw.protocolVersion
+            : BRIDGE_PROTOCOL_VERSION;
+        const capabilities = Array.isArray(raw.capabilities)
+          ? raw.capabilities.filter((item): item is string => typeof item === 'string')
+          : undefined;
+        this.markReady(capabilities ? { protocolVersion, capabilities } : { protocolVersion });
         return;
       }
 
       if (data.event === 'saveRequest') {
-        const payload = data.payload as EditorEventPayloads['saveRequest'];
-        const normalized: EditorEventPayloads['saveRequest'] = payload.kmzBytes
-          ? { ...payload, kmzBytes: toUint8Array(payload.kmzBytes) }
-          : payload;
+        const payload = data.payload as Partial<EditorEventPayloads['saveRequest']>;
+        if (!isPlainObject(payload.mission)) {
+          this.dispatchEvent('error', {
+            code: 'MALFORMED_EVENT',
+            message: 'Received malformed saveRequest event without mission payload.',
+          });
+          return;
+        }
+        let kmzBytes: Uint8Array | undefined;
+        if (payload.kmzBytes !== undefined) {
+          try {
+            kmzBytes = toUint8Array(payload.kmzBytes as KmzBinaryData | number[]);
+          } catch (err) {
+            this.dispatchEvent('error', {
+              code: 'MALFORMED_EVENT',
+              message: err instanceof Error ? err.message : 'Invalid kmzBytes in saveRequest event.',
+            });
+            return;
+          }
+        }
+        const normalized: EditorEventPayloads['saveRequest'] = {
+          mission: payload.mission as unknown as BridgeMissionPayload,
+          ...(kmzBytes ? { kmzBytes } : {}),
+          ...(typeof payload.fileName === 'string' ? { fileName: payload.fileName } : {}),
+        };
         this.dispatchEvent('saveRequest', normalized);
         return;
       }

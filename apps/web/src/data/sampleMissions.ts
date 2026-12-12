@@ -357,6 +357,7 @@ export const CAMPUS_SAMPLE_PRESETS: SamplePresetMeta[] = [
   { type: 'waypoint', labelEn: 'Campus 3D Waypoint Tour', labelZh: '园区三维航点巡游', tag: 'WP' },
   { type: 'facade', labelEn: 'Tower South Facade Scan', labelZh: '主楼南立面精细扫描', tag: '3D' },
   { type: 'mappingPrism', labelEn: 'Tower 3D Prism Wrap', labelZh: '主楼立体棱柱环绕', tag: '3D' },
+  { type: 'mappingCylinder', labelEn: 'Tower 360° Cylinder Orbit', labelZh: '主楼 360° 圆柱环绕', tag: 'ORBIT' },
   { type: 'surfaceInspect', labelEn: 'Building Envelope Inspect', labelZh: '贴近建筑表面巡检', tag: '3D' },
   { type: 'mapping2d', labelEn: 'Campus 2D Orthophoto', labelZh: '园区二维正射建图', tag: '2D' },
   { type: 'mapping3d', labelEn: 'Campus 5-Way Oblique 3D', labelZh: '园区五向倾斜三维', tag: '5-WAY' },

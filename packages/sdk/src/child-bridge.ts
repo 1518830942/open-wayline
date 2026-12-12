@@ -3,6 +3,10 @@
  *
  * Enforces strict parent origin verification, handles request/response
  * correlation IDs, and provides typed event emission back to the host.
+ *
+ * SECURITY: Never trusts query parameters (`?parentOrigin=`) or `document.referrer`
+ * to expand the origin allowlist. When `allowedParentOrigins` is omitted, defaults
+ * strictly to same-origin (`window.location.origin`).
  */
 
 import {
@@ -31,8 +35,10 @@ export type ChildCommandHandlers = {
 
 export interface AttachChildBridgeOptions {
   /**
-   * Explicit allowed parent origin(s). Must be http(s) origins (no wildcards).
-   * When omitted, tries to derive the origin from `?parentOrigin=...` or `document.referrer`.
+   * Explicit allowed parent origin(s). Must be non-empty http(s) origins (no wildcards).
+   * When omitted, defaults strictly to same-origin (`window.location.origin`).
+   * Query parameter `?parentOrigin=` is NEVER added to the allowlist; it is only
+   * used to select which already-allowed origin receives the initial `ready` event.
    */
   allowedParentOrigins?: string | readonly string[];
   /** Command handler implementations registered by the embedded editor */
@@ -58,36 +64,45 @@ function resolveAllowedOrigins(
   explicit?: string | readonly string[],
   win?: Window,
 ): string[] {
-  if (explicit) {
+  if (explicit !== undefined) {
     const raw = typeof explicit === 'string' ? [explicit] : [...explicit];
-    return raw.map((origin) => normalizeOrigin(origin));
+    if (raw.length === 0) {
+      throw new Error(
+        'allowedParentOrigins must contain at least one explicit http(s) origin.',
+      );
+    }
+    const normalized = raw.map((origin) => normalizeOrigin(origin));
+    return Array.from(new Set(normalized));
   }
 
-  const resolved: string[] = [];
-  if (win?.location?.search) {
+  // Strictly default to same-origin only; NEVER trust ?parentOrigin or document.referrer
+  const selfOrigin = win?.location?.origin;
+  if (selfOrigin && selfOrigin !== 'null') {
+    return [normalizeOrigin(selfOrigin)];
+  }
+
+  throw new Error(
+    'Unable to determine a strict parent origin for the OpenWayline child bridge. Pass explicit `allowedParentOrigins`.',
+  );
+}
+
+function resolveInitialParentOrigin(allowedOrigins: readonly string[], win: Window): string {
+  // If ?parentOrigin=... is present AND already permitted by allowedOrigins, target it first
+  if (win.location?.search) {
     const params = new URLSearchParams(win.location.search);
-    const parentOriginParam = params.get('parentOrigin');
-    if (parentOriginParam) {
-      resolved.push(normalizeOrigin(parentOriginParam));
+    const hint = params.get('parentOrigin');
+    if (hint) {
+      try {
+        const normalizedHint = normalizeOrigin(hint);
+        if (isOriginAllowed(normalizedHint, allowedOrigins)) {
+          return normalizedHint;
+        }
+      } catch {
+        // Ignore malformed hint
+      }
     }
   }
-  if (resolved.length === 0 && typeof document !== 'undefined' && document.referrer) {
-    try {
-      resolved.push(normalizeOrigin(document.referrer));
-    } catch {
-      // Ignore non-http(s) referrer
-    }
-  }
-  if (resolved.length === 0 && win?.location?.origin && win.location.origin !== 'null') {
-    resolved.push(normalizeOrigin(win.location.origin));
-  }
-
-  if (resolved.length === 0) {
-    throw new Error(
-      'Unable to determine an explicit parent origin for the OpenWayline child bridge. Pass allowedParentOrigins or ?parentOrigin=https://host.example.com.',
-    );
-  }
-  return resolved;
+  return allowedOrigins[0]!;
 }
 
 export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridgeHandle {
@@ -97,7 +112,7 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
   }
 
   const allowedOrigins = resolveAllowedOrigins(options.allowedParentOrigins, win);
-  let activeParentOrigin = allowedOrigins[0]!;
+  let activeParentOrigin = resolveInitialParentOrigin(allowedOrigins, win);
   let destroyed = false;
 
   const postToParent = (message: BridgeMessage, transfer?: Transferable[]): void => {
@@ -137,7 +152,9 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
     }
 
     const handler = options.handlers[request.command] as
-      | ((payload: HostCommandPayloads[HostCommandType]) => Promise<HostCommandResults[HostCommandType]> | HostCommandResults[HostCommandType])
+      | ((
+          payload: HostCommandPayloads[HostCommandType],
+        ) => Promise<HostCommandResults[HostCommandType]> | HostCommandResults[HostCommandType])
       | undefined;
 
     if (!handler) {
@@ -189,7 +206,10 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
       if (destroyed) return;
       const message = err instanceof Error ? err.message : String(err);
       const code =
-        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        err &&
+        typeof err === 'object' &&
+        'code' in err &&
+        typeof (err as { code?: unknown }).code === 'string'
           ? (err as { code: string }).code
           : 'COMMAND_FAILED';
       postToParent(createErrorResponse(request.id, request.command, code, message));

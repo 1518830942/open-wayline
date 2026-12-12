@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: OpenWayline Optional Mission & KMZ Validation API
-  version: 0.1.0
+  version: 1.0.0
   description: |
     Clean-room, vendor-neutral REST API contract for persisting drone wayline missions,
     managing No-Fly Zones (NFZ) and 3D scene/DEM asset catalogs, compiling missions to
@@ -96,6 +96,10 @@ paths:
                 $ref: '#/components/schemas/MissionRecord'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/missions/{id}:
     parameters:
@@ -111,6 +115,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MissionRecord'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
     put:
@@ -134,6 +140,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
     delete:
       tags: [Missions]
       operationId: deleteMission
@@ -145,12 +153,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DeleteResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
 
   /api/missions/{id}/kmz:
     parameters:
       - $ref: '#/components/parameters/ResourceId'
+      - name: includeNfz
+        in: query
+        required: false
+        description: When true (default), merges server-stored No-Fly Zones into safety checks during compilation.
+        schema:
+          type: boolean
+          default: true
     get:
       tags: [Missions]
       operationId: downloadMissionKmz
@@ -177,6 +194,8 @@ paths:
               schema:
                 type: string
                 format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -202,6 +221,10 @@ paths:
         required: true
         content:
           application/vnd.google-earth.kmz:
+            schema:
+              type: string
+              format: binary
+          application/zip:
             schema:
               type: string
               format: binary
@@ -241,6 +264,10 @@ paths:
         required: true
         content:
           application/vnd.google-earth.kmz:
+            schema:
+              type: string
+              format: binary
+          application/zip:
             schema:
               type: string
               format: binary
@@ -311,6 +338,10 @@ paths:
                 $ref: '#/components/schemas/NoFlyZoneRecord'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/nfz/{id}:
     parameters:
@@ -326,6 +357,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DeleteResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -356,6 +389,8 @@ paths:
                   total:
                     type: integer
                     minimum: 0
+        '400':
+          $ref: '#/components/responses/BadRequest'
     post:
       tags: [Models]
       operationId: createModel
@@ -375,6 +410,10 @@ paths:
                 $ref: '#/components/schemas/ModelAssetRecord'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/models/{id}:
     parameters:
@@ -390,6 +429,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DeleteResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -403,6 +444,7 @@ components:
         type: string
         minLength: 1
         maxLength: 128
+        pattern: '^[a-zA-Z0-9_-]{1,128}$'
 
   responses:
     BadRequest:
@@ -413,6 +455,12 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
     NotFound:
       description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: Resource with the specified ID already exists
       content:
         application/json:
           schema:
@@ -517,6 +565,7 @@ components:
       properties:
         id:
           type: string
+          pattern: '^[a-zA-Z0-9_-]{1,128}$'
         name:
           type: string
           minLength: 1
@@ -526,11 +575,22 @@ components:
           $ref: '#/components/schemas/MissionType'
         droneId:
           type: string
+          minLength: 1
         author:
           type: string
         config:
           type: object
           required: [takeoffPoint, heightMode, globalAltitudeM, globalSpeedMs]
+          properties:
+            takeoffPoint:
+              $ref: '#/components/schemas/GeoPoint3D'
+            heightMode:
+              $ref: '#/components/schemas/HeightMode'
+            globalAltitudeM:
+              type: number
+            globalSpeedMs:
+              type: number
+              exclusiveMinimum: 0
           additionalProperties: true
         waypoints:
           type: array
@@ -739,6 +799,7 @@ components:
       properties:
         id:
           type: string
+          pattern: '^[a-zA-Z0-9_-]{1,128}$'
         name:
           type: string
           minLength: 1
@@ -782,6 +843,7 @@ components:
       properties:
         id:
           type: string
+          pattern: '^[a-zA-Z0-9_-]{1,128}$'
         name:
           type: string
           minLength: 1

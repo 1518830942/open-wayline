@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { messages } from '../i18n';
 import {
   exportCurrentKmz,
@@ -11,10 +11,18 @@ import {
 } from '../store/studioStore';
 import AppIcon from './AppIcon.vue';
 
+const MAX_HIGHLIGHT_LINES = 260;
+const MAX_HIGHLIGHT_CHARS = 42_000;
+
 const activeTab = ref<'template' | 'waylines'>('template');
+const showFullRaw = ref(false);
 const copied = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const dropActive = ref(false);
+
+watch([activeTab, kmzModalOpen], () => {
+  showFullRaw.value = false;
+});
 
 const activeXml = computed(() =>
   activeTab.value === 'template' ? templateKml.value : waylinesWpml.value,
@@ -25,15 +33,42 @@ const sizeKb = computed(() => {
   return `${(bytes / 1024).toFixed(2)} KB`;
 });
 
+const previewMeta = computed(() => {
+  const raw = activeXml.value || '<!-- Compiling WPML 1.0.6 XML... -->';
+  const lines = raw.split('\n');
+  const totalLines = lines.length;
+  const isTruncated =
+    totalLines > MAX_HIGHLIGHT_LINES || raw.length > MAX_HIGHLIGHT_CHARS;
+
+  if (!isTruncated) {
+    return {
+      isTruncated: false,
+      shownLines: totalLines,
+      totalLines,
+      previewSlice: raw,
+    };
+  }
+
+  let previewSlice = lines.slice(0, MAX_HIGHLIGHT_LINES).join('\n');
+  if (previewSlice.length > MAX_HIGHLIGHT_CHARS) {
+    previewSlice = previewSlice.slice(0, MAX_HIGHLIGHT_CHARS);
+  }
+  const shownLines = previewSlice.split('\n').length;
+  return {
+    isTruncated: true,
+    shownLines,
+    totalLines,
+    previewSlice,
+  };
+});
+
 function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-const highlightedXml = computed(() => {
-  const escaped = escapeHtml(activeXml.value || '<!-- Compiling WPML 1.0.6 XML... -->');
+const highlightedPreview = computed(() => {
+  if (!kmzModalOpen.value || showFullRaw.value) return '';
+  const escaped = escapeHtml(previewMeta.value.previewSlice);
   return escaped.replace(
     /(&lt;\/?)([a-zA-Z0-9_:-]+)([^&]*?)(\/?&gt;)/g,
     (_m, open: string, tag: string, attrs: string, close: string) => {
@@ -45,6 +80,12 @@ const highlightedXml = computed(() => {
     },
   );
 });
+
+const truncationText = computed(() =>
+  messages.value.kmz.truncatedNotice
+    .replace('{shown}', String(previewMeta.value.shownLines))
+    .replace('{total}', String(previewMeta.value.totalLines)),
+);
 
 async function copyXml(): Promise<void> {
   try {
@@ -92,6 +133,7 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
         <button
           type="button"
           class="btn btn-ghost btn-icon"
+          :title="messages.kmz.close"
           data-testid="btn-close-kmz-modal"
           @click="kmzModalOpen = false"
         >
@@ -134,7 +176,28 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
         </div>
       </div>
 
-      <pre class="xml-viewer mono" data-testid="kmz-xml-content"><code v-html="highlightedXml" /></pre>
+      <div v-if="previewMeta.isTruncated" class="truncation-bar" data-testid="kmz-truncation-bar">
+        <span>{{ truncationText }}</span>
+        <button
+          type="button"
+          class="btn btn-sm"
+          data-testid="btn-toggle-full-xml"
+          @click="showFullRaw = !showFullRaw"
+        >
+          {{ showFullRaw ? messages.kmz.showPreview : messages.kmz.showFullRaw }}
+        </button>
+      </div>
+
+      <pre
+        v-if="!showFullRaw"
+        class="xml-viewer mono"
+        data-testid="kmz-xml-content"
+      ><code v-html="highlightedPreview" /></pre>
+      <pre
+        v-else
+        class="xml-viewer mono"
+        data-testid="kmz-xml-content"
+      >{{ activeXml }}</pre>
 
       <div
         class="import-dropzone"
@@ -211,6 +274,19 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
   padding: 8px 14px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.truncation-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border-accent);
+  color: var(--text-primary);
+  font-size: 11.5px;
 }
 
 .file-tabs,

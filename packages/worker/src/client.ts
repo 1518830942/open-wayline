@@ -38,10 +38,13 @@ export interface RequestCallOptions {
   channel?: string | null;
 }
 
-interface PendingEntry {
+interface PendingEntry<M extends WorkerMethod = WorkerMethod> {
   id: number;
   channel: string | null;
+  method: M;
+  payload: WorkerRequestMap[M];
   cancelled: boolean;
+  dispatchedInThread: boolean;
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
 }
@@ -57,9 +60,9 @@ function toDedicatedArrayBuffer(input: Uint8Array | ArrayBuffer): ArrayBuffer {
 
 /**
  * Typed client for OpenWayline Web Worker computation with:
- * - Latest-Wins cancellation per operation channel (prevents slider/drag lag)
+ * - Latest-Wins cancellation per operation channel + microtask coalescing (prevents burst queue waste)
  * - Transferable ArrayBuffer zero-copy binary transport for KMZ and GeoTIFF
- * - Automatic graceful fallback to in-thread execution when Web Workers are unavailable
+ * - Automatic graceful fallback (and in-flight replay) when Web Workers fail or are unavailable
  */
 export class WaylineWorkerClient {
   private worker: Worker | null = null;
@@ -78,10 +81,10 @@ export class WaylineWorkerClient {
               type: 'module',
             });
         this.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-          this.handleWorkerMessage(event.data);
+          this.handleWorkerMessage(event?.data);
         };
         this.worker.onerror = () => {
-          // If the worker fails to load (e.g. bundler/CSP quirk), fall back gracefully
+          // Worker crashed or failed to boot: gracefully switch to in-thread and replay in-flight work
           this.fallbackToInThread();
         };
         this.usingWorker = true;
@@ -102,24 +105,52 @@ export class WaylineWorkerClient {
         this.worker.terminate();
       } catch {
         // ignore termination errors
+      } finally {
+        this.worker = null;
       }
-      this.worker = null;
     }
     this.usingWorker = false;
+
+    if (this.disposed) return;
+
+    // Replay all non-cancelled in-flight requests in-thread so promises never hang or leak (C-09)
+    const inflight = Array.from(this.pending.values());
+    for (const entry of inflight) {
+      if (entry.cancelled) {
+        this.cleanupEntry(entry);
+        continue;
+      }
+      if (!entry.dispatchedInThread) {
+        this.runInThread(entry);
+      }
+    }
   }
 
-  private handleWorkerMessage(msg: WorkerResponse): void {
-    const entry = this.pending.get(msg.id);
-    if (!entry) return;
-    this.pending.delete(msg.id);
-    if (entry.channel && this.latestByChannel.get(entry.channel) === msg.id) {
+  private cleanupEntry(entry: PendingEntry): void {
+    this.pending.delete(entry.id);
+    if (entry.channel && this.latestByChannel.get(entry.channel) === entry.id) {
       this.latestByChannel.delete(entry.channel);
     }
-    if (entry.cancelled) return;
-    if (msg.ok) {
-      entry.resolve(msg.result);
+  }
+
+  private handleWorkerMessage(msg: unknown): void {
+    if (!msg || typeof msg !== 'object') return;
+    const response = msg as Partial<WorkerResponse>;
+    if (typeof response.id !== 'number') return;
+
+    const entry = this.pending.get(response.id);
+    if (!entry) return;
+    this.cleanupEntry(entry);
+    if (entry.cancelled || this.disposed) return;
+
+    if (response.ok === true) {
+      entry.resolve(response.result);
     } else {
-      entry.reject(new Error(msg.error));
+      const errMsg =
+        typeof (response as { error?: unknown }).error === 'string'
+          ? (response as { error: string }).error
+          : 'Worker returned malformed error response';
+      entry.reject(new Error(errMsg));
     }
   }
 
@@ -150,54 +181,75 @@ export class WaylineWorkerClient {
     }
 
     return new Promise<WorkerResultMap[M]>((resolve, reject) => {
-      const entry: PendingEntry = {
+      const entry: PendingEntry<M> = {
         id,
         channel,
+        method,
+        payload,
         cancelled: false,
+        dispatchedInThread: false,
         resolve: resolve as (v: unknown) => void,
         reject,
       };
-      this.pending.set(id, entry);
+      this.pending.set(id, entry as PendingEntry);
 
       if (this.usingWorker && this.worker) {
-        const req: WorkerRequest<M> = { id, method, payload };
-        try {
-          this.worker.postMessage(req, transferables);
-        } catch {
-          // If postMessage fails (e.g. non-clonable proxy), fall back to in-thread
-          this.runInThread(entry, method, payload);
+        const dispatchToWorker = () => {
+          if (entry.cancelled || this.disposed) {
+            this.cleanupEntry(entry as PendingEntry);
+            return;
+          }
+          if (!this.usingWorker || !this.worker) {
+            if (!entry.dispatchedInThread) {
+              this.runInThread(entry as PendingEntry);
+            }
+            return;
+          }
+          const req: WorkerRequest<M> = { id, method, payload };
+          try {
+            this.worker.postMessage(req, transferables);
+          } catch {
+            // Non-clonable proxy or detached buffer: fall back cleanly in-thread
+            if (!entry.dispatchedInThread) {
+              this.runInThread(entry as PendingEntry);
+            }
+          }
+        };
+
+        // Microtask-coalesce Latest-Wins channels so rapid synchronous bursts post only the latest request (C-14)
+        if (channel !== null) {
+          Promise.resolve().then(dispatchToWorker);
+        } else {
+          dispatchToWorker();
         }
       } else {
-        this.runInThread(entry, method, payload);
+        this.runInThread(entry as PendingEntry);
       }
     });
   }
 
-  private runInThread<M extends WorkerMethod>(
-    entry: PendingEntry,
-    method: M,
-    payload: WorkerRequestMap[M],
-  ): void {
+  private runInThread(entry: PendingEntry): void {
+    entry.dispatchedInThread = true;
     // Schedule via microtask so rapid synchronous bursts cancel superseded calls before computing
     Promise.resolve().then(async () => {
       if (entry.cancelled || this.disposed) {
-        this.pending.delete(entry.id);
+        this.cleanupEntry(entry);
         return;
       }
       try {
-        const { result } = await executeWorkerTask(method, payload);
-        if (entry.cancelled || this.disposed) return;
-        this.pending.delete(entry.id);
-        if (entry.channel && this.latestByChannel.get(entry.channel) === entry.id) {
-          this.latestByChannel.delete(entry.channel);
+        const { result } = await executeWorkerTask(entry.method, entry.payload);
+        if (entry.cancelled || this.disposed) {
+          this.cleanupEntry(entry);
+          return;
         }
+        this.cleanupEntry(entry);
         entry.resolve(result);
       } catch (err) {
-        if (entry.cancelled || this.disposed) return;
-        this.pending.delete(entry.id);
-        if (entry.channel && this.latestByChannel.get(entry.channel) === entry.id) {
-          this.latestByChannel.delete(entry.channel);
+        if (entry.cancelled || this.disposed) {
+          this.cleanupEntry(entry);
+          return;
         }
+        this.cleanupEntry(entry);
         entry.reject(err);
       }
     });
@@ -208,7 +260,8 @@ export class WaylineWorkerClient {
     options?: PlanMissionOptions,
     callOptions?: RequestCallOptions,
   ): Promise<CompiledWayline> {
-    const channel = callOptions?.channel === undefined ? 'plan' : callOptions.channel;
+    const channel =
+      callOptions?.channel === undefined ? 'plan' : callOptions.channel;
     return this.call('plan', { mission, options }, channel);
   }
 
@@ -226,7 +279,8 @@ export class WaylineWorkerClient {
     kmzBytes: Uint8Array | ArrayBuffer,
     callOptions?: RequestCallOptions,
   ): Promise<ParseKmzResult> {
-    const channel = callOptions?.channel === undefined ? null : callOptions.channel;
+    const channel =
+      callOptions?.channel === undefined ? null : callOptions.channel;
     const kmzBuffer = toDedicatedArrayBuffer(kmzBytes);
     return this.call('parseKmz', { kmzBuffer }, channel, [kmzBuffer]);
   }
@@ -250,7 +304,9 @@ export class WaylineWorkerClient {
     callOptions?: RequestCallOptions,
   ): Promise<CameraFrustum> {
     const channel =
-      callOptions?.channel === undefined ? 'computeFrustum' : callOptions.channel;
+      callOptions?.channel === undefined
+        ? 'computeFrustum'
+        : callOptions.channel;
     return this.call(
       'computeFrustum',
       { origin, yawDeg, pitchDeg, camera, options },
@@ -263,7 +319,8 @@ export class WaylineWorkerClient {
     sourceName?: string,
     callOptions?: RequestCallOptions,
   ): Promise<ElevationGrid> {
-    const channel = callOptions?.channel === undefined ? null : callOptions.channel;
+    const channel =
+      callOptions?.channel === undefined ? null : callOptions.channel;
     const buffer = toDedicatedArrayBuffer(input);
     return this.call('parseGeoTiff', { buffer, sourceName }, channel, [buffer]);
   }
@@ -288,9 +345,16 @@ export class WaylineWorkerClient {
     this.disposed = true;
     this.cancel();
     if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
+      try {
+        this.worker.terminate();
+      } catch {
+        // ignore termination errors so cleanup always finishes (C-09)
+      } finally {
+        this.worker = null;
+        this.usingWorker = false;
+      }
+    } else {
+      this.usingWorker = false;
     }
-    this.usingWorker = false;
   }
 }

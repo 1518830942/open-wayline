@@ -3,6 +3,7 @@ import { ref } from 'vue';
 import type {
   HeightMode,
   PatrolTargetType,
+  WaypointAction,
   WaypointActionType,
   WaypointTurnMode,
 } from '@open-wayline/core';
@@ -12,12 +13,16 @@ import {
   addWaypointAction,
   applyDemoGeometryForActiveMode,
   applyGsdToAreaAltitude,
+  canRedo,
+  canUndo,
+  commitUndoSnapshot,
   deleteWaypoint,
   droneCatalog,
   getSceneController,
   interactionTool,
   loadCampusSample,
   mission,
+  redoMission,
   removeWaypointAction,
   reorderWaypoint,
   rightDrawerOpen,
@@ -27,8 +32,12 @@ import {
   setTool,
   switchMissionMode,
   targetAllCampusVolumes,
+  toggleDrawingTool,
+  undoMission,
+  updateWaypointAction,
   updateWaypointAt,
 } from '../store/studioStore';
+import { getWaypointVisualAlt } from '../cesium/sceneController';
 import AppIcon from './AppIcon.vue';
 
 const newActionType = ref<WaypointActionType>('takePhoto');
@@ -69,7 +78,13 @@ const TURN_MODES: WaypointTurnMode[] = [
   'coordinateTurn',
 ];
 
-function toggleMapTool(tool: 'addWaypoint' | 'drawPolygon' | 'drawPolyline' | 'pickCenter'): void {
+const PANO_MODES: Array<'panoShot_360' | 'panoShot_180' | 'panoShot_wide'> = [
+  'panoShot_360',
+  'panoShot_180',
+  'panoShot_wide',
+];
+
+function toggleSimpleMapTool(tool: 'addWaypoint' | 'pickCenter'): void {
   if (interactionTool.value === tool) {
     setTool('select');
     return;
@@ -91,6 +106,7 @@ function toggleObliqueMode(): void {
 function togglePatrolTarget(target: PatrolTargetType): void {
   const pp = mission.value.patrolParams;
   if (!pp) return;
+  commitUndoSnapshot();
   if (pp.targetTypes.includes(target)) {
     pp.targetTypes = pp.targetTypes.filter((t) => t !== target);
   } else {
@@ -103,24 +119,64 @@ function flyToWaypoint(index: number): void {
   const wp = mission.value.waypoints[index];
   if (!wp) return;
   selectWaypoint(index);
-  getSceneController()?.flyToPoint({ lng: wp.lng, lat: wp.lat, alt: wp.alt }, 95);
+  getSceneController()?.flyToPoint(
+    { lng: wp.lng, lat: wp.lat, alt: getWaypointVisualAlt(wp, mission.value.config.heightMode) },
+    95,
+  );
 }
 
 function clearWaypoints(): void {
+  if (mission.value.waypoints.length === 0) return;
+  commitUndoSnapshot();
   mission.value.waypoints = [];
   selectedWaypointIndex.value = null;
   scheduleCompile(true);
 }
 
-function actionLabel(type: WaypointActionType, act?: { zoomRatio?: number; hoverTimeSec?: number; gimbalPitchDeg?: number; aircraftHeadingDeg?: number }): string {
+/**
+ * Safely parses numeric input without writing 0 or NaN when the user temporarily
+ * clears an input while backspacing.
+ */
+function parseValidNumber(ev: Event, min: number, max: number): number | null {
+  const raw = (ev.target as HTMLInputElement).value.trim();
+  if (raw === '') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  return num;
+}
+
+function onWaypointNumberInput(
+  idx: number,
+  field: 'alt' | 'speedMs' | 'headingDeg' | 'gimbalPitchDeg',
+  min: number,
+  max: number,
+  ev: Event,
+): void {
+  const val = parseValidNumber(ev, min, max);
+  if (val === null) return;
+  updateWaypointAt(idx, { [field]: val });
+}
+
+function onActionNumberInput(
+  wpIdx: number,
+  act: WaypointAction,
+  field: 'gimbalPitchDeg' | 'aircraftHeadingDeg' | 'zoomRatio' | 'hoverTimeSec',
+  min: number,
+  max: number,
+  ev: Event,
+): void {
+  const val = parseValidNumber(ev, min, max);
+  if (val === null) return;
+  updateWaypointAction(wpIdx, act.id, { [field]: val });
+}
+
+function actionTypeLabel(type: WaypointActionType): string {
   const map = messages.value.right.actionTypes as Record<string, string>;
-  const base = map[type] ?? type;
-  if (!act) return base;
-  if (type === 'zoom' && act.zoomRatio) return `${base} ${act.zoomRatio}×`;
-  if (type === 'hover' && act.hoverTimeSec) return `${base} ${act.hoverTimeSec}s`;
-  if (type === 'gimbalRotate' && act.gimbalPitchDeg !== undefined) return `${base} ${act.gimbalPitchDeg}°`;
-  if (type === 'rotateYaw' && act.aircraftHeadingDeg !== undefined) return `${base} ${act.aircraftHeadingDeg}°`;
-  return base;
+  return map[type] ?? type;
+}
+
+function turnModeLabel(tm: WaypointTurnMode): string {
+  return messages.value.right.turnModes[tm] ?? tm;
 }
 
 function patrolLabel(target: PatrolTargetType): string {
@@ -128,8 +184,8 @@ function patrolLabel(target: PatrolTargetType): string {
     person: messages.value.right.targetLabels.person,
     vehicle: messages.value.right.targetLabels.vehicle,
     boat: messages.value.right.targetLabels.vessel,
-    fire: messages.value.right.targetLabels.fire_smoke,
-    smoke: 'Smoke',
+    fire: messages.value.right.targetLabels.fire,
+    smoke: messages.value.right.targetLabels.smoke,
     custom: messages.value.right.targetLabels.anomaly,
   };
   return map[target];
@@ -144,10 +200,34 @@ function patrolLabel(target: PatrolTargetType): string {
     aria-label="Mission Parameter Inspector"
   >
     <div class="inspector-scroll">
-      <!-- Mission Identity -->
+      <!-- Mission Identity + Undo/Redo -->
       <div class="section-card">
         <div class="field-group" style="margin-bottom: 6px">
-          <label class="field-label">{{ messages.right.missionName }}</label>
+          <div class="field-label">
+            <span>{{ messages.right.missionName }}</span>
+            <div class="history-btns">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm history-btn"
+                :disabled="!canUndo"
+                :title="messages.header.undo"
+                data-testid="btn-undo"
+                @click="undoMission"
+              >
+                ↶
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm history-btn"
+                :disabled="!canRedo"
+                :title="messages.header.redo"
+                data-testid="btn-redo"
+                @click="redoMission"
+              >
+                ↷
+              </button>
+            </div>
+          </div>
           <input
             v-model="mission.name"
             class="input"
@@ -206,7 +286,7 @@ function patrolLabel(target: PatrolTargetType): string {
               type="number"
               min="1"
               max="20"
-              step="0.5"
+              step="any"
               @input="scheduleCompile()"
             />
           </div>
@@ -218,7 +298,7 @@ function patrolLabel(target: PatrolTargetType): string {
               type="number"
               min="-100"
               max="5000"
-              step="1"
+              step="any"
               @input="scheduleCompile()"
             />
           </div>
@@ -239,7 +319,7 @@ function patrolLabel(target: PatrolTargetType): string {
               class="btn btn-sm full-btn"
               :class="interactionTool === 'addWaypoint' ? 'btn-primary' : ''"
               data-testid="btn-add-waypoint-mode"
-              @click="toggleMapTool('addWaypoint')"
+              @click="toggleSimpleMapTool('addWaypoint')"
             >
               <AppIcon name="plus" :size="13" />
               {{
@@ -322,10 +402,7 @@ function patrolLabel(target: PatrolTargetType): string {
 
         <!-- Selected Waypoint Editor -->
         <div
-          v-if="
-            selectedWaypointIndex !== null &&
-            mission.waypoints[selectedWaypointIndex]
-          "
+          v-if="selectedWaypointIndex !== null && mission.waypoints[selectedWaypointIndex]"
           class="section-card"
           data-testid="selected-waypoint-editor"
         >
@@ -341,13 +418,11 @@ function patrolLabel(target: PatrolTargetType): string {
                 type="number"
                 min="2"
                 max="500"
-                step="1"
+                step="any"
+                required
+                data-testid="input-wp-alt"
                 :value="mission.waypoints[selectedWaypointIndex]!.alt"
-                @input="
-                  updateWaypointAt(selectedWaypointIndex, {
-                    alt: Number(($event.target as HTMLInputElement).value),
-                  })
-                "
+                @input="onWaypointNumberInput(selectedWaypointIndex, 'alt', 2, 500, $event)"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -357,16 +432,14 @@ function patrolLabel(target: PatrolTargetType): string {
                 type="number"
                 min="1"
                 max="20"
-                step="0.5"
+                step="any"
+                required
+                data-testid="input-wp-speed"
                 :value="
                   mission.waypoints[selectedWaypointIndex]!.speedMs ??
                   mission.config.globalSpeedMs
                 "
-                @input="
-                  updateWaypointAt(selectedWaypointIndex, {
-                    speedMs: Number(($event.target as HTMLInputElement).value),
-                  })
-                "
+                @input="onWaypointNumberInput(selectedWaypointIndex, 'speedMs', 1, 20, $event)"
               />
             </div>
           </div>
@@ -379,13 +452,9 @@ function patrolLabel(target: PatrolTargetType): string {
                 type="number"
                 min="-180"
                 max="360"
-                step="5"
+                step="any"
                 :value="mission.waypoints[selectedWaypointIndex]!.headingDeg ?? 0"
-                @input="
-                  updateWaypointAt(selectedWaypointIndex, {
-                    headingDeg: Number(($event.target as HTMLInputElement).value),
-                  })
-                "
+                @input="onWaypointNumberInput(selectedWaypointIndex, 'headingDeg', -180, 360, $event)"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -395,13 +464,9 @@ function patrolLabel(target: PatrolTargetType): string {
                 type="number"
                 min="-90"
                 max="35"
-                step="5"
+                step="any"
                 :value="mission.waypoints[selectedWaypointIndex]!.gimbalPitchDeg ?? -25"
-                @input="
-                  updateWaypointAt(selectedWaypointIndex, {
-                    gimbalPitchDeg: Number(($event.target as HTMLInputElement).value),
-                  })
-                "
+                @input="onWaypointNumberInput(selectedWaypointIndex, 'gimbalPitchDeg', -90, 35, $event)"
               />
             </div>
           </div>
@@ -410,6 +475,7 @@ function patrolLabel(target: PatrolTargetType): string {
             <label class="field-label">{{ messages.right.turnMode }}</label>
             <select
               class="select"
+              data-testid="select-turn-mode"
               :value="mission.waypoints[selectedWaypointIndex]!.turnMode ?? TURN_MODES[0]"
               @change="
                 updateWaypointAt(selectedWaypointIndex, {
@@ -417,38 +483,160 @@ function patrolLabel(target: PatrolTargetType): string {
                 })
               "
             >
-              <option v-for="tm in TURN_MODES" :key="tm" :value="tm">{{ tm }}</option>
+              <option v-for="tm in TURN_MODES" :key="tm" :value="tm">
+                {{ turnModeLabel(tm) }}
+              </option>
             </select>
           </div>
 
           <div class="divider" />
           <div class="section-title">{{ messages.right.actions }}</div>
-          <div class="action-chips">
+          <div class="action-editor-list" data-testid="wp-action-list">
             <div
               v-for="act in mission.waypoints[selectedWaypointIndex]!.actions"
               :key="act.id"
-              class="action-chip"
+              class="action-card"
+              :data-testid="`wp-action-${act.type}`"
             >
-              <span>{{ actionLabel(act.type, act) }}</span>
-              <button
-                type="button"
-                class="chip-x"
-                @click="removeWaypointAction(selectedWaypointIndex, act.id)"
-              >
-                ×
-              </button>
+              <div class="action-card-head">
+                <span class="action-card-title">{{ actionTypeLabel(act.type) }}</span>
+                <button
+                  type="button"
+                  class="chip-x"
+                  :title="messages.right.deleteWp"
+                  @click="removeWaypointAction(selectedWaypointIndex, act.id)"
+                >
+                  ×
+                </button>
+              </div>
+
+              <!-- Inline Editable Action Parameters for all configurable action types -->
+              <div v-if="act.type === 'gimbalRotate'" class="action-param-row">
+                <label>{{ messages.right.actionParamPitch }}</label>
+                <input
+                  class="input input-mini mono"
+                  type="number"
+                  min="-90"
+                  max="35"
+                  step="any"
+                  :value="act.gimbalPitchDeg ?? -45"
+                  @input="onActionNumberInput(selectedWaypointIndex, act, 'gimbalPitchDeg', -90, 35, $event)"
+                />
+              </div>
+
+              <div v-else-if="act.type === 'orientedShoot'" class="action-param-grid">
+                <label>
+                  <span>{{ messages.right.actionParamPitch }}</span>
+                  <input
+                    class="input input-mini mono"
+                    type="number"
+                    min="-90"
+                    max="35"
+                    step="any"
+                    :value="act.gimbalPitchDeg ?? -20"
+                    @input="onActionNumberInput(selectedWaypointIndex, act, 'gimbalPitchDeg', -90, 35, $event)"
+                  />
+                </label>
+                <label>
+                  <span>{{ messages.right.actionParamYaw }}</span>
+                  <input
+                    class="input input-mini mono"
+                    type="number"
+                    min="-180"
+                    max="360"
+                    step="any"
+                    :value="act.aircraftHeadingDeg ?? 0"
+                    @input="onActionNumberInput(selectedWaypointIndex, act, 'aircraftHeadingDeg', -180, 360, $event)"
+                  />
+                </label>
+              </div>
+
+              <div v-else-if="act.type === 'zoom'" class="action-param-row">
+                <label>{{ messages.right.actionParamZoom }}</label>
+                <input
+                  class="input input-mini mono"
+                  type="number"
+                  min="1"
+                  max="56"
+                  step="any"
+                  :value="act.zoomRatio ?? 2"
+                  @input="onActionNumberInput(selectedWaypointIndex, act, 'zoomRatio', 1, 56, $event)"
+                />
+              </div>
+
+              <div v-else-if="act.type === 'hover'" class="action-param-row">
+                <label>{{ messages.right.actionParamHover }}</label>
+                <input
+                  class="input input-mini mono"
+                  type="number"
+                  min="1"
+                  max="300"
+                  step="any"
+                  :value="act.hoverTimeSec ?? 3"
+                  @input="onActionNumberInput(selectedWaypointIndex, act, 'hoverTimeSec', 1, 300, $event)"
+                />
+              </div>
+
+              <div v-else-if="act.type === 'rotateYaw'" class="action-param-row">
+                <label>{{ messages.right.actionParamYaw }}</label>
+                <input
+                  class="input input-mini mono"
+                  type="number"
+                  min="-180"
+                  max="360"
+                  step="any"
+                  :value="act.aircraftHeadingDeg ?? 90"
+                  @input="onActionNumberInput(selectedWaypointIndex, act, 'aircraftHeadingDeg', -180, 360, $event)"
+                />
+              </div>
+
+              <div v-else-if="act.type === 'panoShot'" class="action-param-row">
+                <label>{{ messages.right.actionParamPano }}</label>
+                <select
+                  class="select input-mini"
+                  :value="act.panoMode ?? 'panoShot_360'"
+                  @change="
+                    updateWaypointAction(selectedWaypointIndex, act.id, {
+                      panoMode: ($event.target as HTMLSelectElement).value as
+                        | 'panoShot_360'
+                        | 'panoShot_180'
+                        | 'panoShot_wide',
+                    })
+                  "
+                >
+                  <option v-for="pm in PANO_MODES" :key="pm" :value="pm">
+                    {{ messages.right.panoModes[pm] }}
+                  </option>
+                </select>
+              </div>
+
+              <div v-else-if="act.type === 'takePhoto'" class="action-param-row">
+                <label>{{ messages.right.actionParamSuffix }}</label>
+                <input
+                  class="input input-mini mono"
+                  type="text"
+                  :value="act.fileSuffix ?? ''"
+                  @input="
+                    updateWaypointAction(selectedWaypointIndex, act.id, {
+                      fileSuffix: ($event.target as HTMLInputElement).value,
+                    })
+                  "
+                />
+              </div>
             </div>
           </div>
+
           <div class="action-add-row" style="margin-top: 6px">
-            <select v-model="newActionType" class="select" style="flex: 1">
+            <select v-model="newActionType" class="select" style="flex: 1" data-testid="select-new-action">
               <option v-for="at in ACTION_TYPES" :key="at" :value="at">
-                {{ actionLabel(at) }}
+                {{ actionTypeLabel(at) }}
               </option>
             </select>
             <button
               type="button"
               class="btn btn-sm btn-primary"
               style="flex: 0 0 34px"
+              data-testid="btn-add-action"
               @click="addWaypointAction(selectedWaypointIndex, newActionType)"
             >
               <AppIcon name="plus" :size="12" />
@@ -466,15 +654,14 @@ function patrolLabel(target: PatrolTargetType): string {
               type="button"
               class="btn btn-sm"
               :class="interactionTool === 'drawPolygon' ? 'btn-primary' : ''"
-              @click="toggleMapTool('drawPolygon')"
+              data-testid="btn-draw-polygon"
+              @click="toggleDrawingTool('drawPolygon')"
             >
-              {{ messages.right.drawPolygon }}
+              {{
+                interactionTool === 'drawPolygon' ? messages.left.stopDraw : messages.right.drawPolygon
+              }}
             </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              @click="applyDemoGeometryForActiveMode"
-            >
+            <button type="button" class="btn btn-sm" @click="applyDemoGeometryForActiveMode">
               {{ messages.right.demoPolygon }}
             </button>
           </div>
@@ -491,6 +678,7 @@ function patrolLabel(target: PatrolTargetType): string {
               min="25"
               max="280"
               step="1"
+              data-testid="slider-area-alt"
               @input="scheduleCompile()"
             />
           </div>
@@ -518,6 +706,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.areaParams.frontOverlapPct"
                 class="input mono"
                 type="number"
+                step="any"
                 min="30"
                 max="95"
                 @input="scheduleCompile()"
@@ -529,6 +718,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.areaParams.sideOverlapPct"
                 class="input mono"
                 type="number"
+                step="any"
                 min="30"
                 max="95"
                 @input="scheduleCompile()"
@@ -543,6 +733,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.areaParams.flightAngleDeg"
                 class="input mono"
                 type="number"
+                step="any"
                 min="0"
                 max="359"
                 @input="scheduleCompile()"
@@ -554,6 +745,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.areaParams.marginM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="0"
                 max="100"
                 @input="scheduleCompile()"
@@ -580,6 +772,7 @@ function patrolLabel(target: PatrolTargetType): string {
               v-model.number="mission.areaParams.obliqueGimbalPitchDeg"
               class="input mono"
               type="number"
+              step="any"
               min="-85"
               max="-20"
               @input="scheduleCompile()"
@@ -611,9 +804,12 @@ function patrolLabel(target: PatrolTargetType): string {
               type="button"
               class="btn btn-sm"
               :class="interactionTool === 'drawPolyline' ? 'btn-primary' : ''"
-              @click="toggleMapTool('drawPolyline')"
+              data-testid="btn-draw-polyline"
+              @click="toggleDrawingTool('drawPolyline')"
             >
-              {{ messages.right.drawPolyline }}
+              {{
+                interactionTool === 'drawPolyline' ? messages.left.stopDraw : messages.right.drawPolyline
+              }}
             </button>
             <button type="button" class="btn btn-sm" @click="applyDemoGeometryForActiveMode">
               {{ messages.right.demoCorridor }}
@@ -642,6 +838,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.stripParams.leftExtendM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="5"
                 max="300"
                 @input="scheduleCompile()"
@@ -653,6 +850,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.stripParams.rightExtendM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="5"
                 max="300"
                 @input="scheduleCompile()"
@@ -668,7 +866,7 @@ function patrolLabel(target: PatrolTargetType): string {
               type="number"
               min="0"
               max="2000"
-              step="20"
+              step="any"
               @input="scheduleCompile()"
             />
           </div>
@@ -680,6 +878,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.stripParams.frontOverlapPct"
                 class="input mono"
                 type="number"
+                step="any"
                 min="40"
                 max="95"
                 @input="scheduleCompile()"
@@ -691,6 +890,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.stripParams.sideOverlapPct"
                 class="input mono"
                 type="number"
+                step="any"
                 min="40"
                 max="95"
                 @input="scheduleCompile()"
@@ -709,9 +909,12 @@ function patrolLabel(target: PatrolTargetType): string {
               type="button"
               class="btn btn-sm"
               :class="interactionTool === 'drawPolyline' ? 'btn-primary' : ''"
-              @click="toggleMapTool('drawPolyline')"
+              data-testid="btn-draw-baseline"
+              @click="toggleDrawingTool('drawPolyline')"
             >
-              {{ messages.right.drawBaseline }}
+              {{
+                interactionTool === 'drawPolyline' ? messages.left.stopDraw : messages.right.drawBaseline
+              }}
             </button>
             <button type="button" class="btn btn-sm" @click="applyDemoGeometryForActiveMode">
               {{ messages.right.demoFacade }}
@@ -725,6 +928,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.facadeParams.bottomHeightM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="3"
                 max="300"
                 @input="scheduleCompile()"
@@ -736,6 +940,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.facadeParams.topHeightM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="6"
                 max="400"
                 @input="scheduleCompile()"
@@ -765,6 +970,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.facadeParams.frontOverlapPct"
                 class="input mono"
                 type="number"
+                step="any"
                 min="40"
                 max="90"
                 @input="scheduleCompile()"
@@ -776,6 +982,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.facadeParams.sideOverlapPct"
                 class="input mono"
                 type="number"
+                step="any"
                 min="40"
                 max="90"
                 @input="scheduleCompile()"
@@ -785,25 +992,25 @@ function patrolLabel(target: PatrolTargetType): string {
 
           <div class="field-row" style="margin-top: 8px">
             <div class="field-group" style="margin-bottom: 0">
-              <label class="field-label">Offset Side</label>
+              <label class="field-label">{{ messages.right.offsetSide }}</label>
               <select
                 v-model="mission.facadeParams.side"
                 class="select"
                 @change="scheduleCompile()"
               >
-                <option value="right">Right (Outward)</option>
-                <option value="left">Left</option>
+                <option value="right">{{ messages.right.sideRight }}</option>
+                <option value="left">{{ messages.right.sideLeft }}</option>
               </select>
             </div>
             <div class="field-group" style="margin-bottom: 0">
-              <label class="field-label">Pattern</label>
+              <label class="field-label">{{ messages.right.scanPattern }}</label>
               <select
                 v-model="mission.facadeParams.scanPattern"
                 class="select"
                 @change="scheduleCompile()"
               >
-                <option value="horizontal">Horizontal</option>
-                <option value="vertical">Vertical</option>
+                <option value="horizontal">{{ messages.right.patternHorizontal }}</option>
+                <option value="vertical">{{ messages.right.patternVertical }}</option>
               </select>
             </div>
           </div>
@@ -824,7 +1031,7 @@ function patrolLabel(target: PatrolTargetType): string {
               type="button"
               class="btn btn-sm"
               :class="interactionTool === 'pickCenter' ? 'btn-primary' : ''"
-              @click="toggleMapTool('pickCenter')"
+              @click="toggleSimpleMapTool('pickCenter')"
             >
               {{ messages.right.pickCenter }}
             </button>
@@ -840,6 +1047,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.solidParams.radiusM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="10"
                 max="200"
                 @input="scheduleCompile()"
@@ -851,6 +1059,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.solidParams.layerIntervalM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="5"
                 max="60"
                 @input="scheduleCompile()"
@@ -865,6 +1074,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.solidParams.bottomHeightM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="5"
                 max="300"
                 @input="scheduleCompile()"
@@ -876,6 +1086,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.solidParams.topHeightM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="10"
                 max="400"
                 @input="scheduleCompile()"
@@ -890,6 +1101,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.solidParams.standoffDistanceM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="5"
                 max="80"
                 @input="scheduleCompile()"
@@ -909,7 +1121,7 @@ function patrolLabel(target: PatrolTargetType): string {
           </div>
 
           <div class="toggle-row" style="margin-top: 6px">
-            <span>Clockwise Orbit</span>
+            <span>{{ messages.right.clockwiseOrbit }}</span>
             <button
               type="button"
               class="switch"
@@ -943,20 +1155,12 @@ function patrolLabel(target: PatrolTargetType): string {
         <div class="section-card">
           <div class="section-title">{{ messages.right.paramsSection }}</div>
           <div class="btn-row" style="margin-bottom: 10px">
-            <button
-              type="button"
-              class="btn btn-sm"
-              @click="applyDemoGeometryForActiveMode"
-            >
+            <button type="button" class="btn btn-sm" @click="applyDemoGeometryForActiveMode">
               <AppIcon name="building" :size="12" />
-              Main Tower
+              {{ messages.right.demoSurfaceVolume }}
             </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              @click="targetAllCampusVolumes"
-            >
-              Tower + Lab
+            <button type="button" class="btn btn-sm" @click="targetAllCampusVolumes">
+              {{ messages.right.demoSurfaceAll }}
             </button>
           </div>
 
@@ -982,6 +1186,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.surfaceInspectParams.horizontalSpacingM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="4"
                 max="50"
                 @input="scheduleCompile()"
@@ -993,6 +1198,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.surfaceInspectParams.verticalSpacingM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="4"
                 max="50"
                 @input="scheduleCompile()"
@@ -1001,7 +1207,7 @@ function patrolLabel(target: PatrolTargetType): string {
           </div>
 
           <div class="toggle-row" style="margin-top: 6px">
-            <span>Oriented Shoot Actions</span>
+            <span>{{ messages.right.orientedShootActions }}</span>
             <button
               type="button"
               class="switch"
@@ -1022,14 +1228,14 @@ function patrolLabel(target: PatrolTargetType): string {
         <div class="section-card">
           <div class="section-title">{{ messages.right.paramsSection }}</div>
           <div class="field-group">
-            <label class="field-label">Patrol Pattern</label>
+            <label class="field-label">{{ messages.right.patrolPattern }}</label>
             <select
               v-model="mission.patrolParams.mode"
               class="select"
               @change="scheduleCompile()"
             >
-              <option value="route">Perimeter Route</option>
-              <option value="area">Area Sweep Grid</option>
+              <option value="route">{{ messages.right.patrolModeRoute }}</option>
+              <option value="area">{{ messages.right.patrolModeArea }}</option>
             </select>
           </div>
           <div class="btn-row" style="margin-bottom: 10px">
@@ -1043,10 +1249,17 @@ function patrolLabel(target: PatrolTargetType): string {
                   : ''
               "
               @click="
-                toggleMapTool(mission.patrolParams.mode === 'area' ? 'drawPolygon' : 'drawPolyline')
+                toggleDrawingTool(
+                  mission.patrolParams.mode === 'area' ? 'drawPolygon' : 'drawPolyline',
+                )
               "
             >
-              {{ messages.right.drawPatrol }}
+              {{
+                interactionTool ===
+                (mission.patrolParams.mode === 'area' ? 'drawPolygon' : 'drawPolyline')
+                  ? messages.left.stopDraw
+                  : messages.right.drawPatrol
+              }}
             </button>
             <button type="button" class="btn btn-sm" @click="applyDemoGeometryForActiveMode">
               {{ messages.right.demoPatrol }}
@@ -1060,6 +1273,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.patrolParams.altitudeM"
                 class="input mono"
                 type="number"
+                step="any"
                 min="15"
                 max="200"
                 @input="scheduleCompile()"
@@ -1071,6 +1285,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 v-model.number="mission.patrolParams.scanHoverSec"
                 class="input mono"
                 type="number"
+                step="any"
                 min="0"
                 max="30"
                 @input="scheduleCompile()"
@@ -1121,6 +1336,18 @@ function patrolLabel(target: PatrolTargetType): string {
   min-height: 0;
   overflow-y: auto;
   padding: 10px;
+}
+
+.history-btns {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.history-btn {
+  height: 20px;
+  min-width: 22px;
+  padding: 0 5px;
+  font-size: 13px;
 }
 
 .mode-badge-line {
@@ -1206,32 +1433,85 @@ function patrolLabel(target: PatrolTargetType): string {
   gap: 1px;
 }
 
-.action-chips,
+.action-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.action-card {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+}
+
+.action-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.action-card-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.action-param-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.action-param-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 5px;
+}
+
+.action-param-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.input-mini {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  max-width: 120px;
+}
+
+.action-param-grid .input-mini {
+  max-width: none;
+}
+
 .target-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
 }
 
-.action-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 7px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  border: 1px solid var(--border-accent);
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 500;
-}
-
 .chip-x {
   border: none;
   background: transparent;
-  color: inherit;
-  padding: 0 2px;
+  color: var(--text-secondary);
+  padding: 0 4px;
+  font-size: 14px;
   font-weight: 700;
+}
+
+.chip-x:hover {
+  color: var(--danger);
 }
 
 .target-chip {

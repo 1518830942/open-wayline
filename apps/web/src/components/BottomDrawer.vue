@@ -2,29 +2,40 @@
 import { computed } from 'vue';
 import type { SafetyDomain, SafetyIssue } from '@open-wayline/core';
 import { locale, messages } from '../i18n';
+import { localizeSafetyIssue } from '../i18n/safetyI18n';
 import {
   activeWaypoints,
   bottomDrawerOpen,
   bottomTab,
   compiled,
   getSceneController,
+  mission,
   selectWaypoint,
   selectedWaypointIndex,
   type BottomTab,
 } from '../store/studioStore';
+import { getWaypointVisualAlt } from '../cesium/sceneController';
 import AppIcon from './AppIcon.vue';
 
-const DOMAINS: Array<{ key: SafetyDomain; short: string }> = [
-  { key: 'ALTITUDE_LIMIT', short: 'ALT' },
-  { key: 'TERRAIN_CLEARANCE', short: 'AGL' },
-  { key: 'SHUTTER_MOTION_BLUR', short: 'BLUR' },
-  { key: 'GIMBAL_LIMIT', short: 'GIM' },
-  { key: 'NFZ_CONFLICT', short: 'NFZ' },
-  { key: 'BATTERY_ENDURANCE', short: 'BAT' },
+const DOMAINS: SafetyDomain[] = [
+  'ALTITUDE_LIMIT',
+  'TERRAIN_CLEARANCE',
+  'SHUTTER_MOTION_BLUR',
+  'GIMBAL_LIMIT',
+  'NFZ_CONFLICT',
+  'BATTERY_ENDURANCE',
 ];
 
 const safety = computed(() => compiled.value?.safety ?? null);
 const profile = computed(() => compiled.value?.stats.elevationProfile ?? []);
+
+const localizedIssues = computed(() => {
+  const issues = safety.value?.issues ?? [];
+  return issues.map((issue) => ({
+    raw: issue,
+    text: localizeSafetyIssue(issue, locale.value),
+  }));
+});
 
 function openTab(tab: BottomTab): void {
   if (bottomTab.value === tab && bottomDrawerOpen.value) {
@@ -40,7 +51,10 @@ function flyToIssue(issue: SafetyIssue): void {
     selectWaypoint(issue.waypointIndex);
     const wp = activeWaypoints.value[issue.waypointIndex];
     if (wp) {
-      getSceneController()?.flyToPoint({ lng: wp.lng, lat: wp.lat, alt: wp.alt }, 95);
+      getSceneController()?.flyToPoint(
+        { lng: wp.lng, lat: wp.lat, alt: getWaypointVisualAlt(wp, mission.value.config.heightMode) },
+        95,
+      );
       return;
     }
   }
@@ -53,16 +67,21 @@ function flyToCompiledWp(index: number): void {
   selectWaypoint(index);
   const wp = activeWaypoints.value[index];
   if (wp) {
-    getSceneController()?.flyToPoint({ lng: wp.lng, lat: wp.lat, alt: wp.alt }, 95);
+    getSceneController()?.flyToPoint(
+      { lng: wp.lng, lat: wp.lat, alt: getWaypointVisualAlt(wp, mission.value.config.heightMode) },
+      95,
+    );
   }
 }
 
-// Interactive SVG Elevation Profile geometry
+// Interactive SVG Elevation Profile geometry on a unified MSL vertical datum:
+// Always plots `groundAltM + aglM` against `groundAltM` so AGL & terrain-following curves
+// visibly track undulating DEM ground terrain on the same Y-axis.
 const chartGeometry = computed(() => {
   const pts = profile.value;
   const W = 760;
   const H = 132;
-  const padL = 42;
+  const padL = 44;
   const padR = 16;
   const padT = 14;
   const padB = 22;
@@ -76,9 +95,15 @@ const chartGeometry = computed(() => {
   const maxDist = Math.max(1, pts[pts.length - 1]!.distanceM);
   let minY = Infinity;
   let maxY = -Infinity;
-  for (const p of pts) {
-    minY = Math.min(minY, p.groundAltM, p.flightAltM);
-    maxY = Math.max(maxY, p.groundAltM, p.flightAltM);
+  let peakMsl = -Infinity;
+
+  const displayFlights = pts.map((p) => p.groundAltM + p.aglM);
+  for (let i = 0; i < pts.length; i += 1) {
+    const g = pts[i]!.groundAltM;
+    const f = displayFlights[i]!;
+    minY = Math.min(minY, g, f);
+    maxY = Math.max(maxY, g, f);
+    peakMsl = Math.max(peakMsl, f);
   }
   minY = Math.min(0, Math.floor(minY - 5));
   maxY = Math.ceil(maxY + 12);
@@ -87,26 +112,48 @@ const chartGeometry = computed(() => {
   const mapX = (dist: number) => padL + (dist / maxDist) * plotW;
   const mapY = (alt: number) => padT + plotH - ((alt - minY) / spanY) * plotH;
 
-  const flightLine = pts.map((p) => `${mapX(p.distanceM).toFixed(1)},${mapY(p.flightAltM).toFixed(1)}`).join(' ');
-  const groundLine = pts.map((p) => `${mapX(p.distanceM).toFixed(1)},${mapY(p.groundAltM).toFixed(1)}`).join(' ');
+  const flightLine = pts
+    .map((p, i) => `${mapX(p.distanceM).toFixed(1)},${mapY(displayFlights[i]!).toFixed(1)}`)
+    .join(' ');
+  const groundLine = pts
+    .map((p) => `${mapX(p.distanceM).toFixed(1)},${mapY(p.groundAltM).toFixed(1)}`)
+    .join(' ');
   const groundArea = `${padL},${padT + plotH} ${groundLine} ${(padL + plotW).toFixed(1)},${padT + plotH}`;
 
-  const wpMarkers = pts
-    .filter((p) => typeof p.waypointIndex === 'number')
-    .map((p) => ({
-      index: p.waypointIndex!,
-      x: mapX(p.distanceM),
-      y: mapY(p.flightAltM),
-      alt: p.flightAltM,
-      agl: p.aglM,
-    }));
+  const wpMarkers: Array<{ index: number; x: number; y: number; alt: number; agl: number }> = [];
+  for (let i = 0; i < pts.length; i += 1) {
+    const p = pts[i]!;
+    if (typeof p.waypointIndex === 'number') {
+      wpMarkers.push({
+        index: p.waypointIndex,
+        x: mapX(p.distanceM),
+        y: mapY(displayFlights[i]!),
+        alt: displayFlights[i]!,
+        agl: p.aglM,
+      });
+    }
+  }
 
   const yTicks = [minY, Math.round((minY + maxY) / 2), maxY].map((val) => ({
     val,
     y: mapY(val),
   }));
 
-  return { W, H, padL, padT, plotW, plotH, maxDist, flightLine, groundLine, groundArea, wpMarkers, yTicks };
+  return {
+    W,
+    H,
+    padL,
+    padT,
+    plotW,
+    plotH,
+    maxDist,
+    peakMsl,
+    flightLine,
+    groundLine,
+    groundArea,
+    wpMarkers,
+    yTicks,
+  };
 });
 </script>
 
@@ -152,12 +199,12 @@ const chartGeometry = computed(() => {
         <div v-if="safety" class="domain-dots">
           <span
             v-for="d in DOMAINS"
-            :key="d.key"
+            :key="d"
             class="domain-chip mono"
-            :class="`st-${safety.domainStatus[d.key]}`"
-            :title="`${d.key}: ${safety.domainStatus[d.key]}`"
+            :class="`st-${safety.domainStatus[d]}`"
+            :title="`${messages.bottom.domains[d]}: ${safety.domainStatus[d]}`"
           >
-            {{ d.short }}
+            {{ messages.bottom.domainShort[d] }}
           </span>
         </div>
       </div>
@@ -171,7 +218,7 @@ const chartGeometry = computed(() => {
           @click="openTab('safety')"
         >
           <span class="tab-full">{{ messages.bottom.tabSafety }}</span>
-          <span class="tab-short">{{ locale === 'zh' ? '安全' : 'Safety' }}</span>
+          <span class="tab-short">{{ messages.bottom.tabSafetyShort }}</span>
         </button>
         <button
           type="button"
@@ -181,7 +228,7 @@ const chartGeometry = computed(() => {
           @click="openTab('profile')"
         >
           <span class="tab-full">{{ messages.bottom.tabProfile }}</span>
-          <span class="tab-short">{{ locale === 'zh' ? '剖面' : 'Profile' }}</span>
+          <span class="tab-short">{{ messages.bottom.tabProfileShort }}</span>
         </button>
         <button
           type="button"
@@ -191,7 +238,7 @@ const chartGeometry = computed(() => {
           @click="openTab('table')"
         >
           <span class="tab-full">{{ messages.bottom.tabTable }} ({{ activeWaypoints.length }})</span>
-          <span class="tab-short">{{ locale === 'zh' ? '航点' : 'WPs' }} ({{ activeWaypoints.length }})</span>
+          <span class="tab-short">{{ messages.bottom.tabTableShort }} ({{ activeWaypoints.length }})</span>
         </button>
         <button
           type="button"
@@ -209,35 +256,35 @@ const chartGeometry = computed(() => {
     <div v-if="bottomDrawerOpen" class="drawer-body">
       <!-- SAFETY TAB -->
       <div v-if="bottomTab === 'safety'" class="safety-panel" data-testid="safety-issues-panel">
-        <div v-if="!safety || safety.issues.length === 0" class="safety-empty">
+        <div v-if="!safety || localizedIssues.length === 0" class="safety-empty">
           <AppIcon name="check" :size="16" />
           <span>{{ messages.bottom.noIssues }}</span>
         </div>
         <div v-else class="issue-list">
           <div
-            v-for="issue in safety.issues"
-            :key="issue.id"
+            v-for="item in localizedIssues"
+            :key="item.raw.id"
             class="issue-row"
-            :class="`sev-${issue.severity}`"
+            :class="`sev-${item.raw.severity}`"
             data-testid="safety-issue-item"
           >
             <div class="issue-main">
-              <span class="badge" :class="issue.severity === 'error' ? 'badge-error' : 'badge-warn'">
-                {{ issue.domain }}
+              <span class="badge" :class="item.raw.severity === 'error' ? 'badge-error' : 'badge-warn'">
+                {{ item.text.domainLabel }}
               </span>
-              <strong>{{ issue.title }}</strong>
-              <span class="issue-msg">{{ issue.message }}</span>
+              <strong>{{ item.text.title }}</strong>
+              <span class="issue-msg">{{ item.text.message }}</span>
             </div>
             <button
-              v-if="typeof issue.waypointIndex === 'number' || issue.position"
+              v-if="typeof item.raw.waypointIndex === 'number' || item.raw.position"
               type="button"
               class="btn btn-sm"
-              @click="flyToIssue(issue)"
+              @click="flyToIssue(item.raw)"
             >
               <AppIcon name="target" :size="12" />
               {{ messages.bottom.flyToIssue }}
-              <span v-if="typeof issue.waypointIndex === 'number'" class="mono">
-                #{{ issue.waypointIndex + 1 }}
+              <span v-if="typeof item.raw.waypointIndex === 'number'" class="mono">
+                #{{ item.raw.waypointIndex + 1 }}
               </span>
             </button>
           </div>
@@ -253,9 +300,9 @@ const chartGeometry = computed(() => {
           <span class="legend-item">
             <i class="dot-ground" /> {{ messages.bottom.groundProfileLegend }}
           </span>
-          <span v-if="compiled" class="legend-stat mono">
+          <span v-if="compiled && chartGeometry" class="legend-stat mono">
             {{ messages.bottom.aglMin }}: {{ compiled.stats.minAglM.toFixed(1) }}m ·
-            {{ messages.bottom.maxAlt }}: {{ compiled.stats.maxAltitudeM.toFixed(1) }}m
+            {{ messages.bottom.maxAlt }}: {{ chartGeometry.peakMsl.toFixed(1) }}m
           </span>
         </div>
 
@@ -265,7 +312,6 @@ const chartGeometry = computed(() => {
           class="profile-svg"
           preserveAspectRatio="none"
         >
-          <!-- Horizontal grid ticks -->
           <g v-for="tick in chartGeometry.yTicks" :key="tick.val">
             <line
               :x1="chartGeometry.padL"
@@ -279,14 +325,10 @@ const chartGeometry = computed(() => {
             </text>
           </g>
 
-          <!-- Ground terrain polygon -->
           <polygon :points="chartGeometry.groundArea" class="ground-fill" />
           <polyline :points="chartGeometry.groundLine" class="ground-stroke" />
-
-          <!-- Flight altitude profile curve -->
           <polyline :points="chartGeometry.flightLine" class="flight-stroke" />
 
-          <!-- Clickable Waypoint nodes -->
           <circle
             v-for="m in chartGeometry.wpMarkers"
             :key="m.index"
@@ -296,10 +338,11 @@ const chartGeometry = computed(() => {
             :class="selectedWaypointIndex === m.index ? 'wp-dot-selected' : 'wp-dot'"
             @click="flyToCompiledWp(m.index)"
           >
-            <title>WP #{{ m.index + 1 }} · {{ m.alt.toFixed(1) }}m (AGL {{ m.agl.toFixed(1) }}m)</title>
+            <title>
+              #{{ m.index + 1 }} · {{ m.alt.toFixed(1) }}m MSL (AGL {{ m.agl.toFixed(1) }}m)
+            </title>
           </circle>
 
-          <!-- X distance label -->
           <text
             :x="chartGeometry.padL + chartGeometry.plotW"
             :y="chartGeometry.H - 4"
@@ -362,46 +405,31 @@ const chartGeometry = computed(() => {
   display: none;
 }
 
-@container (max-width: 820px) {
-  .domain-dots {
-    display: none;
-  }
-}
-
-@container (max-width: 620px) {
-  .tab-full {
-    display: none;
-  }
-  .tab-short {
-    display: inline;
-  }
-  .bar-tab {
-    padding: 0 7px;
-    font-size: 11px;
-  }
-}
-
 .drawer-bar {
   height: 36px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 0 10px;
+  gap: 6px;
+  padding: 0 8px;
   background: var(--bg-elevated);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.drawer-bar::-webkit-scrollbar {
-  display: none;
+  overflow: hidden;
 }
 
 .bar-left,
 .bar-tabs {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
+}
+
+.bar-left {
+  flex-shrink: 1;
+  overflow: hidden;
+}
+
+.bar-tabs {
   flex-shrink: 0;
 }
 
@@ -410,18 +438,22 @@ const chartGeometry = computed(() => {
   align-items: center;
   gap: 5px;
   height: 24px;
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: 999px;
   border: none;
   font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .domain-dots {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
+  flex-shrink: 0;
 }
 
 .domain-chip {
@@ -448,7 +480,7 @@ const chartGeometry = computed(() => {
 
 .bar-tab {
   height: 26px;
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
@@ -533,8 +565,9 @@ const chartGeometry = computed(() => {
 
 .profile-legend {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   font-size: 11px;
   color: var(--text-secondary);
 }
@@ -646,9 +679,42 @@ const chartGeometry = computed(() => {
   background: var(--accent-soft);
 }
 
-@media (max-width: 768px) {
+/* Container queries MUST sit AFTER base declarations so CSS cascade applies cleanly! */
+@container (max-width: 820px) {
   .domain-dots {
     display: none;
+  }
+}
+
+@container (max-width: 640px) {
+  .tab-full {
+    display: none;
+  }
+  .tab-short {
+    display: inline;
+  }
+  .bar-tab {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+  .bar-tabs {
+    gap: 3px;
+  }
+}
+
+@container (max-width: 430px) {
+  .drawer-bar {
+    padding: 0 5px;
+    gap: 4px;
+  }
+  .safety-pill {
+    padding: 0 6px;
+    font-size: 10px;
+    max-width: 132px;
+  }
+  .bar-tab {
+    padding: 0 5px;
+    font-size: 10.5px;
   }
 }
 </style>

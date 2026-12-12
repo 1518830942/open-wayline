@@ -10,7 +10,6 @@ import {
   clearElevationGrid,
   createNewMission,
   elevationGrid,
-  finishDrawing,
   getSceneController,
   importNfzGeoJsonFile,
   interactionTool,
@@ -34,9 +33,9 @@ import {
   serverConnected,
   serverUrl,
   setBasemap,
-  setTool,
   showDemoCampus,
   toggleDemoCampus,
+  toggleDrawingTool,
   type LeftTab,
 } from '../store/studioStore';
 import AppIcon, { type IconName } from './AppIcon.vue';
@@ -63,9 +62,11 @@ async function handleLoad3DTiles(): Promise<void> {
   if (!url) return;
   tilesLoading.value = true;
   try {
-    await load3DTilesUrl(url, tilesNameInput.value.trim() || undefined);
-    tilesUrlInput.value = '';
-    tilesNameInput.value = '';
+    const ok = await load3DTilesUrl(url, tilesNameInput.value.trim() || undefined, false);
+    if (ok) {
+      tilesUrlInput.value = '';
+      tilesNameInput.value = '';
+    }
   } finally {
     tilesLoading.value = false;
   }
@@ -96,17 +97,6 @@ async function handleNfzGeoJsonChange(ev: Event): Promise<void> {
     await importNfzGeoJsonFile(file);
   }
   input.value = '';
-}
-
-function toggleNfzDrawing(): void {
-  if (interactionTool.value === 'drawNfz') {
-    finishDrawing();
-  } else {
-    setTool('drawNfz');
-    if (window.innerWidth <= 900) {
-      leftDrawerOpen.value = false;
-    }
-  }
 }
 
 function selectBasemapProvider(provider: BuiltInBasemapId): void {
@@ -233,8 +223,12 @@ function flyToCampus(): void {
         <div class="section-card">
           <div class="section-title">
             <span>{{ messages.left.serverSyncTitle }}</span>
-            <span class="badge" :class="serverConnected ? 'badge-pass' : 'badge-info'">
-              {{ serverConnected ? messages.left.serverConnected : 'Offline' }}
+            <span
+              class="badge"
+              :class="serverConnected ? 'badge-pass' : 'badge-info'"
+              data-testid="server-sync-badge"
+            >
+              {{ serverConnected ? messages.left.serverConnected : messages.left.serverOffline }}
             </span>
           </div>
           <div class="field-group">
@@ -242,13 +236,23 @@ function flyToCampus(): void {
             <input v-model="serverUrl" class="input mono" type="url" />
           </div>
           <div class="btn-row">
-            <button type="button" class="btn btn-sm" @click="pushMissionToLocalServer">
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-testid="btn-server-push"
+              @click="pushMissionToLocalServer"
+            >
               <AppIcon name="server" :size="12" />
-              {{ messages.left.syncPush }}
+              <span>{{ messages.left.syncPush }}</span>
             </button>
-            <button type="button" class="btn btn-sm" @click="pullMissionsFromLocalServer">
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-testid="btn-server-pull"
+              @click="pullMissionsFromLocalServer"
+            >
               <AppIcon name="download" :size="12" />
-              {{ messages.left.syncPull }}
+              <span>{{ messages.left.syncPull }}</span>
             </button>
           </div>
         </div>
@@ -299,7 +303,7 @@ function flyToCampus(): void {
               v-model="tilesNameInput"
               class="input"
               type="text"
-              placeholder="Optional label (e.g. DJI Terra Mesh)"
+              :placeholder="messages.left.tiles3dLabelPlaceholder"
             />
           </div>
           <button
@@ -342,10 +346,10 @@ function flyToCampus(): void {
             data-testid="input-geotiff"
             @change="handleDemChange"
           />
-          <div class="btn-row">
-            <button type="button" class="btn btn-sm" style="flex: 1" @click="demInputRef?.click()">
+          <div class="btn-row" :class="{ single: !elevationGrid }">
+            <button type="button" class="btn btn-sm" @click="demInputRef?.click()">
               <AppIcon name="mountain" :size="13" />
-              {{ messages.left.uploadDem }}
+              <span>{{ messages.left.uploadDem }}</span>
             </button>
             <button
               v-if="elevationGrid"
@@ -364,7 +368,7 @@ function flyToCampus(): void {
             @click="loadSampleCampusDem"
           >
             <AppIcon name="sparkles" :size="12" />
-            Load Sample Campus Hill DEM
+            {{ messages.left.loadSampleDem }}
           </button>
           <div v-if="elevationGrid" class="dem-meta mono">
             {{ elevationGrid.sourceName || 'GeoTIFF DEM' }} · {{ elevationGrid.width }}×{{
@@ -414,6 +418,7 @@ function flyToCampus(): void {
             type="file"
             accept=".geojson,.json"
             class="sr-only"
+            data-testid="input-nfz-geojson"
             @change="handleNfzGeoJsonChange"
           />
 
@@ -423,7 +428,7 @@ function flyToCampus(): void {
               class="btn btn-sm full-btn"
               :class="interactionTool === 'drawNfz' ? 'btn-primary' : ''"
               data-testid="btn-draw-nfz"
-              @click="toggleNfzDrawing"
+              @click="toggleDrawingTool('drawNfz')"
             >
               <AppIcon name="shield" :size="13" />
               {{
@@ -453,7 +458,9 @@ function flyToCampus(): void {
               <div>
                 <div class="asset-name">{{ z.name }}</div>
                 <div class="asset-sub mono">
-                  {{ z.polygon.length }} pts · {{ z.minAltM ?? 0 }}–{{ z.maxAltM ?? 150 }}m
+                  {{ z.polygon.length }} {{ messages.left.nfzPtsSuffix }} · {{ z.minAltM ?? 0 }}–{{
+                    z.maxAltM ?? 150
+                  }}m
                 </div>
               </div>
               <button
@@ -483,8 +490,10 @@ function flyToCampus(): void {
               :data-testid="`basemap-${opt.id}`"
               @click="selectBasemapProvider(opt.id)"
             >
-              <span>{{ messages.left[opt.labelKey] }}</span>
-              <span v-if="opt.offline" class="badge badge-pass">OFFLINE</span>
+              <span class="basemap-label">{{ messages.left[opt.labelKey] }}</span>
+              <span v-if="opt.offline" class="badge badge-pass">
+                {{ messages.left.basemapOfflineBadge }}
+              </span>
             </button>
           </div>
 
@@ -497,12 +506,17 @@ function flyToCampus(): void {
                 :placeholder="messages.left.customUrlPlaceholder"
               />
             </div>
-            <div class="btn-row">
-              <select v-model="customMapScheme" class="select" style="width: 90px">
+            <div class="custom-row">
+              <select v-model="customMapScheme" class="select" style="width: 84px">
                 <option value="xyz">XYZ</option>
                 <option value="tms">TMS</option>
               </select>
-              <button type="button" class="btn btn-primary btn-sm" style="flex: 1" @click="applyCustomBasemap">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                style="flex: 1"
+                @click="applyCustomBasemap"
+              >
                 {{ messages.left.applyCustom }}
               </button>
             </div>
@@ -685,7 +699,31 @@ function flyToCampus(): void {
   width: 100%;
 }
 
+/* Even 2-column grid guarantees zero horizontal overflow inside the 288px sidebar */
 .btn-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.btn-row.single {
+  grid-template-columns: 1fr;
+}
+
+.btn-row > .btn {
+  width: 100%;
+  min-width: 0;
+  padding: 0 6px;
+  overflow: hidden;
+}
+
+.btn-row > .btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.custom-row {
   display: flex;
   gap: 6px;
 }
@@ -712,7 +750,7 @@ function flyToCampus(): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
   padding: 8px 9px;
   border-radius: var(--radius-sm);
@@ -721,6 +759,13 @@ function flyToCampus(): void {
   color: var(--text-primary);
   font-size: 12px;
   text-align: left;
+}
+
+.basemap-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .basemap-item.active {

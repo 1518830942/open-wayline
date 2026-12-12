@@ -1,5 +1,6 @@
 import {
   enuToWgs84,
+  isValidWgs84Coord,
   normalizeHeadingDeg,
   polygonCentroid,
   polygonSignedAreaEnu,
@@ -15,6 +16,11 @@ import type {
   Waypoint,
   WaypointAction,
 } from '../types.js';
+import {
+  MAX_PLANNED_WAYPOINTS,
+  filterValidGeoPoints,
+  sanitizePositiveSpeed,
+} from './limits.js';
 import type { PlannerOutput } from './waypoint.js';
 
 function createInspectionActions(
@@ -77,12 +83,6 @@ function createInspectionActions(
   return actions;
 }
 
-/**
- * 3D Building Envelope & Surface-Normal Inspection Planner.
- * Generates normal-oriented viewpoints around building volumes and/or explicit
- * sampled surface points, compiling cleanly to universal WPML `waypoint` missions
- * with `orientedShoot` actions.
- */
 export function planSurfaceInspectMission(
   mission: Mission,
   drone: DroneProfile,
@@ -100,35 +100,44 @@ export function planSurfaceInspectMission(
     return { waypoints: [], segments: [], warnings };
   }
 
-  const standoffM = Math.max(params.minClearanceM || 3, params.standoffDistanceM || 12);
-  const hStep = Math.max(2, params.horizontalSpacingM || 10);
-  const vStep = Math.max(2, params.verticalSpacingM || 8);
-  const speedMs = Math.min(mission.config.globalSpeedMs || 5, 5);
+  const standoffM = Math.max(
+    Number.isFinite(params.minClearanceM) ? (params.minClearanceM || 3) : 3,
+    Number.isFinite(params.standoffDistanceM) ? (params.standoffDistanceM || 12) : 12,
+  );
+  const hStep = Math.max(2, Number.isFinite(params.horizontalSpacingM) ? (params.horizontalSpacingM || 10) : 10);
+  const vStep = Math.max(2, Number.isFinite(params.verticalSpacingM) ? (params.verticalSpacingM || 8) : 8);
+  const speedMs = sanitizePositiveSpeed(
+    mission.config.globalSpeedMs,
+    5,
+    Math.min(5, drone.flight.maxHorizontalSpeedMs),
+    warnings,
+    'surface inspection speed',
+  );
 
   const waypoints: Waypoint[] = [];
   const segments: WaylineSegment[] = [];
+  let truncated = false;
 
-  // 1. Building / 3D volume envelope inspection
-  for (let vIdx = 0; vIdx < (params.volumes ?? []).length; vIdx++) {
+  for (let vIdx = 0; vIdx < (params.volumes ?? []).length && !truncated; vIdx++) {
     const vol = params.volumes[vIdx];
-    if (!vol.footprint || vol.footprint.length < 3) continue;
+    const footprint = filterValidGeoPoints(vol?.footprint, `volume ${vIdx + 1} footprint`, warnings);
+    if (!vol || footprint.length < 3) continue;
 
-    const center = polygonCentroid(vol.footprint);
+    const center = polygonCentroid(footprint);
     const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
-    const rawEnu = vol.footprint.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
-    // Ensure CCW winding so outward edge normal of (a -> b) is (dy, -dx) / len
+    const rawEnu = footprint.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
     const ccwEnu = polygonSignedAreaEnu(rawEnu) >= 0 ? rawEnu : [...rawEnu].reverse();
 
-    const baseH = Math.max(2, vol.baseHeightM);
-    const topH = Math.max(baseH + 2, vol.topHeightM);
-    const layers = Math.max(2, Math.ceil((topH - baseH) / vStep) + 1);
+    const baseH = Math.max(2, Number.isFinite(vol.baseHeightM) ? vol.baseHeightM : 10);
+    const topH = Math.max(baseH + 2, Number.isFinite(vol.topHeightM) ? vol.topHeightM : baseH + 20);
+    const layers = Math.max(2, Math.min(500, Math.ceil((topH - baseH) / vStep) + 1));
 
     const segStart = waypoints.length;
 
-    for (let lIdx = 0; lIdx < layers; lIdx++) {
+    for (let lIdx = 0; lIdx < layers && !truncated; lIdx++) {
       const altM = baseH + (lIdx / (layers - 1)) * (topH - baseH);
 
-      for (let eIdx = 0; eIdx < ccwEnu.length; eIdx++) {
+      for (let eIdx = 0; eIdx < ccwEnu.length && !truncated; eIdx++) {
         const a = ccwEnu[eIdx];
         const b = ccwEnu[(eIdx + 1) % ccwEnu.length];
         const dx = b.east - a.east;
@@ -138,15 +147,18 @@ export function planSurfaceInspectMission(
 
         const nx = dy / edgeLen;
         const ny = -dx / edgeLen;
-        // Camera looks along -normal into the building face
         const headingDeg = normalizeHeadingDeg(radToDeg(Math.atan2(-nx, -ny)));
         const gimbalPitchDeg = Math.max(
           drone.gimbal.minPitchDeg,
           Math.min(drone.gimbal.maxPitchDeg, -5),
         );
 
-        const cols = Math.max(1, Math.ceil(edgeLen / hStep));
+        const cols = Math.max(1, Math.min(1000, Math.ceil(edgeLen / hStep)));
         for (let c = 0; c < cols; c++) {
+          if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+            truncated = true;
+            break;
+          }
           const frac = (c + 0.5) / cols;
           const surfEast = a.east + dx * frac;
           const surfNorth = a.north + dy * frac;
@@ -192,8 +204,7 @@ export function planSurfaceInspectMission(
       }
     }
 
-    // Optional rooftop nadir inspection points
-    if (vol.inspectRoof) {
+    if (vol.inspectRoof && waypoints.length < MAX_PLANNED_WAYPOINTS) {
       const roofAlt = topH + standoffM;
       const targetGeo: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: topH };
       const idx = waypoints.length;
@@ -227,11 +238,18 @@ export function planSurfaceInspectMission(
     }
   }
 
-  // 2. Arbitrary 3D surface sample points with outward normals
-  if (params.samplePoints && params.samplePoints.length > 0) {
+  if (params.samplePoints && params.samplePoints.length > 0 && !truncated) {
     const segStart = waypoints.length;
     for (let i = 0; i < params.samplePoints.length; i++) {
+      if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+        truncated = true;
+        break;
+      }
       const sp = params.samplePoints[i];
+      if (!sp?.position || !isValidWgs84Coord(sp.position.lng, sp.position.lat) || !Number.isFinite(sp.position.alt)) {
+        warnings.push(`Ignored invalid surface sample point #${i + 1}.`);
+        continue;
+      }
       const nLen = Math.hypot(sp.normal.east, sp.normal.north, sp.normal.up);
       const nx = nLen > 1e-6 ? sp.normal.east / nLen : 0;
       const ny = nLen > 1e-6 ? sp.normal.north / nLen : 0;
@@ -246,7 +264,6 @@ export function planSurfaceInspectMission(
         sp.position,
       );
 
-      // Camera looks along -normal
       const lookE = -nx;
       const lookN = -ny;
       const lookU = -nz;
@@ -294,6 +311,12 @@ export function planSurfaceInspectMission(
         passIndex: segments.length,
       });
     }
+  }
+
+  if (truncated) {
+    warnings.push(
+      `Surface inspection mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated.`,
+    );
   }
 
   return { waypoints, segments, warnings };

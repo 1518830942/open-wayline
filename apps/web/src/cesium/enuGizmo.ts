@@ -4,14 +4,14 @@ import type { GeoPoint3D } from '@open-wayline/core';
 export type EnuAxis = 'east' | 'north' | 'up';
 
 export interface EnuGizmoCallbacks {
-  onDrag: (nextPos: GeoPoint3D) => void;
-  onDragEnd: (nextPos: GeoPoint3D) => void;
+  onDrag: (nextPos: GeoPoint3D, axis: EnuAxis) => void;
+  onDragEnd: (nextPos: GeoPoint3D, axis: EnuAxis) => void;
 }
 
 const AXIS_COLORS: Record<EnuAxis, string> = {
   east: '#ef4444', // Red = East
   north: '#22c55e', // Green = North
-  up: '#38bdf8', // Blue = Up
+  up: '#0284c7', // Blue = Up (crisp on both dark & light themes)
 };
 
 const AXIS_LABELS: Record<EnuAxis, string> = {
@@ -25,7 +25,9 @@ const METERS_PER_DEG_LAT = 111_320;
 /**
  * Clean-room Procedural 3D ENU Manipulation Gizmo for CesiumJS.
  * Renders Red (East), Green (North), and Blue (Up) axis arrows with pickable
- * handles so users can drag any selected waypoint smoothly in 3D space.
+ * handles so users can drag any editable waypoint smoothly in 3D space.
+ * Supports `setAllowedAxes` so parametric altitude-only modes expose ONLY the
+ * vertical Blue (U) handle instead of non-editable horizontal axes.
  */
 export class EnuGizmoController {
   private readonly viewer: Cesium.Viewer;
@@ -36,6 +38,7 @@ export class EnuGizmoController {
 
   private anchor: GeoPoint3D | null = null;
   private visible = true;
+  private allowedAxes: EnuAxis[] = ['east', 'north', 'up'];
 
   private activeAxis: EnuAxis | null = null;
   private dragStartAnchor: GeoPoint3D | null = null;
@@ -51,23 +54,36 @@ export class EnuGizmoController {
     void viewer.dataSources.add(this.dataSource);
     this.bindInputHandlers();
     this.removeCameraListener = this.viewer.camera.moveEnd.addEventListener(() => {
-      if (this.visible && this.anchor && !this.activeAxis) {
+      if (this.visible && this.anchor && this.allowedAxes.length > 0 && !this.activeAxis) {
         this.renderGizmo(this.anchor);
       }
     });
   }
 
+  setAllowedAxes(axes: EnuAxis[]): void {
+    this.allowedAxes = [...axes];
+    if (this.allowedAxes.length === 0) {
+      this.dataSource.entities.removeAll();
+      this.dataSource.show = false;
+      return;
+    }
+    this.dataSource.show = this.visible && this.anchor !== null;
+    if (this.visible && this.anchor) {
+      this.renderGizmo(this.anchor);
+    }
+  }
+
   setVisible(visible: boolean): void {
     this.visible = visible;
-    this.dataSource.show = visible && this.anchor !== null;
-    if (visible && this.anchor) {
+    this.dataSource.show = visible && this.anchor !== null && this.allowedAxes.length > 0;
+    if (this.dataSource.show && this.anchor) {
       this.renderGizmo(this.anchor);
     }
   }
 
   setAnchor(pos: GeoPoint3D | null): void {
     this.anchor = pos ? { ...pos } : null;
-    if (!this.anchor || !this.visible) {
+    if (!this.anchor || !this.visible || this.allowedAxes.length === 0) {
       this.dataSource.entities.removeAll();
       this.dataSource.show = false;
       return;
@@ -98,6 +114,8 @@ export class EnuGizmoController {
 
   private renderGizmo(origin: GeoPoint3D): void {
     this.dataSource.entities.removeAll();
+    if (this.allowedAxes.length === 0) return;
+
     const originCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, origin.alt);
     const groundCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, 0);
     const armLen = this.getArmLengthMeters(originCar);
@@ -109,14 +127,13 @@ export class EnuGizmoController {
         positions: [groundCar, originCar],
         width: 1.5,
         material: new Cesium.PolylineDashMaterialProperty({
-          color: Cesium.Color.fromCssColorString('#94a3b8').withAlpha(0.75),
+          color: Cesium.Color.fromCssColorString('#64748b').withAlpha(0.8),
           dashLength: 8,
         }),
       },
     });
 
-    const axes: EnuAxis[] = ['east', 'north', 'up'];
-    for (const axis of axes) {
+    for (const axis of this.allowedAxes) {
       const tipCar = this.enuEndpoint(origin, axis, armLen);
       const color = Cesium.Color.fromCssColorString(AXIS_COLORS[axis]);
       const isActive = this.activeAxis === axis;
@@ -158,17 +175,31 @@ export class EnuGizmoController {
     }
   }
 
-  private extractAxisFromPick(picked: unknown): EnuAxis | null {
-    if (!picked || typeof picked !== 'object') return null;
-    const entity = (picked as { id?: { id?: string } }).id;
-    const id = typeof entity?.id === 'string' ? entity.id : '';
-    if (id.startsWith('enu-handle:') || id.startsWith('enu-shaft:')) {
-      const axis = id.split(':')[1];
-      if (axis === 'east' || axis === 'north' || axis === 'up') {
-        return axis;
+  private extractAxisFromPickList(picks: unknown[]): EnuAxis | null {
+    let shaftFallback: EnuAxis | null = null;
+    for (const picked of picks) {
+      if (!picked || typeof picked !== 'object') continue;
+      const entity = (picked as { id?: { id?: string } }).id;
+      const id = typeof entity?.id === 'string' ? entity.id : '';
+      if (id.startsWith('enu-handle:')) {
+        const axis = id.split(':')[1];
+        if (
+          (axis === 'east' || axis === 'north' || axis === 'up') &&
+          this.allowedAxes.includes(axis)
+        ) {
+          return axis;
+        }
+      } else if (!shaftFallback && id.startsWith('enu-shaft:')) {
+        const axis = id.split(':')[1];
+        if (
+          (axis === 'east' || axis === 'north' || axis === 'up') &&
+          this.allowedAxes.includes(axis)
+        ) {
+          shaftFallback = axis;
+        }
       }
     }
-    return null;
+    return shaftFallback;
   }
 
   private projectWorldToScreen(pos: Cesium.Cartesian3): Cesium.Cartesian2 | null {
@@ -182,9 +213,10 @@ export class EnuGizmoController {
     this.handler = handler;
 
     handler.setInputAction((movement: { position: Cesium.Cartesian2 }) => {
-      if (!this.visible || !this.anchor) return;
-      const picked = this.viewer.scene.pick(movement.position);
-      const axis = this.extractAxisFromPick(picked);
+      if (!this.visible || !this.anchor || this.allowedAxes.length === 0) return;
+      // Use drillPick so ENU gizmo handles always win even when polylines or 3D buildings cross behind them
+      const pickedList = this.viewer.scene.drillPick(movement.position, 10);
+      const axis = this.extractAxisFromPickList(pickedList);
       if (!axis) return;
 
       const originCar = Cesium.Cartesian3.fromDegrees(
@@ -243,11 +275,12 @@ export class EnuGizmoController {
       this.anchor = next;
       this.lastDragPos = next;
       this.renderGizmo(next);
-      this.callbacks.onDrag(next);
+      this.callbacks.onDrag(next, this.activeAxis);
     }, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
 
     handler.setInputAction(() => {
       if (!this.activeAxis) return;
+      const axis = this.activeAxis;
       const finalPos = this.lastDragPos;
       this.activeAxis = null;
       this.dragStartAnchor = null;
@@ -258,7 +291,7 @@ export class EnuGizmoController {
         this.renderGizmo(this.anchor);
       }
       if (finalPos) {
-        this.callbacks.onDragEnd(finalPos);
+        this.callbacks.onDragEnd(finalPos, axis);
       }
     }, Cesium.ScreenSpaceEventType.LEFT_UP);
   }

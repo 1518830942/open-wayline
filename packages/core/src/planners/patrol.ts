@@ -17,6 +17,11 @@ import type {
   WaypointAction,
 } from '../types.js';
 import { generatePolygonSweepEnu } from './area.js';
+import {
+  MAX_PLANNED_WAYPOINTS,
+  filterValidGeoPoints,
+  sanitizePositiveSpeed,
+} from './limits.js';
 import type { PlannerOutput } from './waypoint.js';
 
 export function planPatrolMission(
@@ -30,26 +35,55 @@ export function planPatrolMission(
     return { waypoints: [], segments: [], warnings };
   }
 
-  const altitudeM = Math.max(5, params.altitudeM || mission.config.globalAltitudeM || 60);
-  const speedMs = Math.max(1, params.speedMs || mission.config.globalSpeedMs || 8);
+  const altitudeM = Math.max(
+    5,
+    Number.isFinite(params.altitudeM) && params.altitudeM > 0
+      ? params.altitudeM
+      : (mission.config.globalAltitudeM || 60),
+  );
+  const speedMs = sanitizePositiveSpeed(
+    params.speedMs ?? mission.config.globalSpeedMs,
+    drone.flight.defaultSpeedMs,
+    drone.flight.maxHorizontalSpeedMs,
+    warnings,
+    'patrol speed',
+  );
+  const rawPitch = Number.isFinite(params.gimbalPitchDeg) ? params.gimbalPitchDeg : -45;
   const gimbalPitchDeg = Math.max(
     drone.gimbal.minPitchDeg,
-    Math.min(drone.gimbal.maxPitchDeg, params.gimbalPitchDeg),
+    Math.min(drone.gimbal.maxPitchDeg, rawPitch),
   );
 
   let patrolPoints: GeoPoint2D[] = [];
 
   if (params.mode === 'area') {
-    if (!params.polygon || params.polygon.length < 3) {
-      warnings.push('Area patrol mode requires a polygon with at least 3 vertices.');
+    const validPoly = filterValidGeoPoints(params.polygon, 'patrol polygon', warnings);
+    if (validPoly.length < 3) {
+      warnings.push('Area patrol mode requires a valid polygon with at least 3 vertices.');
       return { waypoints: [], segments: [], warnings };
     }
-    const center = polygonCentroid(params.polygon);
+    const center = polygonCentroid(validPoly);
     const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
-    const enuPoly = params.polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+    const enuPoly = validPoly.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
     const footprint = computeCameraFootprintSize(altitudeM, drone.camera);
-    const spacing = Math.max(5, params.sweepSpacingM || footprint.widthM * 0.75);
-    const legs = generatePolygonSweepEnu(enuPoly, 0, spacing, spacing);
+    const spacing = Math.max(
+      5,
+      params.sweepSpacingM && Number.isFinite(params.sweepSpacingM)
+        ? params.sweepSpacingM
+        : footprint.widthM * 0.75,
+    );
+    const { legs, truncated } = generatePolygonSweepEnu(
+      enuPoly,
+      0,
+      spacing,
+      spacing,
+      MAX_PLANNED_WAYPOINTS,
+    );
+    if (truncated) {
+      warnings.push(
+        `Area patrol mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated.`,
+      );
+    }
 
     for (const leg of legs) {
       for (const pt of leg) {
@@ -58,11 +92,19 @@ export function planPatrolMission(
       }
     }
   } else {
-    if (!params.route || params.route.length < 2) {
-      warnings.push('Route patrol mode requires at least 2 route vertices.');
+    const validRoute = filterValidGeoPoints(params.route, 'patrol route', warnings);
+    if (validRoute.length < 2) {
+      warnings.push('Route patrol mode requires at least 2 valid route vertices.');
       return { waypoints: [], segments: [], warnings };
     }
-    patrolPoints = [...params.route];
+    if (validRoute.length > MAX_PLANNED_WAYPOINTS) {
+      warnings.push(
+        `Patrol route exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated.`,
+      );
+      patrolPoints = validRoute.slice(0, MAX_PLANNED_WAYPOINTS);
+    } else {
+      patrolPoints = [...validRoute];
+    }
   }
 
   const waypoints: Waypoint[] = patrolPoints.map((pt, idx) => {

@@ -1,0 +1,572 @@
+import { strToU8, zipSync } from 'fflate';
+import { describe, expect, it } from 'vitest';
+import {
+  MAX_PLANNED_WAYPOINTS,
+  compileMissionToKmz,
+  createDefaultMission,
+  createSyntheticDemGrid,
+  encodeRawGeoTiffDem,
+  enuToWgs84,
+  getEgm96UndulationM,
+  isClockwise,
+  parseGeoTiffDem,
+  parseKmzToMission,
+  parseRawGeoTiffFallback,
+  planMission,
+  pointInPolygon,
+  sampleElevation,
+  wgs84ToEnu,
+  type ElevationGrid,
+  type NoFlyZone,
+} from '../src/index.js';
+
+const CENTER = { lng: 113.9432, lat: 22.5412 };
+
+describe('Pre-Release Security & Protocol Hardening Regressions (C-01..C-14 + UX-04)', () => {
+  it('C-01: rejects ZIP bombs, excessive entry counts, path traversal, malformed XML, and handles invalid dates', () => {
+    // 1. ZIP bomb (high expansion ratio > 200x over > 1 MiB)
+    const zeros = new Uint8Array(4 * 1024 * 1024);
+    const bombKmz = zipSync(
+      {
+        'wpmz/template.kml': strToU8('<kml><Document/></kml>'),
+        'wpmz/pad.bin': zeros,
+      },
+      { level: 9 },
+    );
+    expect(() => parseKmzToMission(bombKmz)).toThrow(/ZIP bomb|uncompressed size/i);
+
+    // 2. Excessive entry count (> 256)
+    const manyEntries: Record<string, Uint8Array> = {
+      'wpmz/template.kml': strToU8('<kml><Document/></kml>'),
+    };
+    for (let i = 0; i < 300; i++) {
+      manyEntries[`wpmz/f_${i}.txt`] = strToU8('x');
+    }
+    expect(() => parseKmzToMission(zipSync(manyEntries))).toThrow(/entry count/i);
+
+    // 3. Path traversal entry
+    const travKmz = zipSync({
+      '../../etc/template.kml': strToU8('<kml><Document/></kml>'),
+    });
+    expect(() => parseKmzToMission(travKmz)).toThrow(/path traversal/i);
+
+    // 4. Truncated / malformed XML
+    const badXmlKmz = zipSync({
+      'wpmz/template.kml': strToU8('<kml><Document><Folder><Placemark><Point><coordinates>113.9,22.5'),
+    });
+    expect(() => parseKmzToMission(badXmlKmz)).toThrow(/Malformed XML/i);
+
+    // 5. Out-of-range createTime timestamp does not throw RangeError
+    const hugeTimeKmz = zipSync({
+      'wpmz/template.kml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.6">
+  <Document>
+    <wpml:createTime>99999999999999999999</wpml:createTime>
+    <Folder>
+      <wpml:templateType>waypoint</wpml:templateType>
+      <Placemark>
+        <Point><coordinates>113.9432,22.5412</coordinates></Point>
+        <wpml:index>0</wpml:index>
+        <wpml:height>50</wpml:height>
+      </Placemark>
+    </Folder>
+  </Document>
+</kml>`),
+    });
+    const parsed = parseKmzToMission(hugeTimeKmz);
+    expect(Number.isFinite(Date.parse(parsed.mission.createdAt))).toBe(true);
+  });
+
+  it('C-02: prevents GeoTIFF OOM/OOB, normalizes negative pixelScale, preserves GDAL_NODATA, and handles zero-span bbox', async () => {
+    // 1. OOM giant dimension header in tiny buffer rejected before allocating
+    const tiny = new ArrayBuffer(256);
+    const view = new DataView(tiny);
+    view.setUint16(0, 0x4949, false);
+    view.setUint16(2, 42, true);
+    view.setUint32(4, 8, true);
+    view.setUint16(8, 4, true);
+    const setTag = (idx: number, tag: number, type: number, count: number, val: number) => {
+      const off = 10 + idx * 12;
+      view.setUint16(off, tag, true);
+      view.setUint16(off + 2, type, true);
+      view.setUint32(off + 4, count, true);
+      view.setUint32(off + 8, val, true);
+    };
+    setTag(0, 256, 4, 1, 50000); // width
+    setTag(1, 257, 4, 1, 50000); // height
+    setTag(2, 258, 3, 1, 32);
+    setTag(3, 259, 3, 1, 1);
+    expect(() => parseRawGeoTiffFallback(tiny)).toThrow(/exceed limit/i);
+    await expect(parseGeoTiffDem(tiny)).rejects.toThrow(/exceed limit|Invalid GeoTIFF/i);
+
+    // 2. OOB ifdOffset throws clean Error instead of raw RangeError
+    const oob = new ArrayBuffer(16);
+    const oobView = new DataView(oob);
+    oobView.setUint16(0, 0x4949, false);
+    oobView.setUint16(2, 42, true);
+    oobView.setUint32(4, 999999, true);
+    expect(() => parseRawGeoTiffFallback(oob)).toThrow(/out-of-bounds/i);
+
+    // 3. Round-trip GDAL_NODATA (-9999) preserved in both parsers
+    const noDataGrid: ElevationGrid = {
+      width: 4,
+      height: 4,
+      bbox: [113.94, 22.54, 113.95, 22.55],
+      data: new Float32Array([
+        -9999, 50, 50, 50,
+        50, 50, 50, 50,
+        50, 50, 50, 50,
+        50, 50, 50, 50,
+      ]),
+      noDataValue: -9999,
+      verticalDatum: 'EGM96',
+    };
+    const encoded = encodeRawGeoTiffDem(noDataGrid);
+    const parsedGeo = await parseGeoTiffDem(encoded);
+    const parsedRaw = parseRawGeoTiffFallback(encoded.buffer as ArrayBuffer);
+    expect(parsedGeo.noDataValue).toBe(-9999);
+    expect(parsedRaw.noDataValue).toBe(-9999);
+    // Sampling adjacent to -9999 cell ignores NoData and returns 50m instead of negative garbage
+    expect(sampleElevation(parsedGeo, 113.941, 22.549)).toBeCloseTo(50, 2);
+
+    // 4. Negative pixelScale[1] (south-up raster) normalizes bbox and flips rows
+    const flippedBytes = encoded.slice();
+    const fView = new DataView(flippedBytes.buffer);
+    // Locate ModelPixelScale offset (entry #10 in 13-entry IFD: header 8 + 2 + 10*12 = 130)
+    const scaleOffset = fView.getUint32(10 + 10 * 12 + 8, true);
+    const origScaleY = fView.getFloat64(scaleOffset + 8, true);
+    fView.setFloat64(scaleOffset + 8, -origScaleY, true);
+    const flippedParsed = parseRawGeoTiffFallback(flippedBytes.buffer);
+    expect(flippedParsed.bbox[1]).toBeLessThan(flippedParsed.bbox[3]);
+    expect(
+      sampleElevation(
+        flippedParsed,
+        (flippedParsed.bbox[0] + flippedParsed.bbox[2]) / 2,
+        (flippedParsed.bbox[1] + flippedParsed.bbox[3]) / 2,
+      ),
+    ).toBeCloseTo(50, 1);
+
+    // 5. Zero-span single-pixel bbox samples cleanly without NaN
+    const singlePixel: ElevationGrid = {
+      width: 1,
+      height: 1,
+      bbox: [113.94, 22.54, 113.94, 22.54],
+      data: new Float32Array([42.5]),
+    };
+    expect(sampleElevation(singlePixel, 113.94, 22.54)).toBeCloseTo(42.5, 3);
+  });
+
+  it('C-03: detects mountain collision on a 307+ waypoint mission beyond 300 chart samples', () => {
+    const origin = { lng: CENTER.lng, lat: CENTER.lat, alt: 0 };
+    const dem = createSyntheticDemGrid(CENTER, {
+      spanDeg: 0.03,
+      resolution: 64,
+      baseElevationM: 10,
+      hillHeightM: 155, // Peak ~165m near center
+    });
+
+    const m = createDefaultMission('waypoint', CENTER);
+    m.config.heightMode = 'EGM96';
+    m.config.takeoffPoint = { lng: CENTER.lng, lat: CENTER.lat, alt: 10 };
+    m.waypoints = [];
+    // 305 valley waypoints along southern edge (away from peak)
+    for (let i = 0; i < 305; i++) {
+      const p = enuToWgs84({ east: -800 + i * 2, north: -900, up: 0 }, origin);
+      m.waypoints.push({
+        id: `v_${i}`,
+        index: i,
+        lng: p.lng,
+        lat: p.lat,
+        alt: 80,
+        speedMs: 8,
+        actions: [],
+      });
+    }
+    // Final 1.6km leg slicing straight through the 165m peak at 80m AMSL!
+    const wStart = enuToWgs84({ east: -700, north: 0, up: 0 }, origin);
+    const wEnd = enuToWgs84({ east: 900, north: 0, up: 0 }, origin);
+    m.waypoints.push(
+      { id: 'peak_a', index: 305, lng: wStart.lng, lat: wStart.lat, alt: 80, speedMs: 8, actions: [] },
+      { id: 'peak_b', index: 306, lng: wEnd.lng, lat: wEnd.lat, alt: 80, speedMs: 8, actions: [] },
+    );
+
+    const compiled = planMission(m, { elevationGrid: dem });
+    expect(compiled.stats.minAglM).toBeLessThan(0);
+    expect(compiled.safety.passed).toBe(false);
+    expect(compiled.safety.domainStatus.TERRAIN_CLEARANCE).toBe('error');
+    expect(
+      compiled.safety.issues.some((i) => i.code === 'TERRAIN_COLLISION_RISK'),
+    ).toBe(true);
+  });
+
+  it('C-04: imports external DJI KMZ without double geoid or double ground shift', () => {
+    const tokyo = { lng: 139.77, lat: 35.68 };
+    const nTokyo = getEgm96UndulationM(tokyo.lat, tokyo.lng);
+    const wgsHeight = 100 + nTokyo;
+
+    // Case A: template heightMode=EGM96 (no template placemarks), waylines executeHeightMode=WGS84
+    const egmKmz = zipSync({
+      'wpmz/template.kml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.6">
+  <Document>
+    <Folder>
+      <wpml:templateType>waypoint</wpml:templateType>
+      <wpml:waylineCoordinateSysParam>
+        <wpml:coordinateMode>WGS84</wpml:coordinateMode>
+        <wpml:heightMode>EGM96</wpml:heightMode>
+      </wpml:waylineCoordinateSysParam>
+    </Folder>
+  </Document>
+</kml>`),
+      'wpmz/waylines.wpml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.6">
+  <Document>
+    <Folder>
+      <wpml:executeHeightMode>WGS84</wpml:executeHeightMode>
+      <Placemark>
+        <Point><coordinates>${tokyo.lng},${tokyo.lat}</coordinates></Point>
+        <wpml:index>0</wpml:index>
+        <wpml:executeHeight>${wgsHeight.toFixed(2)}</wpml:executeHeight>
+        <wpml:waypointSpeed>8</wpml:waypointSpeed>
+      </Placemark>
+    </Folder>
+  </Document>
+</kml>`),
+    });
+    const parsedEgm = parseKmzToMission(egmKmz);
+    expect(parsedEgm.mission.config.heightMode).toBe('EGM96');
+    expect(parsedEgm.mission.waypoints[0].alt).toBeCloseTo(100, 1);
+    expect(parsedEgm.compiled.waypoints[0].ellipsoidAlt!).toBeCloseTo(wgsHeight, 1);
+
+    // Case B: template heightMode=aboveGroundLevel, waylines executeHeightMode=WGS84 (567m over 500m terrain)
+    const aglKmz = zipSync({
+      'wpmz/template.kml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.6">
+  <Document>
+    <Folder>
+      <wpml:templateType>waypoint</wpml:templateType>
+      <wpml:waylineCoordinateSysParam>
+        <wpml:coordinateMode>WGS84</wpml:coordinateMode>
+        <wpml:heightMode>aboveGroundLevel</wpml:heightMode>
+      </wpml:waylineCoordinateSysParam>
+    </Folder>
+  </Document>
+</kml>`),
+      'wpmz/waylines.wpml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.6">
+  <Document>
+    <Folder>
+      <wpml:executeHeightMode>WGS84</wpml:executeHeightMode>
+      <Placemark>
+        <Point><coordinates>${CENTER.lng},${CENTER.lat}</coordinates></Point>
+        <wpml:index>0</wpml:index>
+        <wpml:executeHeight>567.43</wpml:executeHeight>
+        <wpml:waypointSpeed>8</wpml:waypointSpeed>
+      </Placemark>
+    </Folder>
+  </Document>
+</kml>`),
+    });
+    const parsedAgl = parseKmzToMission(aglKmz);
+    expect(parsedAgl.mission.config.heightMode).toBe('WGS84');
+    expect(parsedAgl.compiled.waypoints[0].ellipsoidAlt!).toBeCloseTo(567.43, 1);
+    expect(parsedAgl.warnings.length).toBeGreaterThan(0);
+  });
+
+  it('C-05: facade inclinationDeg moves backward on positive tilt and outward on negative overhang', () => {
+    const origin = { lng: CENTER.lng, lat: CENTER.lat, alt: 0 };
+    const west = enuToWgs84({ east: -20, north: 0, up: 0 }, origin);
+    const east = enuToWgs84({ east: 20, north: 0, up: 0 }, origin);
+
+    const makeFacade = (inclinationDeg: number) => {
+      const m = createDefaultMission('facade', CENTER);
+      m.facadeParams = {
+        baseline: [
+          { lng: west.lng, lat: west.lat },
+          { lng: east.lng, lat: east.lat },
+        ],
+        standoffDistanceM: 15,
+        side: 'right', // outward normal = South (-north)
+        bottomHeightM: 10,
+        topHeightM: 50,
+        inclinationDeg,
+        frontOverlapPct: 75,
+        sideOverlapPct: 70,
+        scanPattern: 'horizontal',
+        gimbalPitchDeg: 0,
+      };
+      return planMission(m);
+    };
+
+    // Positive tilt (+30°): wall leans North (+north) as height increases -> top wp moves North relative to bottom wp
+    const tiltedBack = makeFacade(30);
+    const bottomBack = wgs84ToEnu(tiltedBack.waypoints[0], origin);
+    const topBack = wgs84ToEnu(tiltedBack.waypoints[tiltedBack.waypoints.length - 1], origin);
+    expect(topBack.north).toBeGreaterThan(bottomBack.north + 15);
+    // Perpendicular distance to tilted wall y = (h-10)*tan(30°) equals 15m
+    const wallYTopBack = 40 * Math.tan((30 * Math.PI) / 180);
+    expect((wallYTopBack - topBack.north) * Math.cos((30 * Math.PI) / 180)).toBeCloseTo(15, 0);
+
+    // Negative overhang (-30°): wall leans South (-north) -> top wp moves FURTHER South (never inside wall!)
+    const overhang = makeFacade(-30);
+    const bottomOver = wgs84ToEnu(overhang.waypoints[0], origin);
+    const topOver = wgs84ToEnu(overhang.waypoints[overhang.waypoints.length - 1], origin);
+    expect(topOver.north).toBeLessThan(bottomOver.north - 15);
+    const wallYTopOver = -40 * Math.tan((30 * Math.PI) / 180);
+    expect(topOver.north).toBeLessThan(wallYTopOver - 15);
+  });
+
+  it('C-06: embedded 1-deg NGA EGM96 geoid matches global reference within ~2m and guards NaN', () => {
+    expect(getEgm96UndulationM(22.5412, 113.9432)).toBeCloseTo(-3.4, 0); // Shenzhen (negative!)
+    expect(getEgm96UndulationM(35.68, 139.77)).toBeGreaterThan(35); // Tokyo (~36.4m)
+    expect(getEgm96UndulationM(35.68, 139.77)).toBeLessThan(39);
+    expect(getEgm96UndulationM(6.93, 79.86)).toBeLessThan(-95); // Colombo (~-97.7m)
+    expect(getEgm96UndulationM(64.15, -21.94)).toBeGreaterThan(64); // Reykjavik (~66.4m)
+    expect(getEgm96UndulationM(-9.44, 147.18)).toBeGreaterThan(72); // Port Moresby (~74.3m)
+    expect(getEgm96UndulationM(40.71, -74.01)).toBeCloseTo(-32.7, 0); // New York
+    expect(getEgm96UndulationM(51.51, -0.13)).toBeCloseTo(46.0, 0); // London
+    expect(getEgm96UndulationM(NaN, 113)).toBe(0);
+    expect(getEgm96UndulationM(22.5, Infinity)).toBe(0);
+  });
+
+  it('C-07: caps extreme planner inputs, clamps tiny cuttingDistanceM, rejects invalid speeds & out-of-range coords', () => {
+    // Tiny cuttingDistanceM clamped >= 20m
+    const strip = createDefaultMission('mappingStrip', CENTER);
+    strip.stripParams!.cuttingDistanceM = 0.5;
+    const stripRes = planMission(strip);
+    expect(stripRes.waypoints.length).toBeLessThan(2000);
+    expect(stripRes.warnings.some((w) => /cuttingDistanceM/i.test(w))).toBe(true);
+
+    // Huge 5.5km x 5.5km area @ 10m alt & 95% overlap capped cleanly <= MAX_PLANNED_WAYPOINTS
+    const origin = { lng: CENTER.lng, lat: CENTER.lat, alt: 0 };
+    const huge = createDefaultMission('mapping2d', CENTER);
+    huge.areaParams!.polygon = [
+      enuToWgs84({ east: -2750, north: -2750, up: 0 }, origin),
+      enuToWgs84({ east: 2750, north: -2750, up: 0 }, origin),
+      enuToWgs84({ east: 2750, north: 2750, up: 0 }, origin),
+      enuToWgs84({ east: -2750, north: 2750, up: 0 }, origin),
+    ].map((p) => ({ lng: p.lng, lat: p.lat }));
+    huge.areaParams!.altitudeM = 10;
+    huge.areaParams!.frontOverlapPct = 95;
+    huge.areaParams!.sideOverlapPct = 95;
+    const hugeRes = planMission(huge);
+    expect(hugeRes.waypoints.length).toBeLessThanOrEqual(MAX_PLANNED_WAYPOINTS);
+    expect(hugeRes.warnings.some((w) => /truncated/i.test(w))).toBe(true);
+
+    // Negative speed in facade: planned speed clamped positive AND safety fails on invalid globalSpeedMs
+    const negFacade = createDefaultMission('facade', CENTER);
+    negFacade.config.globalSpeedMs = -5;
+    const negRes = planMission(negFacade);
+    expect(negRes.waypoints[0].speedMs).toBeGreaterThanOrEqual(0.5);
+    expect(negRes.safety.passed).toBe(false);
+    expect(negRes.safety.issues.some((i) => i.code === 'INVALID_FLIGHT_SPEED')).toBe(true);
+
+    // Invalid coordinates & NaN alt fail safety and throw on compileMissionToKmz
+    const badCoord = createDefaultMission('waypoint', CENTER);
+    badCoord.waypoints[0].lat = 999;
+    badCoord.waypoints[0].lng = -999;
+    badCoord.waypoints[0].alt = NaN;
+    const badPlan = planMission(badCoord);
+    expect(badPlan.safety.passed).toBe(false);
+    expect(badPlan.safety.issues.some((i) => i.code === 'INVALID_COORDINATE')).toBe(true);
+    expect(() => compileMissionToKmz(badCoord)).toThrow(/invalid coordinates/i);
+  });
+
+  it('C-08: emits spec-compliant orientedShoot/gimbalEvenlyRotate/template.kml and parses external DJI KMZ faithfully', () => {
+    const m = createDefaultMission('waypoint', CENTER);
+    m.name = 'Protocol Fidelity Mission';
+    m.waypoints[0].poiPoint = { lng: CENTER.lng, lat: CENTER.lat, alt: 25 };
+    m.waypoints[0].turnMode = 'coordinateTurn';
+    m.waypoints[0].actions = [
+      { id: 'act_si_shoot_0', type: 'orientedShoot', gimbalPitchDeg: -45, gimbalYawDeg: 90, fileSuffix: '001' },
+      { id: 'act_even_0', type: 'gimbalEvenlyRotate', gimbalPitchDeg: -60 },
+    ];
+    const kmz = compileMissionToKmz(m);
+    expect(kmz.waylinesWpml).toContain('<wpml:orientedFilePath>');
+    expect(kmz.waylinesWpml).toContain('<wpml:orientedFileMD5>');
+    expect(kmz.waylinesWpml).toContain('<wpml:orientedFileSize>');
+    expect(kmz.waylinesWpml).toMatch(
+      /<wpml:actionUUID>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}<\/wpml:actionUUID>/,
+    );
+    expect(kmz.waylinesWpml).toContain('<wpml:actionTriggerType>betweenAdjacentPoints</wpml:actionTriggerType>');
+    expect(kmz.waylinesWpml).toContain('<wpml:actionGroupStartIndex>0</wpml:actionGroupStartIndex>');
+    expect(kmz.waylinesWpml).toContain('<wpml:actionGroupEndIndex>1</wpml:actionGroupEndIndex>');
+    expect(kmz.templateKml).toContain('<wpml:globalWaypointTurnMode>');
+    expect(kmz.templateKml).toContain('<wpml:waypointPoiPoint>');
+    expect(kmz.templateKml).toContain('<name>Protocol Fidelity Mission</name>');
+
+    // External KMZ (no ExtendedData): preserves fileSuffix "001", POI point, Document <name>, folder actionGroup, facadeWaylineEnable, closed LineString
+    const noExtTpl = kmz.templateKml.replace(/<ExtendedData>[\s\S]*?<\/ExtendedData>/, '');
+    const extKmz = zipSync({
+      'wpmz/template.kml': strToU8(noExtTpl),
+      'wpmz/waylines.wpml': strToU8(kmz.waylinesWpml),
+    });
+    const parsed = parseKmzToMission(extKmz);
+    expect(parsed.mission.name).toBe('Protocol Fidelity Mission');
+    expect(parsed.mission.waypoints[0].poiPoint).toBeDefined();
+    expect(parsed.mission.waypoints[0].actions[0].fileSuffix).toBe('001');
+
+    // Closed patrol LineString (5 points) keeps all 5 points when ExtendedData is absent
+    const patrol = createDefaultMission('targetDetection', CENTER);
+    const patrolKmz = compileMissionToKmz(patrol);
+    const patrolNoExt = zipSync({
+      'wpmz/template.kml': strToU8(patrolKmz.templateKml.replace(/<ExtendedData>[\s\S]*?<\/ExtendedData>/, '')),
+      'wpmz/waylines.wpml': strToU8(patrolKmz.waylinesWpml),
+    });
+    const parsedPatrol = parseKmzToMission(patrolNoExt);
+    expect(parsedPatrol.mission.patrolParams?.route).toHaveLength(5);
+
+    // mapping2d + facadeWaylineEnable=1 classified as facade
+    const facadeExtKmz = zipSync({
+      'wpmz/template.kml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.6">
+  <Document>
+    <Folder>
+      <wpml:templateType>mapping2d</wpml:templateType>
+      <wpml:facadeWaylineEnable>1</wpml:facadeWaylineEnable>
+      <Placemark><LineString><coordinates>113.9430,22.5410,0 113.9436,22.5410,0</coordinates></LineString></Placemark>
+    </Folder>
+  </Document>
+</kml>`),
+    });
+    expect(parseKmzToMission(facadeExtKmz).mission.type).toBe('facade');
+  });
+
+  it('C-10: validates gimbal yaw, exact 3D climbing-leg NFZ span, and useGsd shutter cadence', () => {
+    // 1. Gimbal yaw out of M3E bounds [-20, 20]
+    const yawMission = createDefaultMission('waypoint', CENTER, 'm3e');
+    yawMission.waypoints[0].gimbalYawDeg = 180;
+    const yawRes = planMission(yawMission);
+    expect(yawRes.safety.domainStatus.GIMBAL_LIMIT).toBe('error');
+    expect(yawRes.safety.issues.some((i) => i.code === 'GIMBAL_YAW_OUT_OF_RANGE')).toBe(true);
+
+    // 2. Climbing leg (10m -> 110m) passing at 90-100m over a 0-30m NFZ -> NO false positive!
+    const origin = { lng: CENTER.lng, lat: CENTER.lat, alt: 0 };
+    const nfz: NoFlyZone = {
+      id: 'low_nfz',
+      name: 'Low Tower 0-30m',
+      polygon: [
+        enuToWgs84({ east: 75, north: -20, up: 0 }, origin),
+        enuToWgs84({ east: 95, north: -20, up: 0 }, origin),
+        enuToWgs84({ east: 95, north: 20, up: 0 }, origin),
+        enuToWgs84({ east: 75, north: 20, up: 0 }, origin),
+      ].map((p) => ({ lng: p.lng, lat: p.lat })),
+      minAltM: 0,
+      maxAltM: 30,
+      severity: 'prohibited',
+    };
+    const climb = createDefaultMission('waypoint', CENTER);
+    const pA = enuToWgs84({ east: 0, north: 0, up: 0 }, origin);
+    const pB = enuToWgs84({ east: 100, north: 0, up: 0 }, origin);
+    climb.waypoints = [
+      { id: 'c0', index: 0, lng: pA.lng, lat: pA.lat, alt: 10, speedMs: 6, actions: [] },
+      { id: 'c1', index: 1, lng: pB.lng, lat: pB.lat, alt: 110, speedMs: 6, actions: [] },
+    ];
+    const climbRes = planMission(climb, { noFlyZones: [nfz] });
+    expect(climbRes.safety.domainStatus.NFZ_CONFLICT).toBe('pass');
+
+    // 3. useGsd=true, targetGsdCm=0.5 (plans ~18.7m alt) triggers SHUTTER_INTERVAL_EXCEEDED
+    const gsdArea = createDefaultMission('mapping2d', CENTER, 'm3e');
+    gsdArea.areaParams!.altitudeM = 100; // stale altitude ignored when useGsd=true
+    gsdArea.areaParams!.useGsd = true;
+    gsdArea.areaParams!.targetGsdCm = 0.5;
+    gsdArea.areaParams!.frontOverlapPct = 85;
+    gsdArea.config.globalSpeedMs = 10;
+    const gsdRes = planMission(gsdArea);
+    expect(
+      gsdRes.safety.issues.some((i) => i.code === 'SHUTTER_INTERVAL_EXCEEDED'),
+    ).toBe(true);
+  });
+
+  it('C-11, C-12, C-13, C-14, UX-04: prism CW winding, Lhasa EGM96 duration, concave polygon, AGL MSL profile, and O(N) safety speed', () => {
+    const origin = { lng: CENTER.lng, lat: CENTER.lat, alt: 0 };
+
+    // C-11: Clockwise footprint + clockwise=true produces clockwise ring
+    const cwFootprint = [
+      enuToWgs84({ east: -20, north: 20, up: 0 }, origin),
+      enuToWgs84({ east: 20, north: 20, up: 0 }, origin),
+      enuToWgs84({ east: 20, north: -20, up: 0 }, origin),
+      enuToWgs84({ east: -20, north: -20, up: 0 }, origin),
+    ].map((p) => ({ lng: p.lng, lat: p.lat }));
+    expect(isClockwise(cwFootprint)).toBe(true);
+    const prism = createDefaultMission('mappingPrism', CENTER);
+    prism.solidParams!.footprint = cwFootprint;
+    prism.solidParams!.clockwise = true;
+    prism.solidParams!.includeTopCap = false;
+    const prismRes = planMission(prism);
+    const firstRing = prismRes.waypoints.filter((w) => w.passIndex === 0);
+    expect(isClockwise(firstRing)).toBe(true);
+
+    // C-12: High-altitude Lhasa EGM96 duration does not add fake 616s sea-level climb
+    const lhasa = createDefaultMission('waypoint', { lng: 91.11, lat: 29.65 });
+    lhasa.config.heightMode = 'EGM96';
+    lhasa.config.takeoffPoint = { lng: 91.11, lat: 29.65, alt: 3650 };
+    lhasa.waypoints = [
+      { id: 'l0', index: 0, lng: 91.11, lat: 29.65, alt: 3700, speedMs: 8, actions: [] },
+      { id: 'l1', index: 1, lng: 91.1105, lat: 29.65, alt: 3700, speedMs: 8, actions: [] },
+    ];
+    const lhasaRes = planMission(lhasa);
+    expect(lhasaRes.stats.estimatedDurationSec).toBeLessThan(80);
+
+    // C-13a: U-shaped concave polygon never places waypoints inside exterior cavity
+    const uPoly = [
+      { east: 0, north: 0 },
+      { east: 120, north: 0 },
+      { east: 120, north: 120 },
+      { east: 90, north: 120 },
+      { east: 90, north: 30 },
+      { east: 30, north: 30 },
+      { east: 30, north: 120 },
+      { east: 0, north: 120 },
+    ].map((p) => {
+      const g = enuToWgs84({ ...p, up: 0 }, origin);
+      return { lng: g.lng, lat: g.lat };
+    });
+    const cavity = [
+      { east: 35, north: 35 },
+      { east: 85, north: 35 },
+      { east: 85, north: 115 },
+      { east: 35, north: 115 },
+    ].map((p) => {
+      const g = enuToWgs84({ ...p, up: 0 }, origin);
+      return { lng: g.lng, lat: g.lat };
+    });
+    const concave = createDefaultMission('mapping2d', CENTER);
+    concave.areaParams!.polygon = uPoly;
+    concave.areaParams!.altitudeM = 30;
+    concave.areaParams!.marginM = 0;
+    concave.areaParams!.flightAngleDeg = 90; // Horizontal sweeps crossing U cavity
+    concave.areaParams!.elevationOptimize = false;
+    const concaveRes = planMission(concave);
+    const inCavity = concaveRes.waypoints.filter((w) => pointInPolygon(w, cavity));
+    expect(inCavity).toHaveLength(0);
+
+    // UX-04 + C-13b: AGL elevationProfile aligns flightAltM = groundAltM + aglM and follows undulating DEM
+    const dem = createSyntheticDemGrid(CENTER, {
+      spanDeg: 0.01,
+      resolution: 32,
+      baseElevationM: 20,
+      hillHeightM: 50,
+    });
+    const aglMission = createDefaultMission('mapping3d', CENTER);
+    aglMission.config.heightMode = 'aboveGroundLevel';
+    const aglRes = planMission(aglMission, { elevationGrid: dem });
+    for (const sample of aglRes.stats.elevationProfile) {
+      expect(sample.flightAltM - sample.groundAltM).toBeCloseTo(sample.aglM, 1);
+    }
+    const flightVals = aglRes.stats.elevationProfile.map((s) => s.flightAltM);
+    expect(Math.max(...flightVals) - Math.min(...flightVals)).toBeGreaterThan(5);
+
+    // C-14: O(N) safety performance check on 2,000 waypoints (< 50ms)
+    const big = createDefaultMission('waypoint', CENTER);
+    big.waypoints = Array.from({ length: 2000 }, (_, i) => {
+      const p = enuToWgs84({ east: i * 1.5, north: (i % 10) * 5, up: 0 }, origin);
+      return { id: `b_${i}`, index: i, lng: p.lng, lat: p.lat, alt: 60, speedMs: 8, actions: [] };
+    });
+    const t0 = performance.now();
+    const bigRes = planMission(big);
+    const elapsed = performance.now() - t0;
+    expect(bigRes.waypoints).toHaveLength(2000);
+    expect(elapsed).toBeLessThan(150);
+  });
+});

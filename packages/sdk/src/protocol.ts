@@ -306,7 +306,7 @@ const VALID_EVENTS = new Set<string>([
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function isBridgeMessage(data: unknown): data is BridgeMessage {
@@ -316,20 +316,37 @@ export function isBridgeMessage(data: unknown): data is BridgeMessage {
   if (data.kind === 'request') {
     return (
       typeof data.id === 'string' &&
+      data.id.length > 0 &&
       typeof data.command === 'string' &&
-      VALID_COMMANDS.has(data.command)
+      VALID_COMMANDS.has(data.command) &&
+      isRecord(data.payload)
     );
   }
   if (data.kind === 'response') {
+    if (
+      typeof data.id !== 'string' ||
+      data.id.length === 0 ||
+      typeof data.command !== 'string' ||
+      !VALID_COMMANDS.has(data.command) ||
+      typeof data.ok !== 'boolean'
+    ) {
+      return false;
+    }
+    if (data.ok) {
+      return 'result' in data && data.result !== undefined;
+    }
     return (
-      typeof data.id === 'string' &&
-      typeof data.command === 'string' &&
-      VALID_COMMANDS.has(data.command) &&
-      typeof data.ok === 'boolean'
+      isRecord(data.error) &&
+      typeof data.error.code === 'string' &&
+      typeof data.error.message === 'string'
     );
   }
   if (data.kind === 'event') {
-    return typeof data.event === 'string' && VALID_EVENTS.has(data.event);
+    return (
+      typeof data.event === 'string' &&
+      VALID_EVENTS.has(data.event) &&
+      isRecord(data.payload)
+    );
   }
   return false;
 }

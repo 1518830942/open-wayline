@@ -14,26 +14,42 @@ import type {
   WaylineSegment,
   Waypoint,
 } from '../types.js';
+import {
+  MAX_PLANNED_WAYPOINTS,
+  MIN_CUTTING_DISTANCE_M,
+  filterValidGeoPoints,
+  sanitizePositiveSpeed,
+} from './limits.js';
 import type { PlannerOutput } from './waypoint.js';
+
+const MAX_STRIP_BLOCKS = 500;
 
 /**
  * Splits a 2D ENU polyline into sub-polylines of length at most `cuttingDistanceM`.
  */
-function splitPolylineEnu(pts: Point2D[], cuttingDistanceM: number): Point2D[][] {
-  if (pts.length < 2) return [];
-  if (cuttingDistanceM <= 0) return [pts];
+function splitPolylineEnu(
+  pts: Point2D[],
+  cuttingDistanceM: number,
+): { blocks: Point2D[][]; truncated: boolean } {
+  if (pts.length < 2) return { blocks: [], truncated: false };
+  if (cuttingDistanceM <= 0) return { blocks: [pts], truncated: false };
 
   const blocks: Point2D[][] = [];
   let current: Point2D[] = [{ ...pts[0] }];
   let accum = 0;
+  let truncated = false;
 
-  for (let i = 0; i < pts.length - 1; i++) {
+  for (let i = 0; i < pts.length - 1 && !truncated; i++) {
     let a = pts[i];
     const b = pts[i + 1];
     let segLen = Math.hypot(b.east - a.east, b.north - a.north);
     if (segLen < 1e-6) continue;
 
     while (accum + segLen >= cuttingDistanceM) {
+      if (blocks.length >= MAX_STRIP_BLOCKS) {
+        truncated = true;
+        break;
+      }
       const remain = cuttingDistanceM - accum;
       const t = remain / segLen;
       const cutPt: Point2D = {
@@ -49,16 +65,16 @@ function splitPolylineEnu(pts: Point2D[], cuttingDistanceM: number): Point2D[][]
       if (segLen < 1e-6) break;
     }
 
-    if (segLen >= 1e-6) {
+    if (!truncated && segLen >= 1e-6) {
       current.push({ ...b });
       accum += segLen;
     }
   }
 
-  if (current.length >= 2) {
+  if (!truncated && current.length >= 2) {
     blocks.push(current);
   }
-  return blocks;
+  return { blocks, truncated };
 }
 
 /**
@@ -69,7 +85,6 @@ function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
     return pts.map((p) => ({ ...p }));
   }
 
-  // Right-hand normal of segment (dx, dy) is (dy, -dx) / len
   const segNormals: Point2D[] = [];
   for (let i = 0; i < pts.length - 1; i++) {
     const dx = pts[i + 1].east - pts[i].east;
@@ -129,20 +144,38 @@ export function planStripMission(
 ): PlannerOutput {
   const warnings: string[] = [];
   const params: StripMappingParams | undefined = mission.stripParams;
-  if (!params || params.polyline.length < 2) {
-    warnings.push('Corridor strip mission requires a polyline with at least 2 vertices.');
+  const polyline = filterValidGeoPoints(params?.polyline, 'strip polyline', warnings);
+  if (!params || polyline.length < 2) {
+    warnings.push('Corridor strip mission requires a valid polyline with at least 2 vertices.');
     return { waypoints: [], segments: [], warnings };
   }
 
-  const altitudeM = Math.max(5, params.altitudeM || mission.config.globalAltitudeM || 80);
-  const sideOverlap = Math.min(95, Math.max(10, params.sideOverlapPct));
+  const altitudeM = Math.max(
+    5,
+    Number.isFinite(params.altitudeM) && params.altitudeM > 0
+      ? params.altitudeM
+      : (mission.config.globalAltitudeM || 80),
+  );
+  const sideOverlap = Math.min(
+    95,
+    Math.max(10, Number.isFinite(params.sideOverlapPct) ? params.sideOverlapPct : 70),
+  );
   const footprint = computeCameraFootprintSize(altitudeM, drone.camera);
   const trackSpacingM = Math.max(3, footprint.widthM * (1 - sideOverlap / 100));
 
-  const leftExtend = Math.max(0, params.leftExtendM);
-  const rightExtend = Math.max(0, params.rightExtendM);
+  const leftExtend = Math.max(0, Math.min(2000, Number.isFinite(params.leftExtendM) ? params.leftExtendM : 0));
+  const rightExtend = Math.max(0, Math.min(2000, Number.isFinite(params.rightExtendM) ? params.rightExtendM : 0));
 
-  // Build lateral offset array spanning [-leftExtend, +rightExtend]
+  let cuttingDistanceM = Number.isFinite(params.cuttingDistanceM)
+    ? Math.max(0, params.cuttingDistanceM)
+    : 0;
+  if (cuttingDistanceM > 0 && cuttingDistanceM < MIN_CUTTING_DISTANCE_M) {
+    warnings.push(
+      `Corridor cuttingDistanceM (${cuttingDistanceM}m) is below minimum ${MIN_CUTTING_DISTANCE_M}m; clamped to ${MIN_CUTTING_DISTANCE_M}m.`,
+    );
+    cuttingDistanceM = MIN_CUTTING_DISTANCE_M;
+  }
+
   const offsets: number[] = [];
   if (params.includeCenterLine) {
     offsets.push(0);
@@ -154,36 +187,42 @@ export function planStripMission(
     }
   } else {
     const totalWidth = leftExtend + rightExtend;
-    const lines = Math.max(1, Math.ceil(totalWidth / trackSpacingM) + 1);
+    const lines = Math.max(1, Math.min(200, Math.ceil(totalWidth / trackSpacingM) + 1));
     for (let i = 0; i < lines; i++) {
       const frac = lines === 1 ? 0.5 : i / (lines - 1);
       offsets.push(-leftExtend + frac * totalWidth);
     }
   }
 
-  // Deduplicate nearly identical offsets
   const uniqueOffsets = offsets.filter(
     (val, idx, arr) => idx === 0 || Math.abs(val - arr[idx - 1]) > 0.25,
   );
 
   const origin: GeoPoint3D = {
-    lng: params.polyline[0].lng,
-    lat: params.polyline[0].lat,
+    lng: polyline[0].lng,
+    lat: polyline[0].lat,
     alt: 0,
   };
-  const enuLine = params.polyline.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
-  const blocks = splitPolylineEnu(enuLine, Math.max(0, params.cuttingDistanceM));
+  const enuLine = polyline.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+  const { blocks, truncated: blocksTruncated } = splitPolylineEnu(enuLine, cuttingDistanceM);
 
   const waypoints: Waypoint[] = [];
   const segments: WaylineSegment[] = [];
-  const speedMs = mission.config.globalSpeedMs || drone.flight.defaultSpeedMs;
+  const speedMs = sanitizePositiveSpeed(
+    mission.config.globalSpeedMs,
+    drone.flight.defaultSpeedMs,
+    drone.flight.maxHorizontalSpeedMs,
+    warnings,
+    'strip flight speed',
+  );
+  let truncated = blocksTruncated;
 
-  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+  for (let bIdx = 0; bIdx < blocks.length && !truncated; bIdx++) {
     const block = blocks[bIdx];
     const segStartIdx = waypoints.length;
     let forward = true;
 
-    for (let oIdx = 0; oIdx < uniqueOffsets.length; oIdx++) {
+    for (let oIdx = 0; oIdx < uniqueOffsets.length && !truncated; oIdx++) {
       const offsetM = uniqueOffsets[oIdx];
       let shifted = offsetPolylineEnu(block, offsetM);
       if (!forward) {
@@ -192,6 +231,10 @@ export function planStripMission(
       forward = !forward;
 
       for (let i = 0; i < shifted.length; i++) {
+        if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+          truncated = true;
+          break;
+        }
         const pt = shifted[i];
         const geo = enuToWgs84({ east: pt.east, north: pt.north, up: 0 }, origin);
         const nextPt = shifted[i + 1];
@@ -216,7 +259,7 @@ export function planStripMission(
           useGlobalSpeed: true,
           headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),
           headingMode: 'followWayline',
-          gimbalPitchDeg: params.gimbalPitchDeg,
+          gimbalPitchDeg: Number.isFinite(params.gimbalPitchDeg) ? params.gimbalPitchDeg : -90,
           turnMode: 'coordinateTurn',
           useStraightLine: true,
           actions: [{ id: `act_strip_${idx}`, type: 'takePhoto' }],
@@ -234,6 +277,12 @@ export function planStripMission(
         passIndex: bIdx,
       });
     }
+  }
+
+  if (truncated) {
+    warnings.push(
+      `Strip mission exceeded waypoint/segment limits (${MAX_PLANNED_WAYPOINTS} wps / ${MAX_STRIP_BLOCKS} blocks) and was truncated.`,
+    );
   }
 
   return { waypoints, segments, warnings };

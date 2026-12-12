@@ -3,8 +3,10 @@ import {
   bearingDeg,
   bufferPolygonEnu,
   enuToWgs84,
+  isValidWgs84Coord,
   normalizeHeadingDeg,
   polygonCentroid,
+  polygonSignedAreaEnu,
   radToDeg,
   wgs84ToEnu,
   type Point2D,
@@ -18,6 +20,11 @@ import type {
   Waypoint,
 } from '../types.js';
 import { generatePolygonSweepEnu } from './area.js';
+import {
+  MAX_PLANNED_WAYPOINTS,
+  filterValidGeoPoints,
+  sanitizePositiveSpeed,
+} from './limits.js';
 import type { PlannerOutput } from './waypoint.js';
 
 export function planSolidOrbitMission(
@@ -38,37 +45,48 @@ export function planSolidOrbitMission(
         ? 'prism'
         : params.shape;
 
-  const standoffM = Math.max(3, params.standoffDistanceM);
-  const bottomH = params.bottomHeightM;
-  const topH = Math.max(bottomH + 2, params.topHeightM);
+  const validFootprint = filterValidGeoPoints(params.footprint, 'solid prism footprint', warnings);
+  const hasValidCenter = params.center && isValidWgs84Coord(params.center.lng, params.center.lat);
+  if (!hasValidCenter && validFootprint.length < 3) {
+    warnings.push('Solid orbit mission requires a valid center coordinate or 3+ vertex footprint.');
+    return { waypoints: [], segments: [], warnings };
+  }
+
+  const standoffM = Math.max(3, Number.isFinite(params.standoffDistanceM) ? params.standoffDistanceM : 15);
+  const bottomH = Number.isFinite(params.bottomHeightM) ? params.bottomHeightM : 15;
+  const topH = Math.max(bottomH + 2, Number.isFinite(params.topHeightM) ? params.topHeightM : bottomH + 30);
   const heightSpan = topH - bottomH;
 
-  const frontOverlap = Math.min(95, Math.max(10, params.frontOverlapPct));
-  const sideOverlap = Math.min(95, Math.max(10, params.sideOverlapPct));
+  const frontOverlap = Math.min(95, Math.max(10, Number.isFinite(params.frontOverlapPct) ? params.frontOverlapPct : 75));
+  const sideOverlap = Math.min(95, Math.max(10, Number.isFinite(params.sideOverlapPct) ? params.sideOverlapPct : 70));
 
   const footprint = computeCameraFootprintSize(standoffM, drone.camera);
   const horizStepM = Math.max(2, footprint.widthM * (1 - frontOverlap / 100));
   const layerStepM = Math.max(
     2,
-    params.layerIntervalM && params.layerIntervalM > 0
+    params.layerIntervalM && Number.isFinite(params.layerIntervalM) && params.layerIntervalM > 0
       ? params.layerIntervalM
       : footprint.heightM * (1 - sideOverlap / 100),
   );
 
-  const numLayers = Math.max(2, Math.ceil(heightSpan / layerStepM) + 1);
-  const speedMs = Math.min(
-    mission.config.globalSpeedMs || drone.flight.defaultSpeedMs,
-    6,
+  const numLayers = Math.max(2, Math.min(500, Math.ceil(heightSpan / layerStepM) + 1));
+  const speedMs = sanitizePositiveSpeed(
+    mission.config.globalSpeedMs,
+    drone.flight.defaultSpeedMs,
+    Math.min(6, drone.flight.maxHorizontalSpeedMs),
+    warnings,
+    'solid orbit speed',
   );
+  const rawPitch = Number.isFinite(params.gimbalPitchDeg) ? params.gimbalPitchDeg : -15;
   const gimbalPitchDeg = Math.max(
     drone.gimbal.minPitchDeg,
-    Math.min(drone.gimbal.maxPitchDeg, params.gimbalPitchDeg),
+    Math.min(drone.gimbal.maxPitchDeg, rawPitch),
   );
 
   const center =
-    shape === 'prism' && params.footprint && params.footprint.length >= 3
-      ? polygonCentroid(params.footprint)
-      : params.center;
+    shape === 'prism' && validFootprint.length >= 3
+      ? polygonCentroid(validFootprint)
+      : (hasValidCenter ? params.center : polygonCentroid(validFootprint));
   const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
 
   interface RingStation {
@@ -79,19 +97,17 @@ export function planSolidOrbitMission(
   const ringStations: RingStation[] = [];
   let roofPolygonEnu: Point2D[] = [];
 
-  if (shape === 'cylinder' || !params.footprint || params.footprint.length < 3) {
-    const baseRadius = Math.max(2, params.radiusM);
+  if (shape === 'cylinder' || validFootprint.length < 3) {
+    const baseRadius = Math.max(2, Number.isFinite(params.radiusM) ? params.radiusM : 20);
     const orbitRadius = baseRadius + standoffM;
     const circumference = 2 * Math.PI * orbitRadius;
-    const minSides = Math.max(8, params.sides ?? 12);
-    const stationCount = Math.max(minSides, Math.ceil(circumference / horizStepM));
+    const minSides = Math.max(8, Number.isFinite(params.sides) ? (params.sides ?? 12) : 12);
+    const stationCount = Math.max(minSides, Math.min(1000, Math.ceil(circumference / horizStepM)));
 
     for (let i = 0; i < stationCount; i++) {
-      // Clockwise starts North (angle 0) going East (+angle); CCW goes West (-angle)
-      const angle = (params.clockwise ? 1 : -1) * (2 * Math.PI * i) / stationCount;
+      const angle = (params.clockwise ? 1 : -1) * ((2 * Math.PI * i) / stationCount);
       const east = orbitRadius * Math.sin(angle);
       const north = orbitRadius * Math.cos(angle);
-      // Camera points inward toward center (0, 0)
       const headingDeg = normalizeHeadingDeg(radToDeg(Math.atan2(-east, -north)));
       ringStations.push({ pt: { east, north }, headingDeg });
     }
@@ -105,16 +121,19 @@ export function planSolidOrbitMission(
       });
     }
   } else {
-    const baseEnu = params.footprint.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+    const baseEnu = validFootprint.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
     roofPolygonEnu = baseEnu;
     const buffered = bufferPolygonEnu(baseEnu, standoffM);
-    const ordered = params.clockwise ? [...buffered].reverse() : buffered;
+    // Normalize buffered ring to canonical CCW before applying params.clockwise (C-11)
+    const ccwBuffered =
+      polygonSignedAreaEnu(buffered) >= 0 ? buffered : [...buffered].reverse();
+    const ordered = params.clockwise ? [...ccwBuffered].reverse() : ccwBuffered;
 
     for (let i = 0; i < ordered.length; i++) {
       const a = ordered[i];
       const b = ordered[(i + 1) % ordered.length];
       const edgeLen = Math.hypot(b.east - a.east, b.north - a.north);
-      const steps = Math.max(1, Math.ceil(edgeLen / horizStepM));
+      const steps = Math.max(1, Math.min(500, Math.ceil(edgeLen / horizStepM)));
       for (let s = 0; s < steps; s++) {
         const frac = s / steps;
         const pt: Point2D = {
@@ -129,12 +148,17 @@ export function planSolidOrbitMission(
 
   const waypoints: Waypoint[] = [];
   const segments: WaylineSegment[] = [];
+  let truncated = false;
 
-  for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+  for (let lIdx = 0; lIdx < numLayers && !truncated; lIdx++) {
     const altM = bottomH + (lIdx / (numLayers - 1)) * heightSpan;
     const segStart = waypoints.length;
 
     for (let sIdx = 0; sIdx < ringStations.length; sIdx++) {
+      if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+        truncated = true;
+        break;
+      }
       const st = ringStations[sIdx];
       const geo = enuToWgs84({ east: st.pt.east, north: st.pt.north, up: 0 }, origin);
       const idx = waypoints.length;
@@ -169,20 +193,31 @@ export function planSolidOrbitMission(
     }
   }
 
-  // Optional top-cap nadir roof mapping sweep
-  if (params.includeTopCap && roofPolygonEnu.length >= 3) {
-    const capOffset = Math.max(5, params.topCapAltitudeOffsetM || 15);
+  if (params.includeTopCap && roofPolygonEnu.length >= 3 && !truncated) {
+    const capOffset = Math.max(5, Number.isFinite(params.topCapAltitudeOffsetM) ? params.topCapAltitudeOffsetM : 15);
     const capAlt = topH + capOffset;
     const capFootprint = computeCameraFootprintSize(capOffset, drone.camera);
     const capSpacing = Math.max(2, capFootprint.widthM * (1 - sideOverlap / 100));
     const capPhotoStep = Math.max(2, capFootprint.heightM * (1 - frontOverlap / 100));
 
-    const legs = generatePolygonSweepEnu(roofPolygonEnu, 0, capSpacing, capPhotoStep);
+    const remaining = MAX_PLANNED_WAYPOINTS - waypoints.length;
+    const { legs, truncated: capTrunc } = generatePolygonSweepEnu(
+      roofPolygonEnu,
+      0,
+      capSpacing,
+      capPhotoStep,
+      remaining,
+    );
+    if (capTrunc) truncated = true;
     const capStart = waypoints.length;
 
     for (let lIdx = 0; lIdx < legs.length; lIdx++) {
       const leg = legs[lIdx];
       for (let ptIdx = 0; ptIdx < leg.length; ptIdx++) {
+        if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+          truncated = true;
+          break;
+        }
         const pt = leg[ptIdx];
         const geo = enuToWgs84({ east: pt.east, north: pt.north, up: 0 }, origin);
         const nextPt = leg[ptIdx + 1];
@@ -229,6 +264,12 @@ export function planSolidOrbitMission(
         passIndex: numLayers,
       });
     }
+  }
+
+  if (truncated) {
+    warnings.push(
+      `Solid orbit mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated.`,
+    );
   }
 
   return { waypoints, segments, warnings };

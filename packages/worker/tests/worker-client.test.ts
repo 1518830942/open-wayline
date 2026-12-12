@@ -139,4 +139,89 @@ describe('WaylineWorkerClient (Fallback & Latest-Wins Cancellation)', () => {
       (globalThis as unknown as { Worker: unknown }).Worker = origWorker;
     }
   });
+
+  it('C-09 & C-14: recovers in-flight promises on worker.onerror, survives malformed messages & throwing terminate, and microtask-coalesces 50-call bursts', async () => {
+    let postCount = 0;
+    let activeWorker: CrashableMockWorker | null = null;
+
+    class CrashableMockWorker {
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      onerror: ((e: Event) => void) | null = null;
+      throwOnTerminate = false;
+
+      constructor() {
+        activeWorker = this;
+      }
+
+      postMessage(data: WorkerRequest) {
+        postCount++;
+        setTimeout(async () => {
+          const { result } = await executeWorkerTask(data.method, data.payload);
+          this.onmessage?.({
+            data: { id: data.id, ok: true, result },
+          } as MessageEvent);
+        }, 5);
+      }
+
+      terminate() {
+        if (this.throwOnTerminate) {
+          throw new Error('terminate boom');
+        }
+      }
+    }
+
+    const origWorker = globalThis.Worker;
+    (globalThis as unknown as { Worker: unknown }).Worker = CrashableMockWorker;
+    try {
+      // 1. 50-call synchronous burst coalesces into ONLY 1 Worker postMessage (C-14)
+      const burstClient = new WaylineWorkerClient({
+        workerFactory: () => new CrashableMockWorker() as unknown as Worker,
+      });
+      const promises = Array.from({ length: 50 }, (_, i) => {
+        const m = createDefaultMission('waypoint', CENTER);
+        m.id = `burst_${i}`;
+        return burstClient.plan(m);
+      });
+      const settled = await Promise.allSettled(promises);
+      expect(postCount).toBe(1);
+      expect(settled.slice(0, 49).every((r) => r.status === 'rejected')).toBe(true);
+      expect(settled[49].status).toBe('fulfilled');
+      if (settled[49].status === 'fulfilled') {
+        expect(settled[49].value.missionId).toBe('burst_49');
+      }
+
+      // 2. Malformed/null worker messages never throw uncaught TypeError (C-09)
+      expect(() => activeWorker!.onmessage?.({ data: null } as MessageEvent)).not.toThrow();
+      expect(() => activeWorker!.onmessage?.({ data: {} } as MessageEvent)).not.toThrow();
+
+      // 3. dispose() survives throwing worker.terminate() and clears state (C-09)
+      activeWorker!.throwOnTerminate = true;
+      expect(() => burstClient.dispose()).not.toThrow();
+      expect(burstClient.isUsingWebWorker).toBe(false);
+
+      // 4. worker.onerror mid-flight replays cleanly in-thread instead of hanging forever (C-09)
+      class HangingCrashWorker {
+        onmessage: ((e: MessageEvent) => void) | null = null;
+        onerror: ((e: Event) => void) | null = null;
+        postMessage() {
+          // Simulate worker crash right after receiving message
+          setTimeout(() => {
+            this.onerror?.(new Event('error'));
+          }, 2);
+        }
+        terminate() {}
+      }
+      const crashClient = new WaylineWorkerClient({
+        workerFactory: () => new HangingCrashWorker() as unknown as Worker,
+      });
+      const mCrash = createDefaultMission('waypoint', CENTER);
+      mCrash.id = 'recovered_after_crash';
+      const recovered = await crashClient.plan(mCrash);
+      expect(recovered.missionId).toBe('recovered_after_crash');
+      expect(crashClient.isUsingWebWorker).toBe(false);
+      crashClient.dispose();
+    } finally {
+      (globalThis as unknown as { Worker: unknown }).Worker = origWorker;
+    }
+  });
 });

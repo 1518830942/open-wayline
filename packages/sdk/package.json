@@ -1,6 +1,6 @@
 {
   "name": "@open-wayline/sdk",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Embeddable ESM & UMD SDK for integrating the OpenWayline 3D drone wayline editor via origin-verified iframe postMessage bridge",
   "license": "MIT",
   "type": "module",

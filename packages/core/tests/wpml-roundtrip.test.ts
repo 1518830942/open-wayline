@@ -185,8 +185,10 @@ describe('Bidirectional WPML 1.0.6 KMZ Compiler & Parser', () => {
     const parsed = parseKmzToMission(strippedKmz);
     expect(parsed.mission.droneId).toBe('m30t');
     expect(parsed.mission.waypoints[0].actions).toHaveLength(14);
-    expect(parsed.mission.waypoints[0].actions.map((a) => a.type)).toEqual(
-      m.waypoints[0].actions.map((a) => a.type),
+    expect(compiled.waylinesWpml).toContain('<wpml:actionTriggerType>betweenAdjacentPoints</wpml:actionTriggerType>');
+    // Reach-point actions stay in exact order; gimbalEvenlyRotate is emitted in its own betweenAdjacentPoints group
+    expect(new Set(parsed.mission.waypoints[0].actions.map((a) => a.type))).toEqual(
+      new Set(m.waypoints[0].actions.map((a) => a.type)),
     );
 
     // Strip ExtendedData from mapping2d & mappingStrip to verify external template parsing

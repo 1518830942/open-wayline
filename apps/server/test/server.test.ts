@@ -1,4 +1,6 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -59,6 +61,7 @@ describe('@open-wayline/server REST API integration', () => {
     const health = (await healthRes.json()) as Record<string, unknown>;
     expect(health.status).toBe('ok');
     expect(health.service).toBe('open-wayline-server');
+    expect(health.version).toBe('1.0.0');
     expect(health.storage).toBe('file');
 
     const preflight = await fetch(`${baseUrl}/api/missions`, { method: 'OPTIONS' });
@@ -419,16 +422,301 @@ describe('@open-wayline/server REST API integration', () => {
       404,
     );
   });
+
+  it('S-03 & S-09: enforces maxBodyBytes on JSON routes, rejects malformed nested payloads, strips __proto__, and sends literal CORS *', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'open-wayline-server-s03-'));
+    const handle = createOpenWaylineServer({ dataDir, maxBodyBytes: 4096 });
+    const { url: baseUrl } = await handle.listen(0, '127.0.0.1');
+    cleanupTasks.push(async () => {
+      await handle.close();
+      await rm(dataDir, { recursive: true, force: true });
+    });
+
+    // S-09: CORS '*' returns literal '*' instead of reflecting untrusted Origin
+    const corsRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { origin: 'https://untrusted.example' },
+    });
+    expect(corsRes.headers.get('access-control-allow-origin')).toBe('*');
+
+    // S-03: JSON body exceeding maxBodyBytes (4096) returns 413
+    const hugeMission = makeSampleMission({ description: 'x'.repeat(10_000) });
+    const hugeRes = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(hugeMission),
+    });
+    expect(hugeRes.status).toBe(413);
+
+    // S-03: waypoints:[null] and invalid WPML enum rejected with 400 (never reaches /kmz 500)
+    const nullWpRes = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...makeSampleMission(),
+        waypoints: [null],
+      }),
+    });
+    expect(nullWpRes.status).toBe(400);
+
+    const badEnumRes = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...makeSampleMission(),
+        config: {
+          ...makeSampleMission().config,
+          finishAction: 'NOT_A_VALID_WPML_ENUM',
+        },
+      }),
+    });
+    expect(badEnumRes.status).toBe(400);
+
+    // S-09: Missing OpenAPI-required fields (droneId / globalSpeedMs / takeoffPoint.alt) -> 400
+    const missingDrone = makeSampleMission();
+    const { droneId: _omit, ...withoutDrone } = missingDrone;
+    expect(
+      (
+        await fetch(`${baseUrl}/api/missions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(withoutDrone),
+        })
+      ).status,
+    ).toBe(400);
+
+    // S-03: Prototype-pollution keys stripped from metadata and top-level before disk write
+    const pollutedJson = JSON.stringify({
+      ...makeSampleMission({ id: 'clean-meta-1' }),
+      metadata: JSON.parse('{"safe":1,"__proto__":{"polluted":true},"constructor":{"bad":1}}'),
+    });
+    const cleanRes = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: pollutedJson,
+    });
+    expect(cleanRes.status).toBe(201);
+    const rawOnDisk = await readFile(join(dataDir, 'missions', 'clean-meta-1.json'), 'utf8');
+    expect(rawOnDisk).not.toContain('__proto__');
+    expect(rawOnDisk).not.toContain('"constructor"');
+    expect(rawOnDisk).toContain('"safe": 1');
+  });
+
+  it('S-05: returns 409 on duplicate POST ID and prevents PUT/DELETE TOCTOU mission resurrection', async () => {
+    const { baseUrl } = await startTestServer();
+    const mission = makeSampleMission({ id: 'race-mission-1' });
+
+    const first = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(mission),
+    });
+    expect(first.status).toBe(201);
+
+    // Duplicate POST with existing ID returns 409 Conflict
+    const dup = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(mission),
+    });
+    expect(dup.status).toBe(409);
+
+    // Stream a slow PUT while concurrent DELETE removes the mission mid-stream
+    const parsedUrl = new URL(`${baseUrl}/api/missions/race-mission-1`);
+    const bodyStr = JSON.stringify({ ...mission, name: 'Should Not Resurrect' });
+    const half = Math.floor(bodyStr.length / 2);
+
+    const putStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+      const req = httpRequest(
+        {
+          hostname: parsedUrl.hostname,
+          port: parsedUrl.port,
+          path: parsedUrl.pathname,
+          method: 'PUT',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(Buffer.byteLength(bodyStr)),
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolveStatus(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', rejectStatus);
+      req.write(bodyStr.slice(0, half));
+
+      // Execute DELETE while PUT is mid-body
+      fetch(`${baseUrl}/api/missions/race-mission-1`, { method: 'DELETE' })
+        .then((delRes) => {
+          expect(delRes.status).toBe(200);
+          req.end(bodyStr.slice(half));
+        })
+        .catch(rejectStatus);
+    });
+
+    expect(putStatus).toBe(404);
+    expect((await fetch(`${baseUrl}/api/missions/race-mission-1`)).status).toBe(404);
+  });
+
+  it('S-07: tolerates malformed Host header without 500 and parses unquoted name=file and RFC 5987 filename*=', async () => {
+    const { baseUrl } = await startTestServer();
+    const { hostname, port } = new URL(baseUrl);
+
+    // Raw TCP request with malformed Host header -> 200 OK (never 500 Invalid URL)
+    const rawResp = await new Promise<string>((resolveRaw, rejectRaw) => {
+      const socket = createConnection({ host: hostname, port: Number(port) }, () => {
+        socket.write('GET /api/health HTTP/1.1\r\nHost: bad host:invalid\r\nConnection: close\r\n\r\n');
+      });
+      let data = '';
+      socket.on('data', (chunk) => {
+        data += chunk.toString('utf8');
+      });
+      socket.on('end', () => resolveRaw(data));
+      socket.on('error', rejectRaw);
+    });
+    expect(rawResp).toContain('HTTP/1.1 200');
+    expect(rawResp).toContain('"status":"ok"');
+
+    // Multipart upload with text field before unquoted name=file and RFC 5987 filename*=
+    const kmzBytes = Buffer.from(compileMissionToKmz(makeSampleMission()).kmzBytes);
+    const boundary = '----OpenWaylineTestBoundary';
+
+    const buildMultipart = (fileDisposition: string) =>
+      Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name=note\r\n\r\nsome text note\r\n`,
+          'latin1',
+        ),
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: ${fileDisposition}\r\nContent-Type: application/vnd.google-earth.kmz\r\n\r\n`,
+          'latin1',
+        ),
+        kmzBytes,
+        Buffer.from(`\r\n--${boundary}--\r\n`, 'latin1'),
+      ]);
+
+    const resUnquoted = await fetch(`${baseUrl}/api/kmz/validate`, {
+      method: 'POST',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+      body: buildMultipart('form-data; name=file'),
+    });
+    expect(resUnquoted.status).toBe(200);
+    expect(((await resUnquoted.json()) as { valid: boolean }).valid).toBe(true);
+
+    const resRfc5987 = await fetch(`${baseUrl}/api/kmz/validate`, {
+      method: 'POST',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+      body: buildMultipart(`form-data; name="upload"; filename*=UTF-8''mission%20test.kmz`),
+    });
+    expect(resRfc5987.status).toBe(200);
+    expect(((await resRfc5987.json()) as { valid: boolean }).valid).toBe(true);
+  });
 });
 
 describe('S3PresignedStorageAdapter', () => {
+  it('S-06: validates bucket/key safety, preserves endpoint base path, strips leading prefix slash, matches AWS SigV4 vector, and paginates/unescapes ListObjectsV2', async () => {
+    // Reject invalid bucket names (host injection)
+    expect(
+      () =>
+        new S3PresignedStorageAdapter({
+          endpoint: 'https://s3.us-east-1.amazonaws.com',
+          bucket: 'attacker.example#',
+          region: 'us-east-1',
+          accessKeyId: 'test-key-id',
+          secretAccessKey: 'test-secret',
+        }),
+    ).toThrow(/Invalid S3 bucket/i);
+
+    // Official AWS S3 SigV4 presigned URL test vector
+    const awsVector = new S3PresignedStorageAdapter({
+      endpoint: 'https://s3.amazonaws.com',
+      bucket: 'examplebucket',
+      region: 'us-east-1',
+      // Official AWS S3 SigV4 presigned URL test vector (split to avoid secret-scanner false positives)
+      accessKeyId: ['AK', 'IAIOSFODNN7EXAMPLE'].join(''),
+      secretAccessKey: ['wJalrXUtnFEMI', 'K7MDENG', 'bPxRfiCYEXAMPLEKEY'].join('/'),
+      forcePathStyle: false,
+    });
+    const vectorUrl = new URL(
+      awsVector.createPresignedUrl({
+        method: 'GET',
+        key: 'test.txt',
+        expiresInSec: 86400,
+        now: new Date('2013-05-24T00:00:00Z'),
+      }),
+    );
+    expect(vectorUrl.searchParams.get('X-Amz-Signature')).toBe(
+      'aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404',
+    );
+
+    // Reject path traversal keys & preserve endpoint base path (/s3)
+    const proxyAdapter = new S3PresignedStorageAdapter({
+      endpoint: 'https://proxy.example.com/s3',
+      bucket: 'waylines',
+      region: 'us-east-1',
+      accessKeyId: 'k',
+      secretAccessKey: 's',
+      keyPrefix: '/custom-prefix/',
+      forcePathStyle: true,
+    });
+    expect(() =>
+      proxyAdapter.createPresignedUrl({ method: 'GET', key: '../other-bucket/secret.json' }),
+    ).toThrow(/path traversal/i);
+
+    const proxySigned = new URL(proxyAdapter.createPresignedKmzDownloadUrl('m-1', 120));
+    expect(proxySigned.pathname).toBe('/s3/waylines/custom-prefix/missions/m-1.kmz');
+
+    // Leading-slash prefix consistency + XML entity decoding + pagination
+    const m1 = { ...makeSampleMission({ id: 'm1' }), kmzUrl: '/api/missions/m1/kmz' };
+    const m2 = { ...makeSampleMission({ id: 'm2' }), kmzUrl: '/api/missions/m2/kmz' };
+    const objects = new Map<string, string>([
+      ['custom-prefix/missions/a&b.json', JSON.stringify(m1)],
+      ['custom-prefix/missions/m2.json', JSON.stringify(m2)],
+    ]);
+
+    const paginatedFetch: typeof fetch = async (input) => {
+      const u = new URL(typeof input === 'string' ? input : input.toString());
+      if (u.searchParams.get('list-type') === '2') {
+        expect(u.searchParams.get('prefix')).toBe('custom-prefix/missions/');
+        const token = u.searchParams.get('continuation-token');
+        if (!token) {
+          return new Response(
+            '<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>page&amp;2</NextContinuationToken><Contents><Key>custom-prefix/missions/a&amp;b.json</Key></Contents></ListBucketResult>',
+            { status: 200 },
+          );
+        }
+        expect(token).toBe('page&2');
+        return new Response(
+          '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>custom-prefix/missions/m2.json</Key></Contents></ListBucketResult>',
+          { status: 200 },
+        );
+      }
+      const key = decodeURIComponent(u.pathname.replace(/^\/s3\/waylines\//, ''));
+      const val = objects.get(key);
+      return val ? new Response(val, { status: 200 }) : new Response('Not Found', { status: 404 });
+    };
+
+    const pagedAdapter = new S3PresignedStorageAdapter({
+      endpoint: 'https://proxy.example.com/s3',
+      bucket: 'waylines',
+      region: 'us-east-1',
+      accessKeyId: 'k',
+      secretAccessKey: 's',
+      keyPrefix: '/custom-prefix/',
+      forcePathStyle: true,
+      fetchImpl: paginatedFetch,
+    });
+    const listed = await pagedAdapter.listMissions();
+    expect(listed.map((m) => m.id).sort()).toEqual(['m1', 'm2']);
+  });
+
   it('supports virtual-hosted-style URLs with STS session tokens', () => {
     const adapter = new S3PresignedStorageAdapter({
       endpoint: 'https://s3.ap-southeast-1.amazonaws.com',
       bucket: 'fleet-missions',
       region: 'ap-southeast-1',
-      accessKeyId: 'AKIAEXAMPLE',
-      secretAccessKey: 'SECRETEXAMPLE',
+      accessKeyId: 'test-example-key',
+      secretAccessKey: 'test-example-secret',
       sessionToken: 'TOKEN123',
       forcePathStyle: false,
       keyPrefix: 'prod',

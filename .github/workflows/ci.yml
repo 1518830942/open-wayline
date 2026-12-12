@@ -1,0 +1,255 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Typecheck & Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Verify key build artifacts
+        run: |
+          test -f packages/core/dist/index.js
+          test -f packages/worker/dist/index.js
+          test -f packages/sdk/dist/open-wayline-sdk.es.js
+          test -f packages/sdk/dist/open-wayline-sdk.umd.js
+          test -f apps/server/dist/cli.js
+          test -f apps/web/dist/index.html
+          test -f apps/web/dist/cesium/Workers/combineGeometry.js
+          test -f apps/web/dist/cesium/Assets/approximateTerrainHeights.json
+
+      - name: Run unit & integration tests
+        run: npm test
+
+  clean-room-and-license-audit:
+    name: Clean-Room Hygiene & License Compliance
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Run clean-room, binary, license & docs audit
+        env:
+          CLEAN_ROOM_DENY_REGEX: ${{ vars.CLEAN_ROOM_DENY_REGEX }}
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execSync } = require('node:child_process');
+
+          const errors = [];
+
+          // 1. Verify required legal & governance documents
+          const requiredDocs = [
+            'LICENSE',
+            'README.md',
+            'CLEAN_ROOM_STATEMENT.md',
+            'THIRD_PARTY_NOTICES.md',
+            'CHANGELOG.md',
+            'CONTRIBUTING.md',
+            'SECURITY.md',
+            'CODE_OF_CONDUCT.md',
+            'docs/architecture.md',
+            'docs/wpml-spec-coverage.md',
+            'docs/sdk-embedding.md',
+            'apps/server/openapi.yaml',
+          ];
+          for (const doc of requiredDocs) {
+            if (!fs.existsSync(doc) || fs.statSync(doc).size === 0) {
+              errors.push(`Missing or empty required document: ${doc}`);
+            }
+          }
+          if (fs.existsSync('LICENSE')) {
+            const licText = fs.readFileSync('LICENSE', 'utf8');
+            if (!licText.includes('MIT License')) {
+              errors.push('LICENSE file does not declare the MIT License.');
+            }
+          }
+
+          // 2. Verify zero tracked opaque binary assets
+          const trackedFiles = execSync('git ls-files', { encoding: 'utf8' })
+            .split(/\r?\n/)
+            .filter(Boolean);
+
+          const forbiddenBinaryExts = [
+            '.wasm', '.so', '.dll', '.dylib', '.exe',
+            '.glb', '.gltf', '.tar', '.tgz', '.zip', '.kmz',
+          ];
+          for (const rel of trackedFiles) {
+            const lower = rel.toLowerCase();
+            if (forbiddenBinaryExts.some((ext) => lower.endsWith(ext))) {
+              errors.push(`Forbidden tracked binary asset detected: ${rel}`);
+            }
+          }
+
+          // 3. Clean-room hygiene & secret/private-IP scan across tracked text files
+          const privateIpRe = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/;
+          const nonEmptyIonTokenRe = /defaultAccessToken\s*=\s*['"][^'"]+['"]/;
+          const privateKeyHeaderRe = new RegExp('-----BEGIN (?:RSA |EC |OPENSSH )?' + 'PRIVATE KEY-----');
+          const awsKeyRe = new RegExp('\\bAK' + 'IA[0-9A-Z]{16}\\b');
+          const customDenyRe = process.env.CLEAN_ROOM_DENY_REGEX
+            ? new RegExp(process.env.CLEAN_ROOM_DENY_REGEX, 'i')
+            : null;
+
+          for (const rel of trackedFiles) {
+            if (
+              rel === 'package-lock.json' ||
+              rel === '.github/workflows/ci.yml' ||
+              rel.toLowerCase().endsWith('.png')
+            ) {
+              continue;
+            }
+            if (!fs.existsSync(rel)) continue;
+            const content = fs.readFileSync(rel, 'utf8');
+            if (privateIpRe.test(content)) {
+              errors.push(`Private RFC 1918 IP address literal found in ${rel}`);
+            }
+            if (nonEmptyIonTokenRe.test(content)) {
+              errors.push(`Hardcoded non-empty Cesium Ion token found in ${rel}`);
+            }
+            if (privateKeyHeaderRe.test(content)) {
+              errors.push(`Private key header detected in ${rel}`);
+            }
+            if (awsKeyRe.test(content)) {
+              errors.push(`Potential AWS access key ID detected in ${rel}`);
+            }
+            if (customDenyRe && customDenyRe.test(content)) {
+              errors.push(`Custom clean-room deny pattern matched in ${rel}`);
+            }
+          }
+
+          // 4. Verify 100% permissive OSS licenses across package-lock.json
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const allowSingle = new Set([
+            'MIT',
+            'MIT-0',
+            'Apache-2.0',
+            'ISC',
+            'BSD-2-Clause',
+            'BSD-3-Clause',
+            '0BSD',
+            'CC0-1.0',
+            'Unlicense',
+            'Zlib',
+            'BlueOak-1.0.0',
+            'Python-2.0',
+          ]);
+          const copyleftRe = /\b(?:A?GPL|LGPL|SSPL|BUSL|PROPRIETARY|UNLICENSED)\b/i;
+
+          function isPermissiveSpdx(expr) {
+            if (!expr || typeof expr !== 'string') return false;
+            const clean = expr.trim().replace(/^\((.*)\)$/, '$1').trim();
+            if (allowSingle.has(clean)) return true;
+            if (clean.includes(' OR ')) {
+              return clean
+                .split(' OR ')
+                .some((branch) => isPermissiveSpdx(branch));
+            }
+            if (clean.includes(' AND ')) {
+              return clean
+                .split(' AND ')
+                .every((part) => isPermissiveSpdx(part));
+            }
+            return false;
+          }
+
+          let thirdPartyCount = 0;
+          const seen = new Set();
+          for (const [pkgPath, info] of Object.entries(lock.packages || {})) {
+            if (!pkgPath || !pkgPath.startsWith('node_modules/') || info.link) continue;
+            const name = pkgPath.split('node_modules/').pop();
+            const key = `${name}@${info.version || ''}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            thirdPartyCount += 1;
+
+            const license = typeof info.license === 'string' ? info.license : '';
+            if (!license) {
+              errors.push(`Missing license metadata in package-lock.json for ${key}`);
+            } else if (copyleftRe.test(license) && !isPermissiveSpdx(license)) {
+              errors.push(`Disallowed copyleft/proprietary license for ${key}: ${license}`);
+            } else if (!isPermissiveSpdx(license)) {
+              errors.push(`Non-allowlisted license for ${key}: ${license}`);
+            }
+          }
+
+          // 5. Verify zero broken relative links in Markdown docs
+          const mdFiles = trackedFiles.filter(
+            (f) => f.endsWith('.md') && (f.indexOf('/') === -1 || f.startsWith('docs/')),
+          );
+          const linkRe = /\]\(([^)]+)\)/g;
+          for (const rel of mdFiles) {
+            if (!fs.existsSync(rel)) continue;
+            const text = fs.readFileSync(rel, 'utf8');
+            let match;
+            while ((match = linkRe.exec(text)) !== null) {
+              const target = match[1].trim();
+              if (
+                target.startsWith('http://') ||
+                target.startsWith('https://') ||
+                target.startsWith('mailto:') ||
+                target.startsWith('#')
+              ) {
+                continue;
+              }
+              const pathOnly = target.split('#')[0];
+              if (!pathOnly) continue;
+              const resolved = path.resolve(path.dirname(rel), pathOnly);
+              if (!fs.existsSync(resolved)) {
+                errors.push(`Broken relative link in ${rel}: ${target}`);
+              }
+            }
+          }
+
+          if (errors.length > 0) {
+            console.error('Clean-room & license audit FAILED:');
+            for (const err of errors) console.error(`  - ${err}`);
+            process.exit(1);
+          }
+
+          console.log(
+            `Clean-room & license audit PASSED (${trackedFiles.length} tracked files, ${thirdPartyCount} unique third-party packages, 0 violations).`,
+          );
+          EOF

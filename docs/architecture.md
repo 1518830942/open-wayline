@@ -125,7 +125,7 @@ A declarative registry of public hardware specifications and WPML integer identi
 ### 4.2 Geodesy, EGM96 & GeoTIFF Elevation Engine
 - **Local ENU Tangent Projection**: Converts `(lon, lat, alt)` geodesics to local East-North-Up Cartesian meters centered at a mission reference origin so polygon offsetting, sweep-line clipping, facade planes, and 3D orbits operate in exact Euclidean geometry before projecting back to WGS84.
 - **Distance, Area & Polygon Math**: Great-circle Haversine/Vincenty distances, forward/reverse bearings, signed shoelace area, winding normalization, centroid extraction, and miter-clamped polygon inset/outset buffering.
-- **Embedded EGM96 Geoid Undulation**: Pure mathematical spherical-harmonic / coarse global grid bilinear interpolation delivering EGM96-to-WGS84 geoid separation (`N`, where `h_WGS84 = H_EGM96 + N`) with zero external data files required.
+- **Embedded EGM96 Geoid Undulation**: Embedded 1°×1° public-domain U.S. NGA EGM96 grid (`181×360`, DEFLATE-compressed ~43 KB, lazy-decoded on first query) with Catmull-Rom bicubic interpolation delivering ~0.35 m global RMS geoid separation (`N`, where `h_WGS84 = H_EGM96 + N`) with zero external data files required.
 - **Client-Side GeoTIFF DEM/DSM Parser**: Uses `geotiff` (MIT) with a direct Float32/Int16 raw TIFF fallback to build an in-memory `ElevationGrid` supporting bilinear ground sampling at any `(lon, lat)`.
 - **5-Mode Altitude Datum Conversion**: Cleanly maps between `relativeToStartPoint`, `EGM96`, `WGS84`, `aboveGroundLevel`, and `realTimeFollowSurface`, plus terrain-following waypoint densification when DEM data is supplied.
 
@@ -172,9 +172,8 @@ Every plan update runs deterministic safety checks across 6 domains:
 ## 5. Web Worker Runtime (`@open-wayline/worker`)
 
 - Wraps `@open-wayline/core` inside a Dedicated Web Worker so high-density boustrophedon sweeps, GeoTIFF sampling, and DEFLATE `.kmz` compression never block the browser's 16.6ms frame budget.
-- **Latest-Wins Cancellation**: Rapid slider drags or ENU gizmo moves tag each request with a monotonically increasing request ID; obsolete in-flight requests are dropped on arrival/completion so the UI always renders the freshest state.
-- **Transferable Buffers**: Compiled `.kmz` `ArrayBuffer` payloads and GeoTIFF buffers transfer across thread boundaries without expensive memory copies.
-- **Synchronous Fallback**: When `typeof Worker === 'undefined'` (e.g., Node.js tests or SSR environments), `WaylineWorkerClient` transparently executes directly against `@open-wayline/core` with the exact same async API.
+- **Latest-Wins Cancellation & Burst Coalescing**: Rapid slider drags or ENU gizmo moves coalesce microtask bursts and tag each request with a monotonically increasing ID; obsolete in-flight requests are dropped so the UI always renders the freshest state without worker queue pileup.
+- **Resilient Fallback & Transferable Buffers**: Compiled `.kmz` `ArrayBuffer` payloads and GeoTIFF buffers transfer across thread boundaries without expensive memory copies. If `typeof Worker === 'undefined'` (e.g., Node.js tests or SSR) or a worker crashes unexpectedly (`onerror`), `WaylineWorkerClient` transparently replays in-flight tasks in-thread against `@open-wayline/core`.
 
 ---
 
@@ -188,7 +187,7 @@ Built with **Vue 3 + TypeScript + Vite + CesiumJS (Apache-2.0)**:
   - External **OGC 3D Tiles (`tileset.json`)** streaming and local **`.glb`/`.gltf`** model upload.
   - Local **GeoTIFF DEM/DSM (`.tif`)** drag-and-drop import wired directly into terrain-following compilation and ground clearance checks.
 - **Procedural 3D Interaction Tools**:
-  - **ENU 3D Gizmo**: Red (East), Green (North), and Blue (Up) procedural Cesium axes with pickable drag handles attached to the active waypoint's local tangent frame (`Cesium.Transforms.eastNorthUpToFixedFrame`).
+  - **ENU 3D Gizmo**: Red (East), Green (North), and Blue (Up) procedural Cesium axes with `scene.drillPick` prioritized drag handles attached to the active waypoint's local tangent frame (`Cesium.Transforms.eastNorthUpToFixedFrame`) so handle drags remain reliable even when waylines or 3D buildings cross behind them.
   - **Live Optical FOV Frustum**: Real-time camera pyramid and footprint rendered from `@open-wayline/core`.
   - **FPV Virtual Drone View**: Positions Cesium's camera at the selected waypoint's exact position, heading, gimbal pitch, and matching optical FOV to preview framing before takeoff.
   - **Flight Playback Simulator**: Smoothly interpolates an animated procedural drone marker along the mission with a live telemetry HUD.

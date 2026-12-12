@@ -1,5 +1,9 @@
 import { attachChildBridge, type ChildBridgeHandle } from '@open-wayline/sdk/child-bridge';
-import type { BridgeMissionPayload, BridgeNoFlyZone } from '@open-wayline/sdk/protocol';
+import {
+  normalizeOrigin,
+  type BridgeMissionPayload,
+  type BridgeNoFlyZone,
+} from '@open-wayline/sdk/protocol';
 import type { Mission, MissionType, NoFlyZone } from '@open-wayline/core';
 import { setLocale } from '../i18n';
 import { createCampusPresetMission } from '../data/sampleMissions';
@@ -64,6 +68,66 @@ function normalizeBridgeNfz(z: BridgeNoFlyZone): NoFlyZone {
   };
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+/**
+ * Resolves the strict `allowedParentOrigins` allowlist for the embedded iframe bridge.
+ * 1. Explicit `VITE_ALLOWED_PARENT_ORIGINS` (comma-separated http(s) origins) takes full precedence.
+ * 2. Otherwise defaults strictly to same-origin (`locationOrigin`), allowing an additional
+ *    `http:` loopback `?parentOrigin=` ONLY when the editor itself is served on loopback
+ *    (supports local cross-port demos such as `embed-host.html` without weakening production origin security).
+ */
+export function resolveBridgeAllowedParentOrigins(options: {
+  envOrigins?: string;
+  locationOrigin: string;
+  locationHostname: string;
+  search: string;
+}): string[] {
+  const configured = (options.envOrigins ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+
+  if (configured.length > 0) {
+    const valid: string[] = [];
+    for (const candidate of configured) {
+      try {
+        valid.push(normalizeOrigin(candidate));
+      } catch {
+        // Ignore malformed or wildcard entries
+      }
+    }
+    if (valid.length > 0) {
+      return Array.from(new Set(valid));
+    }
+  }
+
+  const origins: string[] = [];
+  if (options.locationOrigin && options.locationOrigin !== 'null') {
+    origins.push(normalizeOrigin(options.locationOrigin));
+  }
+
+  if (isLoopbackHostname(options.locationHostname) && options.search) {
+    const hint = new URLSearchParams(options.search).get('parentOrigin');
+    if (hint) {
+      try {
+        const parsed = new URL(hint.trim());
+        if (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) {
+          origins.push(normalizeOrigin(parsed.origin));
+        }
+      } catch {
+        // Ignore invalid parentOrigin query hint
+      }
+    }
+  }
+
+  return Array.from(new Set(origins));
+}
+
 let activeBridge: ChildBridgeHandle | null = null;
 
 /**
@@ -77,7 +141,18 @@ export function initSdkBridge(): ChildBridgeHandle | null {
   if (!embedded) return null;
 
   try {
+    const allowedParentOrigins = resolveBridgeAllowedParentOrigins({
+      envOrigins: import.meta.env.VITE_ALLOWED_PARENT_ORIGINS,
+      locationOrigin: window.location.origin,
+      locationHostname: window.location.hostname,
+      search: window.location.search,
+    });
+    if (allowedParentOrigins.length === 0) {
+      return null;
+    }
+
     const bridge = attachChildBridge({
+      allowedParentOrigins,
       capabilities: [
         'wpml-1.0.6',
         '3d-tiles',
@@ -130,7 +205,7 @@ export function initSdkBridge(): ChildBridgeHandle | null {
           return { provider: config.provider };
         },
         load3DTiles: async ({ url, name }) => {
-          await load3DTilesUrl(url, name);
+          await load3DTilesUrl(url, name, true);
           return { loaded: true, url, name };
         },
         setNoFlyZones: ({ nfzs: incoming }) => {

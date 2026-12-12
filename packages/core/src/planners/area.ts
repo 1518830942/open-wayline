@@ -17,6 +17,11 @@ import type {
   WaylineSegment,
   Waypoint,
 } from '../types.js';
+import {
+  MAX_PLANNED_WAYPOINTS,
+  filterValidGeoPoints,
+  sanitizePositiveSpeed,
+} from './limits.js';
 import type { PlannerOutput } from './waypoint.js';
 
 function rotatePoint(p: Point2D, angleRad: number): Point2D {
@@ -31,20 +36,24 @@ function rotatePoint(p: Point2D, angleRad: number): Point2D {
 /**
  * Generates a boustrophedon (serpentine) sweep path across an ENU polygon
  * at a specified flight heading angle (clockwise from North).
+ * Handles concave polygons accurately by emitting separate interior legs
+ * for each even-odd scanline pair `[y_{2k}, y_{2k+1}]` without cutting
+ * through exterior cavities.
  */
 export function generatePolygonSweepEnu(
   polygonEnu: Point2D[],
   flightAngleDeg: number,
   trackSpacingM: number,
   photoSpacingM: number,
-): Point2D[][] {
-  if (polygonEnu.length < 3) return [];
-  const safeSpacing = Math.max(2, trackSpacingM);
-  const safePhotoStep = Math.max(2, photoSpacingM);
+  maxPoints = MAX_PLANNED_WAYPOINTS,
+): { legs: Point2D[][]; truncated: boolean } {
+  if (polygonEnu.length < 3 || maxPoints <= 0) {
+    return { legs: [], truncated: false };
+  }
+  const safeSpacing = Math.max(2, Number.isFinite(trackSpacingM) ? trackSpacingM : 20);
+  const safePhotoStep = Math.max(2, Number.isFinite(photoSpacingM) ? photoSpacingM : 20);
 
-  // Rotate polygon so sweep legs run parallel to the +Y (north) axis in local rotated space.
-  // Flight direction vector in ENU is (sin(theta), cos(theta)); rotating by +theta aligns it with (0, 1).
-  const theta = degToRad(flightAngleDeg);
+  const theta = degToRad(Number.isFinite(flightAngleDeg) ? flightAngleDeg : 0);
   const rotated = polygonEnu.map((p) => rotatePoint(p, theta));
 
   let minX = Infinity;
@@ -55,15 +64,28 @@ export function generatePolygonSweepEnu(
   }
 
   const width = maxX - minX;
-  const lineCount = Math.max(1, Math.ceil(width / safeSpacing) + 1);
+  if (!Number.isFinite(width) || width < 0.1) {
+    return { legs: [], truncated: false };
+  }
+
+  const rawLineCount = Math.max(1, Math.ceil(width / safeSpacing) + 1);
+  const maxLinesAllowed = Math.max(1, Math.ceil(maxPoints / 2));
+  const truncatedByLines = rawLineCount > maxLinesAllowed;
+  const lineCount = Math.min(rawLineCount, maxLinesAllowed);
   const actualSpacing = lineCount > 1 ? width / (lineCount - 1) : 0;
 
   const lines: Point2D[][] = [];
+  let pointBudget = maxPoints;
+  let truncated = truncatedByLines;
   let forwardDir = true;
 
   for (let i = 0; i < lineCount; i++) {
+    if (pointBudget < 2) {
+      truncated = true;
+      break;
+    }
+
     let x = lineCount === 1 ? (minX + maxX) / 2 : minX + i * actualSpacing;
-    // Slight inward nudge on outer boundaries to ensure clean edge intersections
     if (i === 0 && width > 0.2) x += Math.min(0.05, width * 0.001);
     if (i === lineCount - 1 && width > 0.2) x -= Math.min(0.05, width * 0.001);
 
@@ -79,30 +101,51 @@ export function generatePolygonSweepEnu(
     if (yIntersections.length < 2) continue;
     yIntersections.sort((a, b) => a - b);
 
-    // Pair intervals [y0, y1], [y2, y3], ...
-    const segStart = yIntersections[0];
-    const segEnd = yIntersections[yIntersections.length - 1];
-    if (segEnd - segStart < 0.5) continue;
+    // Build all valid interior spans [y_{2k}, y_{2k+1}] (concave-safe!)
+    const spans: Array<[number, number]> = [];
+    for (let k = 0; k + 1 < yIntersections.length; k += 2) {
+      const segStart = yIntersections[k];
+      const segEnd = yIntersections[k + 1];
+      if (segEnd - segStart >= 0.5) {
+        spans.push([segStart, segEnd]);
+      }
+    }
+    if (spans.length === 0) continue;
 
-    const yA = forwardDir ? segStart : segEnd;
-    const yB = forwardDir ? segEnd : segStart;
+    const orderedSpans = forwardDir ? spans : [...spans].reverse();
 
-    const legPts: Point2D[] = [];
-    const legLen = Math.abs(yB - yA);
-    // Keep route lightweight while providing periodic intermediate trigger points on very long legs
-    const maxIntermediate = 8;
-    const desiredSteps = Math.max(1, Math.min(maxIntermediate, Math.round(legLen / Math.max(safePhotoStep * 4, 40))));
-    for (let s = 0; s <= desiredSteps; s++) {
-      const frac = s / desiredSteps;
-      const y = yA + (yB - yA) * frac;
-      legPts.push(rotatePoint({ east: x, north: y }, -theta));
+    for (const [segStart, segEnd] of orderedSpans) {
+      if (pointBudget < 2) {
+        truncated = true;
+        break;
+      }
+      const yA = forwardDir ? segStart : segEnd;
+      const yB = forwardDir ? segEnd : segStart;
+
+      const legPts: Point2D[] = [];
+      const legLen = Math.abs(yB - yA);
+      const maxIntermediate = Math.min(8, pointBudget - 1);
+      const desiredSteps = Math.max(
+        1,
+        Math.min(
+          maxIntermediate,
+          Math.round(legLen / Math.max(safePhotoStep * 4, 40)),
+        ),
+      );
+      for (let s = 0; s <= desiredSteps; s++) {
+        const frac = s / desiredSteps;
+        const y = yA + (yB - yA) * frac;
+        legPts.push(rotatePoint({ east: x, north: y }, -theta));
+      }
+
+      pointBudget -= legPts.length;
+      lines.push(legPts);
     }
 
-    lines.push(legPts);
     forwardDir = !forwardDir;
   }
 
-  return lines;
+  return { legs: lines, truncated };
 }
 
 export function planAreaMission(
@@ -111,38 +154,60 @@ export function planAreaMission(
 ): PlannerOutput {
   const warnings: string[] = [];
   const params: AreaMappingParams | undefined = mission.areaParams;
-  if (!params || params.polygon.length < 3) {
-    warnings.push('Area mapping mission requires a polygon with at least 3 vertices.');
+  const polygon = filterValidGeoPoints(params?.polygon, 'area polygon', warnings);
+  if (!params || polygon.length < 3) {
+    warnings.push('Area mapping mission requires a valid polygon with at least 3 vertices.');
     return { waypoints: [], segments: [], warnings };
   }
 
-  const altitudeM =
-    params.useGsd && params.targetGsdCm && params.targetGsdCm > 0
+  const rawAlt =
+    params.useGsd && params.targetGsdCm && Number.isFinite(params.targetGsdCm) && params.targetGsdCm > 0
       ? computeAltitudeForGsd(params.targetGsdCm, drone.camera)
-      : Math.max(5, params.altitudeM || mission.config.globalAltitudeM || 80);
+      : (Number.isFinite(params.altitudeM) && params.altitudeM > 0
+          ? params.altitudeM
+          : (mission.config.globalAltitudeM || 80));
+  const altitudeM = Math.max(5, rawAlt);
 
-  const frontOverlap = Math.min(95, Math.max(10, params.frontOverlapPct));
-  const sideOverlap = Math.min(95, Math.max(10, params.sideOverlapPct));
+  const frontOverlap = Math.min(95, Math.max(10, Number.isFinite(params.frontOverlapPct) ? params.frontOverlapPct : 80));
+  const sideOverlap = Math.min(95, Math.max(10, Number.isFinite(params.sideOverlapPct) ? params.sideOverlapPct : 70));
 
   const footprint = computeCameraFootprintSize(altitudeM, drone.camera);
   const trackSpacingM = Math.max(2, footprint.widthM * (1 - sideOverlap / 100));
   const photoSpacingM = Math.max(2, footprint.heightM * (1 - frontOverlap / 100));
 
-  const center = polygonCentroid(params.polygon);
+  const center = polygonCentroid(polygon);
   const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
-  const baseEnu = params.polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+  const baseEnu = polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+  const marginM = Number.isFinite(params.marginM) ? params.marginM : 0;
   const bufferedEnu =
-    Math.abs(params.marginM) > 1e-3
-      ? bufferPolygonEnu(baseEnu, params.marginM)
+    Math.abs(marginM) > 1e-3
+      ? bufferPolygonEnu(baseEnu, marginM)
       : baseEnu;
 
   const isOblique = mission.type === 'mapping3d' || Boolean(params.obliqueMode);
   const obliquePitch = Math.max(
     drone.gimbal.minPitchDeg,
-    Math.min(-15, params.obliqueGimbalPitchDeg ?? -45),
+    Math.min(-15, Number.isFinite(params.obliqueGimbalPitchDeg) ? (params.obliqueGimbalPitchDeg ?? -45) : -45),
   );
-  const baseSpeed = mission.config.globalSpeedMs || drone.flight.defaultSpeedMs;
-  const obliqueSpeed = params.obliqueSpeedMs ?? Math.min(baseSpeed, drone.flight.defaultSpeedMs);
+  const baseSpeed = sanitizePositiveSpeed(
+    mission.config.globalSpeedMs,
+    drone.flight.defaultSpeedMs,
+    drone.flight.maxHorizontalSpeedMs,
+    warnings,
+    'area flight speed',
+  );
+  const obliqueSpeed =
+    params.obliqueSpeedMs !== undefined
+      ? sanitizePositiveSpeed(
+          params.obliqueSpeedMs,
+          drone.flight.defaultSpeedMs,
+          drone.flight.maxHorizontalSpeedMs,
+          warnings,
+          'oblique flight speed',
+        )
+      : Math.min(baseSpeed, drone.flight.defaultSpeedMs);
+
+  const baseAngle = Number.isFinite(params.flightAngleDeg) ? params.flightAngleDeg : 0;
 
   interface PassDef {
     angleDeg: number;
@@ -154,8 +219,8 @@ export function planAreaMission(
 
   const passes: PassDef[] = [
     {
-      angleDeg: normalizeHeadingDeg(params.flightAngleDeg),
-      pitchDeg: isOblique ? -90 : params.gimbalPitchDeg,
+      angleDeg: normalizeHeadingDeg(baseAngle),
+      pitchDeg: isOblique ? -90 : (Number.isFinite(params.gimbalPitchDeg) ? params.gimbalPitchDeg : -90),
       speedMs: baseSpeed,
       extraMarginM: 0,
       label: isOblique ? 'Nadir Pass' : '2D Ortho Pass',
@@ -163,32 +228,31 @@ export function planAreaMission(
   ];
 
   if (isOblique) {
-    // Expand oblique passes slightly outward so slanted rays cover polygon borders
     const obliqueShift = Math.min(60, altitudeM * Math.tan(degToRad(90 + obliquePitch)) * 0.45);
     passes.push(
       {
-        angleDeg: normalizeHeadingDeg(params.flightAngleDeg),
+        angleDeg: normalizeHeadingDeg(baseAngle),
         pitchDeg: obliquePitch,
         speedMs: obliqueSpeed,
         extraMarginM: obliqueShift,
         label: 'Oblique Pass 1 (Forward)',
       },
       {
-        angleDeg: normalizeHeadingDeg(params.flightAngleDeg + 180),
+        angleDeg: normalizeHeadingDeg(baseAngle + 180),
         pitchDeg: obliquePitch,
         speedMs: obliqueSpeed,
         extraMarginM: obliqueShift,
         label: 'Oblique Pass 2 (Backward)',
       },
       {
-        angleDeg: normalizeHeadingDeg(params.flightAngleDeg + 90),
+        angleDeg: normalizeHeadingDeg(baseAngle + 90),
         pitchDeg: obliquePitch,
         speedMs: obliqueSpeed,
         extraMarginM: obliqueShift,
         label: 'Oblique Pass 3 (Cross +90°)',
       },
       {
-        angleDeg: normalizeHeadingDeg(params.flightAngleDeg + 270),
+        angleDeg: normalizeHeadingDeg(baseAngle + 270),
         pitchDeg: obliquePitch,
         speedMs: obliqueSpeed,
         extraMarginM: obliqueShift,
@@ -199,26 +263,39 @@ export function planAreaMission(
 
   const waypoints: Waypoint[] = [];
   const segments: WaylineSegment[] = [];
+  let anyTruncated = false;
 
   for (let pIdx = 0; pIdx < passes.length; pIdx++) {
+    const remainingBudget = MAX_PLANNED_WAYPOINTS - waypoints.length;
+    if (remainingBudget < 2) {
+      anyTruncated = true;
+      break;
+    }
+
     const pass = passes[pIdx];
     const passPoly =
       pass.extraMarginM > 0.1
         ? bufferPolygonEnu(bufferedEnu, pass.extraMarginM)
         : bufferedEnu;
 
-    const legs = generatePolygonSweepEnu(
+    const { legs, truncated } = generatePolygonSweepEnu(
       passPoly,
       pass.angleDeg,
       trackSpacingM,
       photoSpacingM,
+      remainingBudget,
     );
+    if (truncated) anyTruncated = true;
     if (legs.length === 0) continue;
 
     const segStartIdx = waypoints.length;
     for (let lIdx = 0; lIdx < legs.length; lIdx++) {
       const leg = legs[lIdx];
       for (let ptIdx = 0; ptIdx < leg.length; ptIdx++) {
+        if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+          anyTruncated = true;
+          break;
+        }
         const pt = leg[ptIdx];
         const geo = enuToWgs84({ east: pt.east, north: pt.north, up: 0 }, origin);
         const idx = waypoints.length;
@@ -273,8 +350,11 @@ export function planAreaMission(
     }
   }
 
-  // Elevation optimization calibration pass (oblique center shots for focal-length self-calibration)
-  if (params.elevationOptimize && waypoints.length >= 2) {
+  if (
+    params.elevationOptimize &&
+    waypoints.length >= 2 &&
+    waypoints.length + 2 <= MAX_PLANNED_WAYPOINTS
+  ) {
     const calStartIdx = waypoints.length;
     const calPts = [bufferedEnu[0], bufferedEnu[Math.floor(bufferedEnu.length / 2)]];
     for (let i = 0; i < calPts.length; i++) {
@@ -305,6 +385,12 @@ export function planAreaMission(
       label: 'Elevation Optimization',
       passIndex: passes.length,
     });
+  }
+
+  if (anyTruncated) {
+    warnings.push(
+      `Area mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated. Increase altitude, reduce overlap, or split the survey area.`,
+    );
   }
 
   return { waypoints, segments, warnings };

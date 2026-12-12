@@ -281,6 +281,11 @@ button {
   border-color: var(--accent);
 }
 
+.input:invalid {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-soft);
+}
+
 .range-input {
   width: 100%;
   accent-color: var(--accent);

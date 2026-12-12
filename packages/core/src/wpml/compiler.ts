@@ -1,5 +1,9 @@
 import { strToU8, zipSync } from 'fflate';
-import { haversineDistanceM, normalizeSignedAngleDeg } from '../geodesy.js';
+import {
+  haversineDistanceM,
+  isValidWgs84Coord,
+  normalizeSignedAngleDeg,
+} from '../geodesy.js';
 import { planMission } from '../planners/index.js';
 import type {
   CompileKmzOptions,
@@ -22,7 +26,16 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;');
 }
 
+function safeNum(val: number | undefined, fallback: number): number {
+  return val !== undefined && Number.isFinite(val) ? val : fallback;
+}
+
 function fmtCoord(lng: number, lat: number): string {
+  if (!isValidWgs84Coord(lng, lat)) {
+    throw new Error(
+      `Invalid WGS84 coordinate in mission output: lng=${String(lng)}, lat=${String(lat)}`,
+    );
+  }
   return `${lng.toFixed(7)},${lat.toFixed(7)}`;
 }
 
@@ -33,11 +46,59 @@ function fmtPolygonCoords(ring: GeoPoint2D[]): string {
     ring[0].lat === ring[ring.length - 1].lat
       ? ring
       : [...ring, ring[0]];
-  return closed.map((p) => `${p.lng.toFixed(7)},${p.lat.toFixed(7)},0`).join('\n            ');
+  return closed
+    .map((p) => `${fmtCoord(p.lng, p.lat)},0`)
+    .join('\n            ');
 }
 
 function fmtLineCoords(line: GeoPoint2D[]): string {
-  return line.map((p) => `${p.lng.toFixed(7)},${p.lat.toFixed(7)},0`).join('\n            ');
+  return line
+    .map((p) => `${fmtCoord(p.lng, p.lat)},0`)
+    .join('\n            ');
+}
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * Formats an action ID as a valid RFC 4122 UUID v4 string required by WPML 1.0.6 `actionUUID`.
+ */
+function toWpmlActionUuid(seed: string): string {
+  if (UUID_REGEX.test(seed)) {
+    return seed.toLowerCase();
+  }
+  // Deterministic 128-bit FNV-1a-style expansion from seed
+  const h = [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35];
+  for (let i = 0; i < seed.length; i++) {
+    const ch = seed.charCodeAt(i);
+    for (let k = 0; k < 4; k++) {
+      h[k] ^= (ch + i * 31 + k * 17) & 0xff;
+      h[k] = Math.imul(h[k], 0x01000193) >>> 0;
+    }
+  }
+  const bytes = new Uint8Array(16);
+  for (let k = 0; k < 4; k++) {
+    bytes[k * 4] = (h[k] >>> 24) & 0xff;
+    bytes[k * 4 + 1] = (h[k] >>> 16) & 0xff;
+    bytes[k * 4 + 2] = (h[k] >>> 8) & 0xff;
+    bytes[k * 4 + 3] = h[k] & 0xff;
+  }
+  // Set RFC 4122 version 4 and variant 10xx bits
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function assertValidCompiledWaypoints(waypoints: Waypoint[]): void {
+  for (let i = 0; i < waypoints.length; i++) {
+    const wp = waypoints[i];
+    if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) {
+      throw new Error(
+        `Cannot compile KMZ: waypoint #${i + 1} has invalid coordinates or altitude (lng=${String(wp.lng)}, lat=${String(wp.lat)}, alt=${String(wp.alt)}).`,
+      );
+    }
+  }
 }
 
 function resolveExecuteHeightMode(
@@ -60,25 +121,25 @@ function resolveExecuteHeightMode(
 
 function resolveExecuteHeightValue(
   wp: Waypoint,
-  heightMode: HeightMode,
   executeHeightMode: 'WGS84' | 'relativeToStartPoint' | 'realTimeFollowSurface',
 ): number {
   if (executeHeightMode === 'WGS84') {
-    return Number((wp.ellipsoidAlt ?? wp.alt).toFixed(2));
+    return Number(safeNum(wp.ellipsoidAlt ?? wp.alt, 0).toFixed(2));
   }
-  if (heightMode === 'relativeToStartPoint' || executeHeightMode === 'realTimeFollowSurface') {
-    return Number(wp.alt.toFixed(2));
-  }
-  return Number(wp.alt.toFixed(2));
+  return Number(safeNum(wp.alt, 0).toFixed(2));
 }
 
 function renderMissionConfigXml(mission: Mission, drone: DroneProfile): string {
   const c = mission.config;
-  const rthHeight = c.autoRthAltitudeM ?? Math.max(50, Math.round(c.globalAltitudeM + 20));
+  const globalAlt = safeNum(c.globalAltitudeM, 60);
+  const rthHeight = safeNum(
+    c.autoRthAltitudeM,
+    Math.max(50, Math.round(globalAlt + 20)),
+  );
   const takeoff = c.takeoffPoint;
   const takeoffTag =
-    Number.isFinite(takeoff.lat) && Number.isFinite(takeoff.lng)
-      ? `\n      <wpml:takeOffRefPoint>${takeoff.lat.toFixed(7)},${takeoff.lng.toFixed(7)},${(takeoff.alt ?? 0).toFixed(2)}</wpml:takeOffRefPoint>`
+    takeoff && isValidWgs84Coord(takeoff.lng, takeoff.lat)
+      ? `\n      <wpml:takeOffRefPoint>${takeoff.lat.toFixed(7)},${takeoff.lng.toFixed(7)},${safeNum(takeoff.alt, 0).toFixed(2)}</wpml:takeOffRefPoint>`
       : '';
 
   return `    <wpml:missionConfig>
@@ -86,9 +147,9 @@ function renderMissionConfigXml(mission: Mission, drone: DroneProfile): string {
       <wpml:finishAction>${escapeXml(c.finishAction)}</wpml:finishAction>
       <wpml:exitOnRCLost>${escapeXml(c.exitOnRcLost)}</wpml:exitOnRCLost>
       <wpml:executeRCLostAction>${escapeXml(c.executeRcLostAction)}</wpml:executeRCLostAction>
-      <wpml:takeOffSecurityHeight>${Number(c.takeoffSecurityHeightM).toFixed(2)}</wpml:takeOffSecurityHeight>${takeoffTag}
-      <wpml:globalTransitionalSpeed>${Number(c.transitionalSpeedMs).toFixed(2)}</wpml:globalTransitionalSpeed>
-      <wpml:globalRTHHeight>${Number(rthHeight).toFixed(2)}</wpml:globalRTHHeight>
+      <wpml:takeOffSecurityHeight>${Math.max(1.2, safeNum(c.takeoffSecurityHeightM, 20)).toFixed(2)}</wpml:takeOffSecurityHeight>${takeoffTag}
+      <wpml:globalTransitionalSpeed>${Math.max(1, safeNum(c.transitionalSpeedMs, 10)).toFixed(2)}</wpml:globalTransitionalSpeed>
+      <wpml:globalRTHHeight>${Math.max(20, rthHeight).toFixed(2)}</wpml:globalRTHHeight>
       <wpml:droneInfo>
         <wpml:droneEnumValue>${drone.droneEnumValue}</wpml:droneEnumValue>
         <wpml:droneSubEnumValue>${drone.droneSubEnumValue}</wpml:droneSubEnumValue>
@@ -114,7 +175,9 @@ function renderActionXml(
 
   lines.push(`${indent}<wpml:action>`);
   lines.push(`${indent}  <wpml:actionId>${actionId}</wpml:actionId>`);
-  lines.push(`${indent}  <wpml:actionActuatorFunc>${escapeXml(action.type)}</wpml:actionActuatorFunc>`);
+  lines.push(
+    `${indent}  <wpml:actionActuatorFunc>${escapeXml(action.type)}</wpml:actionActuatorFunc>`,
+  );
   lines.push(`${indent}  <wpml:actionActuatorFuncParam>`);
 
   switch (action.type) {
@@ -148,11 +211,11 @@ function renderActionXml(
       lines.push(`${indent}    <wpml:gimbalHeadingYawBase>north</wpml:gimbalHeadingYawBase>`);
       lines.push(`${indent}    <wpml:gimbalRotateMode>absoluteAngle</wpml:gimbalRotateMode>`);
       lines.push(`${indent}    <wpml:gimbalPitchRotateEnable>${pitchEn}</wpml:gimbalPitchRotateEnable>`);
-      lines.push(`${indent}    <wpml:gimbalPitchRotateAngle>${(action.gimbalPitchDeg ?? 0).toFixed(2)}</wpml:gimbalPitchRotateAngle>`);
+      lines.push(`${indent}    <wpml:gimbalPitchRotateAngle>${safeNum(action.gimbalPitchDeg, 0).toFixed(2)}</wpml:gimbalPitchRotateAngle>`);
       lines.push(`${indent}    <wpml:gimbalRollRotateEnable>${rollEn}</wpml:gimbalRollRotateEnable>`);
-      lines.push(`${indent}    <wpml:gimbalRollRotateAngle>${(action.gimbalRollDeg ?? 0).toFixed(2)}</wpml:gimbalRollRotateAngle>`);
+      lines.push(`${indent}    <wpml:gimbalRollRotateAngle>${safeNum(action.gimbalRollDeg, 0).toFixed(2)}</wpml:gimbalRollRotateAngle>`);
       lines.push(`${indent}    <wpml:gimbalYawRotateEnable>${yawEn}</wpml:gimbalYawRotateEnable>`);
-      lines.push(`${indent}    <wpml:gimbalYawRotateAngle>${normalizeSignedAngleDeg(action.gimbalYawDeg ?? 0).toFixed(2)}</wpml:gimbalYawRotateAngle>`);
+      lines.push(`${indent}    <wpml:gimbalYawRotateAngle>${normalizeSignedAngleDeg(safeNum(action.gimbalYawDeg, 0)).toFixed(2)}</wpml:gimbalYawRotateAngle>`);
       lines.push(`${indent}    <wpml:gimbalRotateTimeEnable>0</wpml:gimbalRotateTimeEnable>`);
       lines.push(`${indent}    <wpml:gimbalRotateTime>0</wpml:gimbalRotateTime>`);
       lines.push(`${indent}    <wpml:payloadPositionIndex>${posIdx}</wpml:payloadPositionIndex>`);
@@ -160,52 +223,57 @@ function renderActionXml(
     }
 
     case 'gimbalEvenlyRotate':
-      lines.push(`${indent}    <wpml:gimbalPitchRotateAngle>${(action.gimbalPitchDeg ?? 0).toFixed(2)}</wpml:gimbalPitchRotateAngle>`);
-      lines.push(`${indent}    <wpml:gimbalRollRotateAngle>${(action.gimbalRollDeg ?? 0).toFixed(2)}</wpml:gimbalRollRotateAngle>`);
+      lines.push(`${indent}    <wpml:gimbalPitchRotateAngle>${safeNum(action.gimbalPitchDeg, 0).toFixed(2)}</wpml:gimbalPitchRotateAngle>`);
+      lines.push(`${indent}    <wpml:gimbalRollRotateAngle>${safeNum(action.gimbalRollDeg, 0).toFixed(2)}</wpml:gimbalRollRotateAngle>`);
       lines.push(`${indent}    <wpml:payloadPositionIndex>${posIdx}</wpml:payloadPositionIndex>`);
       break;
 
     case 'zoom': {
       const focal =
         action.focalLengthMm ??
-        Number((drone.camera.focalLengthMm * Math.max(1, action.zoomRatio ?? 1)).toFixed(2));
-      lines.push(`${indent}    <wpml:focalLength>${focal.toFixed(2)}</wpml:focalLength>`);
+        Number((drone.camera.focalLengthMm * Math.max(1, safeNum(action.zoomRatio, 1))).toFixed(2));
+      lines.push(`${indent}    <wpml:focalLength>${safeNum(focal, drone.camera.focalLengthMm).toFixed(2)}</wpml:focalLength>`);
       lines.push(`${indent}    <wpml:isUseFocalFactor>0</wpml:isUseFocalFactor>`);
       lines.push(`${indent}    <wpml:payloadPositionIndex>${posIdx}</wpml:payloadPositionIndex>`);
       break;
     }
 
     case 'hover':
-      lines.push(`${indent}    <wpml:hoverTime>${Math.max(0.5, action.hoverTimeSec ?? 2).toFixed(1)}</wpml:hoverTime>`);
+      lines.push(`${indent}    <wpml:hoverTime>${Math.max(0.5, safeNum(action.hoverTimeSec, 2)).toFixed(1)}</wpml:hoverTime>`);
       break;
 
     case 'rotateYaw':
-      lines.push(`${indent}    <wpml:aircraftHeading>${normalizeSignedAngleDeg(action.aircraftHeadingDeg ?? 0).toFixed(2)}</wpml:aircraftHeading>`);
+      lines.push(`${indent}    <wpml:aircraftHeading>${normalizeSignedAngleDeg(safeNum(action.aircraftHeadingDeg, 0)).toFixed(2)}</wpml:aircraftHeading>`);
       lines.push(`${indent}    <wpml:aircraftPathMode>clockwise</wpml:aircraftPathMode>`);
       break;
 
     case 'orientedShoot':
     case 'accurateShoot': {
-      const pitch = action.gimbalPitchDeg ?? -45;
-      const yaw = normalizeSignedAngleDeg(action.gimbalYawDeg ?? 0);
-      const heading = normalizeSignedAngleDeg(action.aircraftHeadingDeg ?? yaw);
-      const focal = action.focalLengthMm ?? drone.camera.focalLengthMm;
+      const pitch = safeNum(action.gimbalPitchDeg, -45);
+      const yaw = normalizeSignedAngleDeg(safeNum(action.gimbalYawDeg, 0));
+      const heading = normalizeSignedAngleDeg(safeNum(action.aircraftHeadingDeg, yaw));
+      const focal = safeNum(action.focalLengthMm, drone.camera.focalLengthMm);
+      const actionUuid = toWpmlActionUuid(action.id || `oriented_${actionId}`);
+      const orientedFilePath = `${(action.fileSuffix || actionUuid).replace(/[^a-zA-Z0-9._-]/g, '_')}.jpg`;
       lines.push(`${indent}    <wpml:gimbalPitchRotateAngle>${pitch.toFixed(2)}</wpml:gimbalPitchRotateAngle>`);
       lines.push(`${indent}    <wpml:gimbalYawRotateAngle>${yaw.toFixed(2)}</wpml:gimbalYawRotateAngle>`);
-      lines.push(`${indent}    <wpml:focusX>${action.focusX ?? 0}</wpml:focusX>`);
-      lines.push(`${indent}    <wpml:focusY>${action.focusY ?? 0}</wpml:focusY>`);
+      lines.push(`${indent}    <wpml:focusX>${safeNum(action.focusX, 0)}</wpml:focusX>`);
+      lines.push(`${indent}    <wpml:focusY>${safeNum(action.focusY, 0)}</wpml:focusY>`);
       lines.push(`${indent}    <wpml:focusRegionWidth>0</wpml:focusRegionWidth>`);
       lines.push(`${indent}    <wpml:focusRegionHeight>0</wpml:focusRegionHeight>`);
       lines.push(`${indent}    <wpml:focalLength>${focal.toFixed(2)}</wpml:focalLength>`);
       lines.push(`${indent}    <wpml:aircraftHeading>${heading.toFixed(2)}</wpml:aircraftHeading>`);
       lines.push(`${indent}    <wpml:accurateFrameValid>0</wpml:accurateFrameValid>`);
       lines.push(`${indent}    <wpml:targetAngle>0</wpml:targetAngle>`);
-      lines.push(`${indent}    <wpml:actionUUID>${escapeXml(action.id)}</wpml:actionUUID>`);
+      lines.push(`${indent}    <wpml:actionUUID>${escapeXml(actionUuid)}</wpml:actionUUID>`);
       lines.push(`${indent}    <wpml:imageWidth>${action.imageWidthPx ?? drone.camera.imageWidthPx}</wpml:imageWidth>`);
       lines.push(`${indent}    <wpml:imageHeight>${action.imageHeightPx ?? drone.camera.imageHeightPx}</wpml:imageHeight>`);
       lines.push(`${indent}    <wpml:AFPos>${action.afPos ?? 0}</wpml:AFPos>`);
       lines.push(`${indent}    <wpml:gimbalPort>${posIdx}</wpml:gimbalPort>`);
       lines.push(`${indent}    <wpml:orientedCameraType>${drone.payloadEnumValue}</wpml:orientedCameraType>`);
+      lines.push(`${indent}    <wpml:orientedFilePath>${escapeXml(orientedFilePath)}</wpml:orientedFilePath>`);
+      lines.push(`${indent}    <wpml:orientedFileMD5>00000000000000000000000000000000</wpml:orientedFileMD5>`);
+      lines.push(`${indent}    <wpml:orientedFileSize>0</wpml:orientedFileSize>`);
       lines.push(`${indent}    <wpml:orientedPhotoMode>${escapeXml(action.orientedPhotoMode ?? 'normalPhoto')}</wpml:orientedPhotoMode>`);
       if (action.fileSuffix) {
         lines.push(`${indent}    <wpml:fileSuffix>${escapeXml(action.fileSuffix)}</wpml:fileSuffix>`);
@@ -228,8 +296,8 @@ function renderActionXml(
 
     case 'focus':
       lines.push(`${indent}    <wpml:isPointFocus>1</wpml:isPointFocus>`);
-      lines.push(`${indent}    <wpml:focusX>${action.focusX ?? 0.5}</wpml:focusX>`);
-      lines.push(`${indent}    <wpml:focusY>${action.focusY ?? 0.5}</wpml:focusY>`);
+      lines.push(`${indent}    <wpml:focusX>${safeNum(action.focusX, 0.5)}</wpml:focusX>`);
+      lines.push(`${indent}    <wpml:focusY>${safeNum(action.focusY, 0.5)}</wpml:focusY>`);
       lines.push(`${indent}    <wpml:payloadPositionIndex>${posIdx}</wpml:payloadPositionIndex>`);
       break;
 
@@ -244,10 +312,12 @@ function renderActionXml(
   return lines.join('\n');
 }
 
-function renderActionGroupXml(
+function renderSingleActionGroupXml(
   actions: WaypointAction[],
   groupId: number,
-  wpLocalIndex: number,
+  startIdx: number,
+  endIdx: number,
+  triggerType: 'reachPoint' | 'betweenAdjacentPoints',
   drone: DroneProfile,
   indent = '        ',
 ): string {
@@ -258,14 +328,95 @@ function renderActionGroupXml(
 
   return `${indent}<wpml:actionGroup>
 ${indent}  <wpml:actionGroupId>${groupId}</wpml:actionGroupId>
-${indent}  <wpml:actionGroupStartIndex>${wpLocalIndex}</wpml:actionGroupStartIndex>
-${indent}  <wpml:actionGroupEndIndex>${wpLocalIndex}</wpml:actionGroupEndIndex>
+${indent}  <wpml:actionGroupStartIndex>${startIdx}</wpml:actionGroupStartIndex>
+${indent}  <wpml:actionGroupEndIndex>${endIdx}</wpml:actionGroupEndIndex>
 ${indent}  <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
 ${indent}  <wpml:actionTrigger>
-${indent}    <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
+${indent}    <wpml:actionTriggerType>${triggerType}</wpml:actionTriggerType>
 ${indent}  </wpml:actionTrigger>
 ${renderedActions}
 ${indent}</wpml:actionGroup>`;
+}
+
+/**
+ * Emits WPML 1.0.6 compliant action groups for a waypoint, separating
+ * `gimbalEvenlyRotate` into a `betweenAdjacentPoints` group spanning [i, i+1] (C-08).
+ */
+function renderActionGroupsForWaypoint(
+  actions: WaypointAction[],
+  nextGroupId: () => number,
+  wpLocalIndex: number,
+  totalInFolder: number,
+  drone: DroneProfile,
+  indent = '        ',
+): string {
+  if (actions.length === 0) return '';
+  const reachActions: WaypointAction[] = [];
+  const betweenActions: WaypointAction[] = [];
+
+  for (const act of actions) {
+    if (act.type === 'gimbalEvenlyRotate') {
+      betweenActions.push(act);
+    } else {
+      reachActions.push(act);
+    }
+  }
+
+  const blocks: string[] = [];
+  if (reachActions.length > 0) {
+    blocks.push(
+      renderSingleActionGroupXml(
+        reachActions,
+        nextGroupId(),
+        wpLocalIndex,
+        wpLocalIndex,
+        'reachPoint',
+        drone,
+        indent,
+      ),
+    );
+  }
+  if (betweenActions.length > 0) {
+    if (wpLocalIndex + 1 < totalInFolder) {
+      blocks.push(
+        renderSingleActionGroupXml(
+          betweenActions,
+          nextGroupId(),
+          wpLocalIndex,
+          wpLocalIndex + 1,
+          'betweenAdjacentPoints',
+          drone,
+          indent,
+        ),
+      );
+    } else if (totalInFolder >= 2) {
+      blocks.push(
+        renderSingleActionGroupXml(
+          betweenActions,
+          nextGroupId(),
+          wpLocalIndex - 1,
+          wpLocalIndex,
+          'betweenAdjacentPoints',
+          drone,
+          indent,
+        ),
+      );
+    } else {
+      blocks.push(
+        renderSingleActionGroupXml(
+          betweenActions,
+          nextGroupId(),
+          wpLocalIndex,
+          wpLocalIndex,
+          'reachPoint',
+          drone,
+          indent,
+        ),
+      );
+    }
+  }
+
+  return blocks.join('\n');
 }
 
 export function buildTemplateKml(
@@ -273,10 +424,15 @@ export function buildTemplateKml(
   compiled: CompiledWayline,
   author?: string,
 ): string {
+  assertValidCompiledWaypoints(compiled.waypoints);
   const drone = compiled.drone;
   const c = mission.config;
-  const createMs = Date.parse(mission.createdAt) || Date.now();
-  const updateMs = Date.parse(mission.updatedAt) || createMs;
+  const createMs = Number.isFinite(Date.parse(mission.createdAt))
+    ? Date.parse(mission.createdAt)
+    : Date.now();
+  const updateMs = Number.isFinite(Date.parse(mission.updatedAt))
+    ? Date.parse(mission.updatedAt)
+    : createMs;
   const authorName = author ?? mission.author ?? 'OpenWayline';
   const surfaceFollow =
     c.heightMode === 'aboveGroundLevel' || c.heightMode === 'realTimeFollowSurface' ? 1 : 0;
@@ -284,17 +440,43 @@ export function buildTemplateKml(
   let templateBody = '';
 
   if (compiled.wpmlTemplateType === 'waypoint') {
+    let groupCounter = 0;
+    const nextGroupId = () => groupCounter++;
+    const totalWps = compiled.waypoints.length;
+
     const placemarks = compiled.waypoints.map((wp, idx) => {
-      const actionXml = renderActionGroupXml(wp.actions, idx, idx, drone, '        ');
+      const actionXml = renderActionGroupsForWaypoint(
+        wp.actions,
+        nextGroupId,
+        idx,
+        totalWps,
+        drone,
+        '        ',
+      );
       const useGlobalH = Math.abs(wp.alt - c.globalAltitudeM) < 0.01 ? 1 : 0;
       const useGlobalSpd = wp.useGlobalSpeed === false ? 0 : 1;
-      const spd = wp.speedMs ?? c.globalSpeedMs;
+      const spd = Math.max(0.5, safeNum(wp.speedMs, safeNum(c.globalSpeedMs, drone.flight.defaultSpeedMs)));
+      const effectiveTurnMode = wp.turnMode ?? c.globalTurnMode;
+      const useGlobalTurn =
+        effectiveTurnMode === c.globalTurnMode && !wp.turnDampingDistM ? 1 : 0;
+      const poiXml =
+        wp.poiPoint && isValidWgs84Coord(wp.poiPoint.lng, wp.poiPoint.lat)
+          ? `\n          <wpml:waypointPoiPoint>${wp.poiPoint.lat.toFixed(7)},${wp.poiPoint.lng.toFixed(7)},${safeNum(wp.poiPoint.alt, 0).toFixed(2)}</wpml:waypointPoiPoint>`
+          : '';
+      const turnParamXml =
+        useGlobalTurn === 0
+          ? `\n        <wpml:waypointTurnParam>
+          <wpml:waypointTurnMode>${escapeXml(effectiveTurnMode)}</wpml:waypointTurnMode>
+          <wpml:waypointTurnDampingDist>${safeNum(wp.turnDampingDistM, 0).toFixed(2)}</wpml:waypointTurnDampingDist>
+        </wpml:waypointTurnParam>`
+          : '';
+
       return `      <Placemark>
         <Point>
           <coordinates>${fmtCoord(wp.lng, wp.lat)}</coordinates>
         </Point>
         <wpml:index>${idx}</wpml:index>
-        <wpml:ellipsoidHeight>${(wp.ellipsoidAlt ?? wp.alt).toFixed(2)}</wpml:ellipsoidHeight>
+        <wpml:ellipsoidHeight>${safeNum(wp.ellipsoidAlt ?? wp.alt, 0).toFixed(2)}</wpml:ellipsoidHeight>
         <wpml:height>${wp.alt.toFixed(2)}</wpml:height>
         <wpml:useGlobalHeight>${useGlobalH}</wpml:useGlobalHeight>
         <wpml:useGlobalSpeed>${useGlobalSpd}</wpml:useGlobalSpeed>
@@ -302,35 +484,36 @@ export function buildTemplateKml(
         <wpml:useGlobalHeadingParam>0</wpml:useGlobalHeadingParam>
         <wpml:waypointHeadingParam>
           <wpml:waypointHeadingMode>${escapeXml(wp.headingMode ?? c.globalHeadingMode)}</wpml:waypointHeadingMode>
-          <wpml:waypointHeadingAngle>${normalizeSignedAngleDeg(wp.headingDeg ?? 0).toFixed(2)}</wpml:waypointHeadingAngle>
-          <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>
+          <wpml:waypointHeadingAngle>${normalizeSignedAngleDeg(safeNum(wp.headingDeg, 0)).toFixed(2)}</wpml:waypointHeadingAngle>
+          <wpml:waypointHeadingPathMode>followBadArc</wpml:waypointHeadingPathMode>${poiXml}
         </wpml:waypointHeadingParam>
-        <wpml:useGlobalTurnParam>1</wpml:useGlobalTurnParam>
-        <wpml:gimbalPitchAngle>${(wp.gimbalPitchDeg ?? -45).toFixed(2)}</wpml:gimbalPitchAngle>${actionXml ? `\n${actionXml}` : ''}
+        <wpml:useGlobalTurnParam>${useGlobalTurn}</wpml:useGlobalTurnParam>${turnParamXml}
+        <wpml:gimbalPitchAngle>${safeNum(wp.gimbalPitchDeg, -45).toFixed(2)}</wpml:gimbalPitchAngle>${actionXml ? `\n${actionXml}` : ''}
       </Placemark>`;
     });
     templateBody = placemarks.join('\n');
   } else if (
-    (compiled.wpmlTemplateType === 'mapping2d' || compiled.wpmlTemplateType === 'mapping3d') &&
+    (compiled.wpmlTemplateType === 'mapping2d' ||
+      compiled.wpmlTemplateType === 'mapping3d') &&
     mission.areaParams
   ) {
     const ap = mission.areaParams;
     const obliqueBlock =
       compiled.wpmlTemplateType === 'mapping3d'
-        ? `\n      <wpml:inclinedGimbalPitch>${(ap.obliqueGimbalPitchDeg ?? -45).toFixed(2)}</wpml:inclinedGimbalPitch>
-      <wpml:inclinedFlightSpeed>${(ap.obliqueSpeedMs ?? c.globalSpeedMs).toFixed(2)}</wpml:inclinedFlightSpeed>`
+        ? `\n      <wpml:inclinedGimbalPitch>${safeNum(ap.obliqueGimbalPitchDeg, -45).toFixed(2)}</wpml:inclinedGimbalPitch>
+      <wpml:inclinedFlightSpeed>${Math.max(0.5, safeNum(ap.obliqueSpeedMs, safeNum(c.globalSpeedMs, 8))).toFixed(2)}</wpml:inclinedFlightSpeed>`
         : '';
     templateBody = `      <wpml:overlap>
-        <wpml:orthoCameraOverlapH>${Math.round(ap.frontOverlapPct)}</wpml:orthoCameraOverlapH>
-        <wpml:orthoCameraOverlapW>${Math.round(ap.sideOverlapPct)}</wpml:orthoCameraOverlapW>${
+        <wpml:orthoCameraOverlapH>${Math.round(safeNum(ap.frontOverlapPct, 80))}</wpml:orthoCameraOverlapH>
+        <wpml:orthoCameraOverlapW>${Math.round(safeNum(ap.sideOverlapPct, 70))}</wpml:orthoCameraOverlapW>${
           compiled.wpmlTemplateType === 'mapping3d'
-            ? `\n        <wpml:inclinedCameraOverlapH>${Math.round(ap.frontOverlapPct)}</wpml:inclinedCameraOverlapH>
-        <wpml:inclinedCameraOverlapW>${Math.round(ap.sideOverlapPct)}</wpml:inclinedCameraOverlapW>`
+            ? `\n        <wpml:inclinedCameraOverlapH>${Math.round(safeNum(ap.frontOverlapPct, 80))}</wpml:inclinedCameraOverlapH>
+        <wpml:inclinedCameraOverlapW>${Math.round(safeNum(ap.sideOverlapPct, 70))}</wpml:inclinedCameraOverlapW>`
             : ''
         }
       </wpml:overlap>
-      <wpml:direction>${Math.round(ap.flightAngleDeg)}</wpml:direction>
-      <wpml:margin>${ap.marginM.toFixed(2)}</wpml:margin>
+      <wpml:direction>${Math.round(safeNum(ap.flightAngleDeg, 0))}</wpml:direction>
+      <wpml:margin>${safeNum(ap.marginM, 0).toFixed(2)}</wpml:margin>
       <wpml:elevationOptimizeEnable>${ap.elevationOptimize ? 1 : 0}</wpml:elevationOptimizeEnable>
       <wpml:shootType>${escapeXml(ap.shootMode)}</wpml:shootType>${obliqueBlock}
       <Placemark>
@@ -347,12 +530,12 @@ export function buildTemplateKml(
   } else if (compiled.wpmlTemplateType === 'mappingStrip' && mission.stripParams) {
     const sp = mission.stripParams;
     templateBody = `      <wpml:overlap>
-        <wpml:orthoCameraOverlapH>${Math.round(sp.frontOverlapPct)}</wpml:orthoCameraOverlapH>
-        <wpml:orthoCameraOverlapW>${Math.round(sp.sideOverlapPct)}</wpml:orthoCameraOverlapW>
+        <wpml:orthoCameraOverlapH>${Math.round(safeNum(sp.frontOverlapPct, 80))}</wpml:orthoCameraOverlapH>
+        <wpml:orthoCameraOverlapW>${Math.round(safeNum(sp.sideOverlapPct, 70))}</wpml:orthoCameraOverlapW>
       </wpml:overlap>
-      <wpml:leftExtend>${sp.leftExtendM.toFixed(2)}</wpml:leftExtend>
-      <wpml:rightExtend>${sp.rightExtendM.toFixed(2)}</wpml:rightExtend>
-      <wpml:cuttingDistance>${sp.cuttingDistanceM.toFixed(2)}</wpml:cuttingDistance>
+      <wpml:leftExtend>${safeNum(sp.leftExtendM, 0).toFixed(2)}</wpml:leftExtend>
+      <wpml:rightExtend>${safeNum(sp.rightExtendM, 0).toFixed(2)}</wpml:rightExtend>
+      <wpml:cuttingDistance>${safeNum(sp.cuttingDistanceM, 0).toFixed(2)}</wpml:cuttingDistance>
       <wpml:includeCenterEnable>${sp.includeCenterLine ? 1 : 0}</wpml:includeCenterEnable>
       <wpml:shootType>${escapeXml(sp.shootMode)}</wpml:shootType>
       <Placemark>
@@ -366,13 +549,13 @@ export function buildTemplateKml(
     const fp = mission.facadeParams;
     templateBody = `      <wpml:facadeWaylineEnable>1</wpml:facadeWaylineEnable>
       <wpml:overlap>
-        <wpml:orthoCameraOverlapH>${Math.round(fp.frontOverlapPct)}</wpml:orthoCameraOverlapH>
-        <wpml:orthoCameraOverlapW>${Math.round(fp.sideOverlapPct)}</wpml:orthoCameraOverlapW>
+        <wpml:orthoCameraOverlapH>${Math.round(safeNum(fp.frontOverlapPct, 75))}</wpml:orthoCameraOverlapH>
+        <wpml:orthoCameraOverlapW>${Math.round(safeNum(fp.sideOverlapPct, 70))}</wpml:orthoCameraOverlapW>
       </wpml:overlap>
-      <wpml:standoffDistance>${fp.standoffDistanceM.toFixed(2)}</wpml:standoffDistance>
-      <wpml:bottomHeight>${fp.bottomHeightM.toFixed(2)}</wpml:bottomHeight>
-      <wpml:topHeight>${fp.topHeightM.toFixed(2)}</wpml:topHeight>
-      <wpml:inclinationAngle>${fp.inclinationDeg.toFixed(2)}</wpml:inclinationAngle>
+      <wpml:standoffDistance>${safeNum(fp.standoffDistanceM, 15).toFixed(2)}</wpml:standoffDistance>
+      <wpml:bottomHeight>${safeNum(fp.bottomHeightM, 10).toFixed(2)}</wpml:bottomHeight>
+      <wpml:topHeight>${safeNum(fp.topHeightM, 50).toFixed(2)}</wpml:topHeight>
+      <wpml:inclinationAngle>${safeNum(fp.inclinationDeg, 0).toFixed(2)}</wpml:inclinationAngle>
       <Placemark>
         <LineString>
           <coordinates>
@@ -381,7 +564,8 @@ export function buildTemplateKml(
         </LineString>
       </Placemark>`;
   } else if (
-    (compiled.wpmlTemplateType === 'mappingPrism' || compiled.wpmlTemplateType === 'mappingCylinder') &&
+    (compiled.wpmlTemplateType === 'mappingPrism' ||
+      compiled.wpmlTemplateType === 'mappingCylinder') &&
     mission.solidParams
   ) {
     const sp = mission.solidParams;
@@ -399,14 +583,17 @@ export function buildTemplateKml(
         : `<Point>
           <coordinates>${fmtCoord(sp.center.lng, sp.center.lat)}</coordinates>
         </Point>`;
-    templateBody = `      <wpml:standoffDistance>${sp.standoffDistanceM.toFixed(2)}</wpml:standoffDistance>
-      <wpml:radius>${sp.radiusM.toFixed(2)}</wpml:radius>
-      <wpml:bottomHeight>${sp.bottomHeightM.toFixed(2)}</wpml:bottomHeight>
-      <wpml:topHeight>${sp.topHeightM.toFixed(2)}</wpml:topHeight>
+    templateBody = `      <wpml:standoffDistance>${safeNum(sp.standoffDistanceM, 15).toFixed(2)}</wpml:standoffDistance>
+      <wpml:radius>${safeNum(sp.radiusM, 20).toFixed(2)}</wpml:radius>
+      <wpml:bottomHeight>${safeNum(sp.bottomHeightM, 15).toFixed(2)}</wpml:bottomHeight>
+      <wpml:topHeight>${safeNum(sp.topHeightM, 60).toFixed(2)}</wpml:topHeight>
       <Placemark>
         ${geomXml}
       </Placemark>`;
-  } else if (compiled.wpmlTemplateType === 'targetDetection' && mission.patrolParams) {
+  } else if (
+    compiled.wpmlTemplateType === 'targetDetection' &&
+    mission.patrolParams
+  ) {
     const pp = mission.patrolParams;
     const geomXml =
       pp.mode === 'area' && pp.polygon.length >= 3
@@ -430,13 +617,15 @@ export function buildTemplateKml(
       </Placemark>`;
   }
 
-  // Standard OGC KML 2.2 ExtendedData payload guarantees 100% lossless round-trip
-  // while remaining safely ignored by external WPML flight controllers.
-  const serializedMission = JSON.stringify(mission).replace(/\]\]>/g, ']]]]><![CDATA[>');
+  const serializedMission = JSON.stringify(mission).replace(
+    /\]\]>/g,
+    ']]]]><![CDATA[>',
+  );
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.6">
   <Document>
+    <name>${escapeXml(mission.name || 'OpenWayline Mission')}</name>
     <wpml:author>${escapeXml(authorName)}</wpml:author>
     <wpml:createTime>${createMs}</wpml:createTime>
     <wpml:updateTime>${updateMs}</wpml:updateTime>
@@ -456,12 +645,14 @@ ${renderMissionConfigXml(mission, drone)}
         <wpml:coordinateMode>WGS84</wpml:coordinateMode>
         <wpml:heightMode>${escapeXml(c.heightMode)}</wpml:heightMode>
         <wpml:positioningType>${drone.flight.rtkSupported ? 'RTKBaseStation' : 'GPS'}</wpml:positioningType>
-        <wpml:globalShootHeight>${Number(c.globalAltitudeM).toFixed(2)}</wpml:globalShootHeight>
+        <wpml:globalShootHeight>${safeNum(c.globalAltitudeM, 60).toFixed(2)}</wpml:globalShootHeight>
         <wpml:surfaceFollowModeEnable>${surfaceFollow}</wpml:surfaceFollowModeEnable>
-        <wpml:surfaceRelativeHeight>${Number(c.globalAltitudeM).toFixed(2)}</wpml:surfaceRelativeHeight>
+        <wpml:surfaceRelativeHeight>${safeNum(c.globalAltitudeM, 60).toFixed(2)}</wpml:surfaceRelativeHeight>
       </wpml:waylineCoordinateSysParam>
-      <wpml:autoFlightSpeed>${Number(c.globalSpeedMs).toFixed(2)}</wpml:autoFlightSpeed>
-      <wpml:globalHeight>${Number(c.globalAltitudeM).toFixed(2)}</wpml:globalHeight>
+      <wpml:autoFlightSpeed>${Math.max(0.5, safeNum(c.globalSpeedMs, drone.flight.defaultSpeedMs)).toFixed(2)}</wpml:autoFlightSpeed>
+      <wpml:globalHeight>${safeNum(c.globalAltitudeM, 60).toFixed(2)}</wpml:globalHeight>
+      <wpml:globalWaypointTurnMode>${escapeXml(c.globalTurnMode)}</wpml:globalWaypointTurnMode>
+      <wpml:globalUseStraightLine>1</wpml:globalUseStraightLine>
       <wpml:caliFlightEnable>0</wpml:caliFlightEnable>
       <wpml:gimbalPitchMode>${escapeXml(c.gimbalPitchMode)}</wpml:gimbalPitchMode>
 ${templateBody}
@@ -475,6 +666,7 @@ export function buildWaylinesWpml(
   mission: Mission,
   compiled: CompiledWayline,
 ): string {
+  assertValidCompiledWaypoints(compiled.waypoints);
   const drone = compiled.drone;
   const c = mission.config;
   const hasDem = compiled.waypoints.some((w) => w.groundAlt !== undefined);
@@ -505,41 +697,51 @@ export function buildWaylinesWpml(
       const dz = (b.egm96Alt ?? b.alt) - (a.egm96Alt ?? a.alt);
       const d3 = Math.hypot(h, dz);
       sliceDistM += d3;
-      const spd = Math.max(0.5, a.speedMs ?? c.globalSpeedMs ?? drone.flight.defaultSpeedMs);
+      const spd = Math.max(
+        0.5,
+        safeNum(a.speedMs, safeNum(c.globalSpeedMs, drone.flight.defaultSpeedMs)),
+      );
       sliceDurSec += d3 / spd;
     }
     const folderDist = (
       folderSlices.length === 1 ? compiled.stats.totalDistanceM : sliceDistM
     ).toFixed(1);
     const folderDur = (
-      folderSlices.length === 1 ? compiled.stats.estimatedDurationSec : Math.max(1, sliceDurSec)
+      folderSlices.length === 1
+        ? compiled.stats.estimatedDurationSec
+        : Math.max(1, sliceDurSec)
     ).toFixed(1);
 
     let actionGroupCounter = 0;
+    const nextGroupId = () => actionGroupCounter++;
     const placemarksXml = sliceWps
       .map((wp, localIdx) => {
-        const execH = resolveExecuteHeightValue(wp, c.heightMode, executeHeightMode);
-        const speed = wp.speedMs ?? c.globalSpeedMs;
+        const execH = resolveExecuteHeightValue(wp, executeHeightMode);
+        const speed = Math.max(
+          0.5,
+          safeNum(wp.speedMs, safeNum(c.globalSpeedMs, drone.flight.defaultSpeedMs)),
+        );
         const headingMode = wp.headingMode ?? c.globalHeadingMode;
-        const headingAngle = normalizeSignedAngleDeg(wp.headingDeg ?? 0);
+        const headingAngle = normalizeSignedAngleDeg(safeNum(wp.headingDeg, 0));
         const turnMode = wp.turnMode ?? c.globalTurnMode;
-        const turnDamp = wp.turnDampingDistM ?? 0;
+        const turnDamp = safeNum(wp.turnDampingDistM, 0);
 
-        const poiXml = wp.poiPoint
-          ? `\n          <wpml:waypointPoiPoint>${wp.poiPoint.lat.toFixed(7)},${wp.poiPoint.lng.toFixed(7)},${wp.poiPoint.alt.toFixed(2)}</wpml:waypointPoiPoint>`
-          : '';
+        const poiXml =
+          wp.poiPoint && isValidWgs84Coord(wp.poiPoint.lng, wp.poiPoint.lat)
+            ? `\n          <wpml:waypointPoiPoint>${wp.poiPoint.lat.toFixed(7)},${wp.poiPoint.lng.toFixed(7)},${safeNum(wp.poiPoint.alt, 0).toFixed(2)}</wpml:waypointPoiPoint>`
+            : '';
 
         const gimbalXml =
           wp.gimbalPitchDeg !== undefined || wp.gimbalYawDeg !== undefined
             ? `\n        <wpml:waypointGimbalHeadingParam>
-          <wpml:waypointGimbalPitchAngle>${(wp.gimbalPitchDeg ?? 0).toFixed(2)}</wpml:waypointGimbalPitchAngle>
-          <wpml:waypointGimbalYawAngle>${normalizeSignedAngleDeg(wp.gimbalYawDeg ?? 0).toFixed(2)}</wpml:waypointGimbalYawAngle>
+          <wpml:waypointGimbalPitchAngle>${safeNum(wp.gimbalPitchDeg, 0).toFixed(2)}</wpml:waypointGimbalPitchAngle>
+          <wpml:waypointGimbalYawAngle>${normalizeSignedAngleDeg(safeNum(wp.gimbalYawDeg, 0)).toFixed(2)}</wpml:waypointGimbalYawAngle>
         </wpml:waypointGimbalHeadingParam>`
             : '';
 
         const actionGroupXml =
           wp.actions.length > 0
-            ? `\n${renderActionGroupXml(wp.actions, actionGroupCounter++, localIdx, drone, '        ')}`
+            ? `\n${renderActionGroupsForWaypoint(wp.actions, nextGroupId, localIdx, sliceWps.length, drone, '        ')}`
             : '';
 
         return `      <Placemark>
@@ -569,7 +771,7 @@ export function buildWaylinesWpml(
       <wpml:waylineId>${waylineId}</wpml:waylineId>
       <wpml:distance>${folderDist}</wpml:distance>
       <wpml:duration>${folderDur}</wpml:duration>
-      <wpml:autoFlightSpeed>${Number(c.globalSpeedMs).toFixed(2)}</wpml:autoFlightSpeed>${rtFollowFlag}
+      <wpml:autoFlightSpeed>${Math.max(0.5, safeNum(c.globalSpeedMs, drone.flight.defaultSpeedMs)).toFixed(2)}</wpml:autoFlightSpeed>${rtFollowFlag}
 ${placemarksXml}
     </Folder>`;
   });

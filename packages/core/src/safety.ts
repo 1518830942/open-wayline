@@ -1,7 +1,22 @@
 import { getDroneProfile } from './drones.js';
-import { computeCameraFootprintSize, computeGsdCm } from './fov.js';
-import { pointInPolygon, segmentIntersectsPolygon } from './geodesy.js';
+import { sampleElevationEgm96 } from './elevation.js';
+import {
+  computeAltitudeForGsd,
+  computeCameraFootprintSize,
+  computeGsdCm,
+} from './fov.js';
+import {
+  bearingDeg,
+  destinationPoint,
+  haversineDistanceM,
+  isValidWgs84Coord,
+  normalizeSignedAngleDeg,
+  pointInPolygon,
+  resolveAltitude,
+  segmentPolygonIntersectionIntervals,
+} from './geodesy.js';
 import type {
+  ElevationSample,
   FlightStats,
   Mission,
   NoFlyZone,
@@ -23,11 +38,11 @@ const ALL_DOMAINS: readonly SafetyDomain[] = [
 
 /**
  * 6-Domain Pre-Flight Safety Validator:
- * 1. ALTITUDE_LIMIT — Regulatory AGL ceiling & aircraft service ceiling
- * 2. TERRAIN_CLEARANCE — DEM / ground clearance along all waypoints and sampled legs
+ * 1. ALTITUDE_LIMIT — Regulatory AGL ceiling, aircraft service ceiling, and coordinate validity
+ * 2. TERRAIN_CLEARANCE — Full-route DEM / ground clearance along all waypoints and legs
  * 3. SHUTTER_MOTION_BLUR — Motion blur pixel smear & minimum shutter cadence check
- * 4. GIMBAL_LIMIT — Gimbal pitch/yaw mechanical envelopes & aircraft max cruise speed
- * 5. NFZ_CONFLICT — Waypoint & flight-segment intersection against 3D No-Fly Zones
+ * 4. GIMBAL_LIMIT — Gimbal pitch & yaw mechanical envelopes & aircraft speed bounds
+ * 5. NFZ_CONFLICT — Waypoint & exact 3D flight-segment intersection against No-Fly Zones
  * 6. BATTERY_ENDURANCE — Single-battery reserve & multi-battery split recommendations
  */
 export function validateMissionSafety(
@@ -51,8 +66,19 @@ export function validateMissionSafety(
     options?.shutterSpeedSec ?? mission.config.shutterSpeedSec ?? 0.001;
   const batteryReservePct = options?.batteryReservePct ?? 20;
 
-  // 1. ALTITUDE_LIMIT
-  if (mission.config.takeoffSecurityHeightM < 1.2) {
+  // O(N) lookup map for waypoint elevation samples (replaces O(N^2) .find(), C-14)
+  const profileByWpIndex = new Map<number, ElevationSample>();
+  for (const sample of stats.elevationProfile) {
+    if (sample.waypointIndex !== undefined) {
+      profileByWpIndex.set(sample.waypointIndex, sample);
+    }
+  }
+
+  // 1. ALTITUDE_LIMIT (plus coordinate & global config sanity checks, C-07)
+  if (
+    !Number.isFinite(mission.config.takeoffSecurityHeightM) ||
+    mission.config.takeoffSecurityHeightM < 1.2
+  ) {
     pushIssue({
       domain: 'ALTITUDE_LIMIT',
       severity: 'error',
@@ -66,8 +92,38 @@ export function validateMissionSafety(
     });
   }
 
+  if (
+    !Number.isFinite(mission.config.globalSpeedMs) ||
+    mission.config.globalSpeedMs <= 0
+  ) {
+    pushIssue({
+      domain: 'GIMBAL_LIMIT',
+      severity: 'error',
+      code: 'INVALID_FLIGHT_SPEED',
+      title: 'Invalid Global Flight Speed',
+      message: `Global flight speed (${String(mission.config.globalSpeedMs)} m/s) must be a positive number.`,
+      actualValue: mission.config.globalSpeedMs,
+      limitValue: 0.5,
+      unit: 'm/s',
+      suggestion: 'Set globalSpeedMs between 0.5 m/s and aircraft maximum speed.',
+    });
+  }
+
   for (const wp of waypoints) {
-    const profilePt = stats.elevationProfile.find((p) => p.waypointIndex === wp.index);
+    if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) {
+      pushIssue({
+        domain: 'ALTITUDE_LIMIT',
+        severity: 'error',
+        code: 'INVALID_COORDINATE',
+        title: `Invalid Coordinate at WP #${wp.index + 1}`,
+        message: `Waypoint #${wp.index + 1} has out-of-range or non-finite WGS84 coordinates (lng=${String(wp.lng)}, lat=${String(wp.lat)}, alt=${String(wp.alt)}).`,
+        waypointIndex: wp.index,
+        suggestion: 'Correct waypoint latitude [-90, 90], longitude [-180, 180], and finite altitude.',
+      });
+      continue;
+    }
+
+    const profilePt = profileByWpIndex.get(wp.index);
     const effectiveAgl = profilePt ? profilePt.aglM : wp.alt;
     if (effectiveAgl > maxAltitudeM) {
       pushIssue({
@@ -91,7 +147,7 @@ export function validateMissionSafety(
         severity: 'error',
         code: 'SERVICE_CEILING_EXCEEDED',
         title: `Aircraft Service Ceiling Exceeded at WP #${wp.index + 1}`,
-        message: `AMS altitude (${amsl.toFixed(0)}m) exceeds ${drone.name} service ceiling (${drone.flight.maxServiceCeilingM}m).`,
+        message: `AMSL altitude (${amsl.toFixed(0)}m) exceeds ${drone.name} service ceiling (${drone.flight.maxServiceCeilingM}m).`,
         waypointIndex: wp.index,
         position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
         actualValue: Number(amsl.toFixed(0)),
@@ -101,7 +157,8 @@ export function validateMissionSafety(
     }
   }
 
-  // 2. TERRAIN_CLEARANCE (check both waypoints and mid-segment profile samples)
+  // 2. TERRAIN_CLEARANCE — inspect elevationProfile AND directly scan every segment
+  // against elevationGrid so mountain peaks are NEVER missed regardless of waypoint count (C-03).
   let worstTerrainSample: {
     aglM: number;
     lng: number;
@@ -112,6 +169,7 @@ export function validateMissionSafety(
 
   for (const sample of stats.elevationProfile) {
     if (
+      Number.isFinite(sample.aglM) &&
       sample.aglM < minTerrainClearanceM &&
       (!worstTerrainSample || sample.aglM < worstTerrainSample.aglM)
     ) {
@@ -122,6 +180,60 @@ export function validateMissionSafety(
         alt: sample.flightAltM,
         wpIdx: sample.waypointIndex,
       };
+    }
+  }
+
+  const dem = options?.elevationGrid;
+  if (dem && waypoints.length >= 2) {
+    const takeoff = mission.config.takeoffPoint;
+    const takeoffGround = isValidWgs84Coord(takeoff.lng, takeoff.lat)
+      ? sampleElevationEgm96(dem, takeoff.lng, takeoff.lat)
+      : undefined;
+    const takeoffEgm96 =
+      Number.isFinite(takeoff.alt) && takeoff.alt !== 0
+        ? takeoff.alt
+        : (takeoffGround ?? 0);
+
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      const a = waypoints[i];
+      const b = waypoints[i + 1];
+      if (
+        !isValidWgs84Coord(a.lng, a.lat) ||
+        !isValidWgs84Coord(b.lng, b.lat) ||
+        !Number.isFinite(a.alt) ||
+        !Number.isFinite(b.alt)
+      ) {
+        continue;
+      }
+      const horiz = haversineDistanceM(a, b);
+      if (horiz < 20) continue;
+      const steps = Math.min(80, Math.ceil(horiz / 25));
+      const brng = bearingDeg(a, b);
+      for (let s = 1; s < steps; s++) {
+        const frac = s / steps;
+        const pt = destinationPoint(a, horiz * frac, brng);
+        const groundEgm96 = sampleElevationEgm96(dem, pt.lng, pt.lat);
+        if (groundEgm96 === undefined) continue;
+        const interpAlt = a.alt + (b.alt - a.alt) * frac;
+        const resolved = resolveAltitude(interpAlt, mission.config.heightMode, {
+          lat: pt.lat,
+          lng: pt.lng,
+          takeoffEgm96AltM: takeoffEgm96,
+          groundEgm96AltM: groundEgm96,
+        });
+        if (
+          resolved.aglAltM < minTerrainClearanceM &&
+          (!worstTerrainSample || resolved.aglAltM < worstTerrainSample.aglM)
+        ) {
+          worstTerrainSample = {
+            aglM: resolved.aglAltM,
+            lng: pt.lng,
+            lat: pt.lat,
+            alt: resolved.egm96AltM,
+            wpIdx: i,
+          };
+        }
+      }
     }
   }
 
@@ -152,12 +264,15 @@ export function validateMissionSafety(
   }
 
   // 3. SHUTTER_MOTION_BLUR
-  const maxSpeedUsed = waypoints.reduce(
-    (mx, wp) => Math.max(mx, wp.speedMs ?? mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs),
-    mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs,
+  const maxSpeedUsed = waypoints.reduce((mx, wp) => {
+    const s = wp.speedMs ?? mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs;
+    return Number.isFinite(s) ? Math.max(mx, s) : mx;
+  }, Number.isFinite(mission.config.globalSpeedMs) ? mission.config.globalSpeedMs : drone.flight.defaultSpeedMs);
+  const gsdM = Math.max(
+    0.0005,
+    (stats.estimatedGsdCm || computeGsdCm(50, drone.camera)) / 100,
   );
-  const gsdM = Math.max(0.0005, (stats.estimatedGsdCm || computeGsdCm(50, drone.camera)) / 100);
-  const motionBlurPx = (maxSpeedUsed * shutterSpeedSec) / gsdM;
+  const motionBlurPx = (Math.max(0, maxSpeedUsed) * shutterSpeedSec) / gsdM;
 
   if (motionBlurPx > maxBlurPixels) {
     pushIssue({
@@ -173,14 +288,19 @@ export function validateMissionSafety(
     });
   }
 
-  // Check shutter trigger cadence for continuous photogrammetry modes
+  // Resolve GSD-driven altitude when `useGsd` is active (C-10)
   if (
     (mission.type === 'mapping2d' || mission.type === 'mapping3d') &&
     mission.areaParams
   ) {
-    const alt = Math.max(5, mission.areaParams.altitudeM || mission.config.globalAltitudeM || 80);
+    const ap = mission.areaParams;
+    const alt =
+      ap.useGsd && ap.targetGsdCm && Number.isFinite(ap.targetGsdCm) && ap.targetGsdCm > 0
+        ? computeAltitudeForGsd(ap.targetGsdCm, drone.camera)
+        : Math.max(5, ap.altitudeM || mission.config.globalAltitudeM || 80);
     const fp = computeCameraFootprintSize(alt, drone.camera);
-    const frontStep = fp.heightM * (1 - Math.min(95, mission.areaParams.frontOverlapPct) / 100);
+    const frontStep =
+      fp.heightM * (1 - Math.min(95, Math.max(10, ap.frontOverlapPct)) / 100);
     const triggerIntervalSec = frontStep / Math.max(0.5, maxSpeedUsed);
     if (triggerIntervalSec < drone.camera.minShutterIntervalSec) {
       pushIssue({
@@ -197,10 +317,20 @@ export function validateMissionSafety(
     }
   }
 
-  // 4. GIMBAL_LIMIT (and aircraft envelope)
+  // 4. GIMBAL_LIMIT (pitch, yaw, speed, and zoom bounds, C-10 & C-07)
+  const checkYawBounds = (yawDeg: number): boolean => {
+    const normalized = drone.gimbal.supportsFreeYaw
+      ? yawDeg
+      : normalizeSignedAngleDeg(yawDeg);
+    return (
+      normalized < drone.gimbal.minYawDeg || normalized > drone.gimbal.maxYawDeg
+    );
+  };
+
   for (const wp of waypoints) {
     if (wp.gimbalPitchDeg !== undefined) {
       if (
+        !Number.isFinite(wp.gimbalPitchDeg) ||
         wp.gimbalPitchDeg < drone.gimbal.minPitchDeg ||
         wp.gimbalPitchDeg > drone.gimbal.maxPitchDeg
       ) {
@@ -223,8 +353,42 @@ export function validateMissionSafety(
       }
     }
 
+    if (wp.gimbalYawDeg !== undefined) {
+      if (!Number.isFinite(wp.gimbalYawDeg) || checkYawBounds(wp.gimbalYawDeg)) {
+        pushIssue({
+          domain: 'GIMBAL_LIMIT',
+          severity: 'error',
+          code: 'GIMBAL_YAW_OUT_OF_RANGE',
+          title: `Gimbal Yaw Out of Range at WP #${wp.index + 1}`,
+          message: `Gimbal yaw (${wp.gimbalYawDeg}°) is outside ${drone.name} range [${drone.gimbal.minYawDeg}°, ${drone.gimbal.maxYawDeg}°].`,
+          waypointIndex: wp.index,
+          position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
+          actualValue: wp.gimbalYawDeg,
+          limitValue:
+            wp.gimbalYawDeg < drone.gimbal.minYawDeg
+              ? drone.gimbal.minYawDeg
+              : drone.gimbal.maxYawDeg,
+          unit: '°',
+          suggestion: `Rotate aircraft heading instead or keep gimbal yaw within [${drone.gimbal.minYawDeg}°, ${drone.gimbal.maxYawDeg}°].`,
+        });
+      }
+    }
+
     const wpSpeed = wp.speedMs ?? mission.config.globalSpeedMs;
-    if (wpSpeed > drone.flight.maxHorizontalSpeedMs) {
+    if (!Number.isFinite(wpSpeed) || wpSpeed <= 0) {
+      pushIssue({
+        domain: 'GIMBAL_LIMIT',
+        severity: 'error',
+        code: 'INVALID_FLIGHT_SPEED',
+        title: `Invalid Flight Speed at WP #${wp.index + 1}`,
+        message: `Waypoint speed (${String(wpSpeed)} m/s) must be greater than 0 m/s.`,
+        waypointIndex: wp.index,
+        position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
+        actualValue: wpSpeed,
+        limitValue: 0.5,
+        unit: 'm/s',
+      });
+    } else if (wpSpeed > drone.flight.maxHorizontalSpeedMs) {
       pushIssue({
         domain: 'GIMBAL_LIMIT',
         severity: 'error',
@@ -242,7 +406,8 @@ export function validateMissionSafety(
     for (const act of wp.actions) {
       if (
         act.gimbalPitchDeg !== undefined &&
-        (act.gimbalPitchDeg < drone.gimbal.minPitchDeg ||
+        (!Number.isFinite(act.gimbalPitchDeg) ||
+          act.gimbalPitchDeg < drone.gimbal.minPitchDeg ||
           act.gimbalPitchDeg > drone.gimbal.maxPitchDeg)
       ) {
         pushIssue({
@@ -258,6 +423,27 @@ export function validateMissionSafety(
             act.gimbalPitchDeg < drone.gimbal.minPitchDeg
               ? drone.gimbal.minPitchDeg
               : drone.gimbal.maxPitchDeg,
+          unit: '°',
+        });
+      }
+      if (
+        act.type === 'gimbalRotate' &&
+        act.gimbalYawDeg !== undefined &&
+        (!Number.isFinite(act.gimbalYawDeg) || checkYawBounds(act.gimbalYawDeg))
+      ) {
+        pushIssue({
+          domain: 'GIMBAL_LIMIT',
+          severity: 'error',
+          code: 'ACTION_GIMBAL_YAW_LIMIT',
+          title: `Action Gimbal Yaw Out of Range at WP #${wp.index + 1}`,
+          message: `Action '${act.type}' gimbal yaw (${act.gimbalYawDeg}°) exceeds ${drone.name} range [${drone.gimbal.minYawDeg}°, ${drone.gimbal.maxYawDeg}°].`,
+          waypointIndex: wp.index,
+          position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
+          actualValue: act.gimbalYawDeg,
+          limitValue:
+            act.gimbalYawDeg < drone.gimbal.minYawDeg
+              ? drone.gimbal.minYawDeg
+              : drone.gimbal.maxYawDeg,
           unit: '°',
         });
       }
@@ -282,7 +468,7 @@ export function validateMissionSafety(
     }
   }
 
-  // 5. NFZ_CONFLICT
+  // 5. NFZ_CONFLICT (exact 3D altitude check along 2D polygon intersection span, C-10)
   const nfzMap = new Map<string, NoFlyZone>();
   for (const n of mission.noFlyZones ?? []) nfzMap.set(n.id, n);
   for (const n of options?.noFlyZones ?? []) nfzMap.set(n.id, n);
@@ -294,10 +480,10 @@ export function validateMissionSafety(
     const maxAlt = nfz.maxAltM ?? Infinity;
     const sev = nfz.severity === 'warning' ? 'warning' : 'error';
 
-    let reportedForNfz = false;
-
     for (let i = 0; i < waypoints.length; i++) {
       const wp = waypoints[i];
+      if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) continue;
+
       const altConflict = wp.alt >= minAlt && wp.alt <= maxAlt;
       if (altConflict && pointInPolygon(wp, nfz.polygon)) {
         pushIssue({
@@ -308,17 +494,31 @@ export function validateMissionSafety(
           message: `Waypoint #${wp.index + 1} falls inside No-Fly Zone "${nfz.name}".`,
           waypointIndex: wp.index,
           position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
-          suggestion: 'Relocate waypoint or adjust polygon boundary outside the restricted airspace.',
+          suggestion:
+            'Relocate waypoint or adjust polygon boundary outside the restricted airspace.',
         });
-        reportedForNfz = true;
         break;
       }
+
       if (i < waypoints.length - 1) {
         const next = waypoints[i + 1];
-        const segMinAlt = Math.min(wp.alt, next.alt);
-        const segMaxAlt = Math.max(wp.alt, next.alt);
-        const segAltOverlap = segMaxAlt >= minAlt && segMinAlt <= maxAlt;
-        if (segAltOverlap && segmentIntersectsPolygon(wp, next, nfz.polygon)) {
+        if (!isValidWgs84Coord(next.lng, next.lat) || !Number.isFinite(next.alt)) {
+          continue;
+        }
+        const intervals = segmentPolygonIntersectionIntervals(wp, next, nfz.polygon);
+        let hitInterval: [number, number] | null = null;
+        for (const [t0, t1] of intervals) {
+          const alt0 = wp.alt + (next.alt - wp.alt) * t0;
+          const alt1 = wp.alt + (next.alt - wp.alt) * t1;
+          const spanMinAlt = Math.min(alt0, alt1);
+          const spanMaxAlt = Math.max(alt0, alt1);
+          if (spanMaxAlt >= minAlt && spanMinAlt <= maxAlt) {
+            hitInterval = [t0, t1];
+            break;
+          }
+        }
+        if (hitInterval) {
+          const tMid = (hitInterval[0] + hitInterval[1]) / 2;
           pushIssue({
             domain: 'NFZ_CONFLICT',
             severity: sev,
@@ -327,19 +527,16 @@ export function validateMissionSafety(
             message: `Flight leg from WP #${wp.index + 1} to WP #${next.index + 1} intersects No-Fly Zone "${nfz.name}".`,
             waypointIndex: wp.index,
             position: {
-              lng: (wp.lng + next.lng) / 2,
-              lat: (wp.lat + next.lat) / 2,
-              alt: (wp.alt + next.alt) / 2,
+              lng: wp.lng + (next.lng - wp.lng) * tMid,
+              lat: wp.lat + (next.lat - wp.lat) * tMid,
+              alt: wp.alt + (next.alt - wp.alt) * tMid,
             },
-            suggestion: 'Insert detour waypoints around the restricted zone.',
+            suggestion: 'Insert detour waypoints or adjust altitude above/below the restricted zone.',
           });
-          reportedForNfz = true;
           break;
         }
       }
     }
-
-    if (reportedForNfz) continue;
   }
 
   // 6. BATTERY_ENDURANCE
@@ -367,7 +564,8 @@ export function validateMissionSafety(
       actualValue: stats.estimatedBatteryPct,
       limitValue: safeThresholdPct,
       unit: '%',
-      suggestion: 'Increase flight speed moderately or split into two sorties for safe RTH margin.',
+      suggestion:
+        'Increase flight speed moderately or split into two sorties for safe RTH margin.',
     });
   }
 

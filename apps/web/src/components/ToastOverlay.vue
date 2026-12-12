@@ -18,7 +18,7 @@ import AppIcon from './AppIcon.vue';
 <style scoped>
 .toast-stack {
   position: fixed;
-  top: calc(var(--header-h) + 10px);
+  top: calc(var(--header-h) + 58px);
   left: 50%;
   transform: translateX(-50%);
   display: flex;

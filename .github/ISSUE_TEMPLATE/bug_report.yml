@@ -1,0 +1,77 @@
+name: Bug Report
+description: Report a bug in OpenWayline core, worker, SDK, web workbench, or server.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! For security vulnerabilities, please use **Private Vulnerability Reporting** (see `SECURITY.md`) instead of opening a public issue.
+
+  - type: dropdown
+    id: package
+    attributes:
+      label: Affected Package / Area
+      options:
+        - "@open-wayline/core (WPML, geodesy, planners, safety)"
+        - "@open-wayline/worker (Web Worker runtime)"
+        - "@open-wayline/sdk (iframe embedding SDK)"
+        - "@open-wayline/web (3D CesiumJS workbench UI)"
+        - "@open-wayline/server (optional REST/KMZ server)"
+        - "Documentation / CI"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mission_mode
+    attributes:
+      label: Mission Mode (if applicable)
+      options:
+        - "N/A"
+        - "waypoint"
+        - "mapping2d"
+        - "mapping3d"
+        - "mappingStrip"
+        - "facade"
+        - "mappingPrism"
+        - "mappingCylinder"
+        - "surfaceInspect"
+        - "targetDetection"
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the Bug
+      description: A clear and concise description of what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps, JSON mission payload, or CLI command to reproduce the issue.
+      placeholder: |
+        1. Open OpenWayline web workbench (or run `...`)
+        2. Select mission mode '...'
+        3. Click / drag '...'
+        4. Observe error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what actually happened (include console logs or XML snippets if relevant).
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, browser & version, Node.js version, OpenWayline version/commit.
+      placeholder: "macOS 15, Chrome 131, Node 22.x, OpenWayline v1.0.0"
+    validations:
+      required: true

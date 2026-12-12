@@ -3,4 +3,10 @@ export {
   buildWaylinesWpml,
   compileMissionToKmz,
 } from './compiler.js';
-export { parseKmzToMission } from './parser.js';
+export {
+  MAX_KMZ_COMPRESSED_BYTES,
+  MAX_KMZ_COMPRESSION_RATIO,
+  MAX_KMZ_ENTRIES,
+  MAX_KMZ_UNCOMPRESSED_BYTES,
+  parseKmzToMission,
+} from './parser.js';

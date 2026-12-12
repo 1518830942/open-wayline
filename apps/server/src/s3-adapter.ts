@@ -25,7 +25,7 @@ import {
 export interface S3StorageConfig {
   /** S3-compatible endpoint URL (e.g. "https://s3.us-east-1.amazonaws.com" or "http://127.0.0.1:9000") */
   endpoint: string;
-  /** Target bucket name */
+  /** Target bucket name (must obey S3 bucket naming rules) */
   bucket: string;
   /** AWS region (e.g. "us-east-1") */
   region: string;
@@ -37,7 +37,7 @@ export interface S3StorageConfig {
   sessionToken?: string;
   /** Use path-style URLs (`endpoint/bucket/key`), recommended for MinIO/local S3 (default: true) */
   forcePathStyle?: boolean;
-  /** Optional key prefix (default: "openwayline/") */
+  /** Optional key prefix (default: "openwayline/"; leading slashes are stripped) */
   keyPrefix?: string;
   /** Optional custom fetch implementation for unit testing */
   fetchImpl?: typeof fetch;
@@ -49,6 +49,64 @@ export interface PresignedUrlOptions {
   expiresInSec?: number;
   now?: Date;
   extraQuery?: Record<string, string>;
+}
+
+const VALID_BUCKET_REGEX = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const VALID_REGION_REGEX = /^[a-z0-9-]+$/;
+const MAX_LIST_PAGES = 1000;
+
+function assertValidBucket(bucket: string): string {
+  if (!VALID_BUCKET_REGEX.test(bucket) || bucket.includes('..')) {
+    throw new Error(
+      `Invalid S3 bucket name "${bucket}". Bucket names must be 3-63 lowercase letters, digits, dots, or hyphens without consecutive dots.`,
+    );
+  }
+  return bucket;
+}
+
+function assertValidRegion(region: string): string {
+  if (!VALID_REGION_REGEX.test(region)) {
+    throw new Error(`Invalid S3 region "${region}".`);
+  }
+  return region;
+}
+
+function assertSafeObjectKey(rawKey: string): string {
+  if (/[\0\r\n\\]/.test(rawKey)) {
+    throw new Error(`Invalid S3 object key "${rawKey}": control characters and backslashes are forbidden.`);
+  }
+  const trimmed = rawKey.replace(/^\/+/, '');
+  if (!trimmed) return '';
+  const segments = trimmed.split('/');
+  for (const segment of segments) {
+    if (segment === '..' || segment === '.') {
+      throw new Error(`Invalid S3 object key "${rawKey}": path traversal segments are forbidden.`);
+    }
+  }
+  return trimmed;
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (full, entity: string) => {
+    switch (entity) {
+      case 'amp':
+        return '&';
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'quot':
+        return '"';
+      case 'apos':
+        return "'";
+      default: {
+        const codePoint = entity.startsWith('#x')
+          ? Number.parseInt(entity.slice(2), 16)
+          : Number.parseInt(entity.slice(1), 10);
+        return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : full;
+      }
+    }
+  });
 }
 
 function sha256Hex(data: string | Uint8Array): string {
@@ -91,22 +149,34 @@ function deriveSigningKey(secretAccessKey: string, dateStamp: string, region: st
 export class S3PresignedStorageAdapter implements StorageAdapter {
   readonly kind = 's3' as const;
   private readonly config: Required<
-    Pick<S3StorageConfig, 'endpoint' | 'bucket' | 'region' | 'accessKeyId' | 'secretAccessKey' | 'forcePathStyle' | 'keyPrefix'>
+    Pick<
+      S3StorageConfig,
+      'endpoint' | 'bucket' | 'region' | 'accessKeyId' | 'secretAccessKey' | 'forcePathStyle' | 'keyPrefix'
+    >
   > & { sessionToken?: string; fetchImpl: typeof fetch };
 
   constructor(config: S3StorageConfig) {
-    const normalizedPrefix = config.keyPrefix ?? 'openwayline/';
+    const endpointUrl = new URL(config.endpoint);
+    if (endpointUrl.protocol !== 'http:' && endpointUrl.protocol !== 'https:') {
+      throw new Error(`Unsupported S3 endpoint protocol "${endpointUrl.protocol}". Expected http: or https:.`);
+    }
+
+    const bucket = assertValidBucket(config.bucket);
+    const region = assertValidRegion(config.region);
+
+    const rawPrefix = assertSafeObjectKey(config.keyPrefix ?? 'openwayline/');
+    const normalizedPrefix =
+      rawPrefix === '' ? '' : rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
+
     this.config = {
       endpoint: config.endpoint.replace(/\/+$/, ''),
-      bucket: config.bucket,
-      region: config.region,
+      bucket,
+      region,
       accessKeyId: config.accessKeyId,
       secretAccessKey: config.secretAccessKey,
       sessionToken: config.sessionToken,
       forcePathStyle: config.forcePathStyle ?? true,
-      keyPrefix: normalizedPrefix.endsWith('/') || normalizedPrefix === ''
-        ? normalizedPrefix
-        : `${normalizedPrefix}/`,
+      keyPrefix: normalizedPrefix,
       fetchImpl: config.fetchImpl ?? globalThis.fetch,
     };
   }
@@ -122,18 +192,24 @@ export class S3PresignedStorageAdapter implements StorageAdapter {
     const credentialScope = `${dateStamp}/${this.config.region}/s3/aws4_request`;
 
     const endpointUrl = new URL(this.config.endpoint);
-    const cleanKey = options.key.replace(/^\/+/, '');
+    const basePathRaw = endpointUrl.pathname.replace(/\/+$/, '');
+    const basePath = basePathRaw
+      ? `/${encodeS3Path(basePathRaw.replace(/^\/+/, ''))}`
+      : '';
+    const cleanKey = assertSafeObjectKey(options.key);
 
     let host: string;
     let canonicalUri: string;
     if (this.config.forcePathStyle) {
       host = endpointUrl.host;
       canonicalUri = cleanKey
-        ? `/${encodeRfc3986(this.config.bucket)}/${encodeS3Path(cleanKey)}`
-        : `/${encodeRfc3986(this.config.bucket)}`;
+        ? `${basePath}/${encodeRfc3986(this.config.bucket)}/${encodeS3Path(cleanKey)}`
+        : `${basePath}/${encodeRfc3986(this.config.bucket)}`;
     } else {
       host = `${this.config.bucket}.${endpointUrl.host}`;
-      canonicalUri = cleanKey ? `/${encodeS3Path(cleanKey)}` : '/';
+      canonicalUri = cleanKey
+        ? `${basePath}/${encodeS3Path(cleanKey)}`
+        : basePath || '/';
     }
 
     const queryEntries: Array<[string, string]> = [
@@ -248,28 +324,46 @@ export class S3PresignedStorageAdapter implements StorageAdapter {
     collection: 'missions' | 'nfz' | 'models',
   ): Promise<T[]> {
     const prefix = `${this.config.keyPrefix}${collection}/`;
-    const listUrl = this.createPresignedUrl({
-      method: 'GET',
-      key: '',
-      expiresInSec: 120,
-      extraQuery: {
+    const keys: string[] = [];
+    let continuationToken: string | undefined;
+
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const extraQuery: Record<string, string> = {
         'list-type': '2',
         prefix,
-      },
-    });
-    const res = await this.config.fetchImpl(listUrl, { method: 'GET' });
-    if (!res.ok) {
-      throw new Error(`S3 ListObjectsV2 (${prefix}) failed with status ${res.status}`);
-    }
-    const xml = await res.text();
-    const keys: string[] = [];
-    const keyRegex = /<Key>([^<]+)<\/Key>/g;
-    let match = keyRegex.exec(xml);
-    while (match) {
-      if (match[1]?.endsWith('.json')) {
-        keys.push(match[1]);
+      };
+      if (continuationToken) {
+        extraQuery['continuation-token'] = continuationToken;
       }
-      match = keyRegex.exec(xml);
+
+      const listUrl = this.createPresignedUrl({
+        method: 'GET',
+        key: '',
+        expiresInSec: 120,
+        extraQuery,
+      });
+      const res = await this.config.fetchImpl(listUrl, { method: 'GET' });
+      if (!res.ok) {
+        throw new Error(`S3 ListObjectsV2 (${prefix}) failed with status ${res.status}`);
+      }
+      const xml = await res.text();
+      const keyRegex = /<Key>([^<]+)<\/Key>/g;
+      let match = keyRegex.exec(xml);
+      while (match) {
+        const decodedKey = decodeXmlEntities(match[1]!);
+        if (decodedKey.endsWith('.json')) {
+          keys.push(decodedKey);
+        }
+        match = keyRegex.exec(xml);
+      }
+
+      const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+      const tokenMatch = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/);
+      if (isTruncated && tokenMatch?.[1]) {
+        continuationToken = decodeXmlEntities(tokenMatch[1]);
+      } else {
+        break;
+      }
     }
 
     const items: T[] = [];

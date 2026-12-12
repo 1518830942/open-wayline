@@ -20,16 +20,30 @@ export class HttpError extends Error {
 }
 
 export const DEFAULT_MAX_BODY_BYTES = 50 * 1024 * 1024; // 50 MiB
+export const DEFAULT_MAX_JSON_BODY_BYTES = 10 * 1024 * 1024; // 10 MiB
 
 export function applyCorsHeaders(
   req: IncomingMessage,
   res: ServerResponse,
   corsOrigin: string = '*',
 ): void {
-  const origin = corsOrigin === '*' ? (req.headers.origin ?? '*') : corsOrigin;
-  res.setHeader('Access-Control-Allow-Origin', origin);
-  if (origin !== '*') {
-    res.setHeader('Vary', 'Origin');
+  const trimmed = corsOrigin.trim();
+  if (trimmed === '*') {
+    // Emit literal "*" rather than reflecting untrusted Origin headers
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  } else {
+    const allowed = trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (requestOrigin && allowed.includes(requestOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+      res.setHeader('Vary', 'Origin');
+    } else if (allowed.length === 1) {
+      res.setHeader('Access-Control-Allow-Origin', allowed[0]!);
+      res.setHeader('Vary', 'Origin');
+    }
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader(
@@ -52,6 +66,9 @@ export function sendJson(res: ServerResponse, statusCode: number, payload: unkno
 
 export function sendError(res: ServerResponse, err: unknown): void {
   if (err instanceof HttpError) {
+    if (err.statusCode === 413) {
+      res.setHeader('Connection', 'close');
+    }
     sendJson(res, err.statusCode, {
       error: {
         code: err.code,
@@ -75,6 +92,21 @@ export async function readRawBody(
   req: IncomingMessage,
   maxBytes: number = DEFAULT_MAX_BODY_BYTES,
 ): Promise<Buffer> {
+  // Fast pre-check against Content-Length before allocating/reading chunks
+  const rawContentLength = req.headers['content-length'];
+  if (rawContentLength !== undefined) {
+    const declared = Number(Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      // Drain silently or destroy stream to avoid leaving unread data hanging
+      req.resume();
+      throw new HttpError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        `Request Content-Length (${declared} bytes) exceeds maximum allowed size of ${maxBytes} bytes.`,
+      );
+    }
+  }
+
   const chunks: Buffer[] = [];
   let total = 0;
 
@@ -96,7 +128,7 @@ export async function readRawBody(
 
 export async function readJsonBody<T = unknown>(
   req: IncomingMessage,
-  maxBytes: number = 10 * 1024 * 1024,
+  maxBytes: number = DEFAULT_MAX_JSON_BODY_BYTES,
 ): Promise<T> {
   const raw = await readRawBody(req, maxBytes);
   if (raw.byteLength === 0) {
@@ -121,7 +153,7 @@ export interface ExtractedKmzUpload {
 /**
  * Extracts binary KMZ bytes from:
  * - `application/json` with `{ kmzBase64: "..." }`
- * - `multipart/form-data` (first binary/file part or field named "file" / "kmz")
+ * - `multipart/form-data` (file part matching filename/filename* or field named "file" / "kmz")
  * - Raw binary (`application/vnd.google-earth.kmz`, `application/zip`, `application/octet-stream`, etc.)
  */
 export async function readKmzUpload(
@@ -138,7 +170,11 @@ export async function readKmzUpload(
   if (contentType.includes('application/json')) {
     let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      const jsonVal = JSON.parse(raw.toString('utf8'));
+      if (typeof jsonVal !== 'object' || jsonVal === null || Array.isArray(jsonVal)) {
+        throw new Error('Expected JSON object');
+      }
+      parsed = jsonVal as Record<string, unknown>;
     } catch {
       throw new HttpError(400, 'INVALID_JSON', 'Malformed JSON body for KMZ upload.');
     }
@@ -160,14 +196,20 @@ export async function readKmzUpload(
   }
 
   if (contentType.includes('multipart/form-data')) {
-    const boundaryMatch = (req.headers['content-type'] ?? '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+    const boundaryMatch = (req.headers['content-type'] ?? '').match(
+      /boundary=(?:"([^"]+)"|([^;\s]+))/i,
+    );
     const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2];
     if (!boundary) {
       throw new HttpError(400, 'INVALID_MULTIPART', 'Missing multipart boundary parameter.');
     }
     const fileBuf = extractMultipartFileBytes(raw, boundary);
     if (!fileBuf || fileBuf.byteLength === 0) {
-      throw new HttpError(400, 'MISSING_MULTIPART_FILE', 'No file part found in multipart/form-data upload.');
+      throw new HttpError(
+        400,
+        'MISSING_MULTIPART_FILE',
+        'No file part found in multipart/form-data upload.',
+      );
     }
     return {
       kmzBytes: new Uint8Array(fileBuf.buffer, fileBuf.byteOffset, fileBuf.byteLength),
@@ -182,6 +224,7 @@ export async function readKmzUpload(
 
 /**
  * Pure-Buffer RFC 7578 multipart/form-data binary file extractor.
+ * Supports quoted & unquoted `name=file|kmz`, `filename=...`, and RFC 5987 `filename*=...`.
  * Never decodes file bytes as UTF-8 so ZIP/KMZ payloads remain bit-exact.
  */
 function extractMultipartFileBytes(body: Buffer, boundary: string): Buffer | null {
@@ -189,7 +232,8 @@ function extractMultipartFileBytes(body: Buffer, boundary: string): Buffer | nul
   const headerSep = Buffer.from('\r\n\r\n', 'latin1');
 
   let pos = body.indexOf(delimiter);
-  let fallbackPart: Buffer | null = null;
+  let namedFallback: Buffer | null = null;
+  let anyFallback: Buffer | null = null;
 
   while (pos !== -1) {
     const partStart = pos + delimiter.byteLength;
@@ -210,18 +254,33 @@ function extractMultipartFileBytes(body: Buffer, boundary: string): Buffer | nul
         dataEnd -= 2;
       }
       const partData = body.subarray(headerEnd + 4, dataEnd);
-      if (/filename="/i.test(headerText) || /name="(?:file|kmz)"/i.test(headerText)) {
-        return partData;
+
+      const dispositionLine = headerText
+        .split(/\r?\n/)
+        .find((line) => /^content-disposition\s*:/i.test(line));
+
+      if (dispositionLine) {
+        const hasFilename = /;\s*filename\*?\s*=/i.test(dispositionLine);
+        const isFileField = /;\s*name\s*=\s*(?:"(file|kmz)"|(file|kmz)(?:\s*;|\s*$))/i.test(
+          dispositionLine,
+        );
+        if (hasFilename && partData.byteLength > 0) {
+          return partData;
+        }
+        if (isFileField && !namedFallback && partData.byteLength > 0) {
+          namedFallback = partData;
+        }
       }
-      if (!fallbackPart && partData.byteLength > 0) {
-        fallbackPart = partData;
+
+      if (!anyFallback && partData.byteLength > 0) {
+        anyFallback = partData;
       }
     }
 
     pos = nextBoundary;
   }
 
-  return fallbackPart;
+  return namedFallback ?? anyFallback;
 }
 
 export function sanitizeDownloadFilename(name: string, fallback: string = 'mission'): string {

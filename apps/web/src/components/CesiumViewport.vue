@@ -15,6 +15,7 @@ import {
   importKmzFile,
   interactionTool,
   loadGeoTiffFile,
+  mission,
   registerSceneController,
   selectWaypoint,
   selectedWaypointIndex,
@@ -63,7 +64,7 @@ function resetNorth(): void {
 }
 
 function flyHome(): void {
-  getSceneController()?.flyToMission(activeWaypoints.value);
+  getSceneController()?.flyToMission(activeWaypoints.value, mission.value.config.heightMode);
 }
 
 function flyCampus(): void {
@@ -102,10 +103,13 @@ onMounted(() => {
     {
       onSelectWaypoint: (idx) => selectWaypoint(idx),
       onMapClick: (pos) => handleMapClick(pos),
+      onFinishDraw: () => {
+        finishDrawing();
+      },
       onCursorMove: (pos) => {
         cursorReadout.value = pos;
       },
-      onWaypointDrag: (idx, pos, isFinal) => handleWaypointEnuDrag(idx, pos, isFinal),
+      onWaypointDrag: (idx, pos, axis, isFinal) => handleWaypointEnuDrag(idx, pos, axis, isFinal),
     },
     theme.value,
   );
@@ -133,7 +137,7 @@ onUnmounted(() => {
     <!-- Drag-drop visual hint -->
     <div v-if="dragOver" class="drop-overlay">
       <AppIcon name="upload" :size="26" />
-      <span>Drop .kmz mission or .tif GeoTIFF DEM here</span>
+      <span>{{ messages.viewport.dropHint }}</span>
     </div>
 
     <!-- TOP-LEFT HUD: Live Route Statistics Strip -->
@@ -209,7 +213,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="hud-btn"
-          title="Reset North"
+          :title="messages.viewport.resetNorth"
           @click="resetNorth"
         >
           <AppIcon name="compass" :size="14" />
@@ -272,18 +276,20 @@ onUnmounted(() => {
         <button
           type="button"
           class="btn btn-sm"
-          title="Previous Waypoint"
+          :title="messages.viewport.prevWp"
+          data-testid="btn-fpv-prev"
           @click="stepFpvWaypoint(-1)"
         >
           ‹
         </button>
         <span class="mono">
-          FPV · WP #{{ (selectedWaypointIndex ?? 0) + 1 }} / {{ activeWaypoints.length }}
+          FPV · #{{ (selectedWaypointIndex ?? 0) + 1 }} / {{ activeWaypoints.length }}
         </span>
         <button
           type="button"
           class="btn btn-sm"
-          title="Next Waypoint"
+          :title="messages.viewport.nextWp"
+          data-testid="btn-fpv-next"
           @click="stepFpvWaypoint(1)"
         >
           ›
@@ -320,7 +326,7 @@ onUnmounted(() => {
         >
           {{ messages.viewport.finish }}
         </button>
-        <button type="button" class="btn btn-sm" @click="setTool('select')">
+        <button type="button" class="btn btn-sm" data-testid="btn-cancel-draw" @click="setTool('select')">
           {{ messages.viewport.cancel }}
         </button>
       </template>
@@ -369,7 +375,7 @@ onUnmounted(() => {
         <span>{{ messages.viewport.hdg }} {{ Math.round(simTelemetry.headingDeg) }}°</span>
         <span>{{ messages.viewport.pitch }} {{ Math.round(simTelemetry.gimbalPitchDeg) }}°</span>
         <span>{{ formatDistance(simTelemetry.distanceTraveledM) }}</span>
-        <span>ETA {{ formatDuration(simTelemetry.etaSec) }}</span>
+        <span>{{ messages.viewport.etaShort }} {{ formatDuration(simTelemetry.etaSec) }}</span>
         <span>📷 {{ simTelemetry.photosTaken }}</span>
       </div>
     </div>
@@ -381,7 +387,7 @@ onUnmounted(() => {
         <span>{{ cursorReadout.alt.toFixed(1) }}m</span>
       </template>
       <template v-else>
-        <span>CesiumJS · WGS84</span>
+        <span>{{ messages.viewport.datumFooter }}</span>
       </template>
     </div>
   </div>

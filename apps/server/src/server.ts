@@ -18,6 +18,7 @@ import {
 } from '@open-wayline/core';
 import {
   DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_MAX_JSON_BODY_BYTES,
   HttpError,
   applyCorsHeaders,
   readJsonBody,
@@ -36,7 +37,7 @@ import {
   validateNoFlyZonePayload,
 } from './validators.js';
 
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '1.0.0';
 
 export interface OpenWaylineServerOptions {
   /** Custom StorageAdapter (defaults to FileStorageAdapter under `.openwayline-data/`) */
@@ -58,10 +59,35 @@ export interface OpenWaylineServerHandle {
 
 const OPENAPI_PATH = resolve(fileURLToPath(new URL('..', import.meta.url)), 'openapi.yaml');
 
-function matchPath(
-  pathname: string,
-  pattern: RegExp,
-): RegExpMatchArray | null {
+/**
+ * Per-resource-key async mutex preventing TOCTOU races between concurrent
+ * POST / PUT / DELETE calls targeting the same resource ID.
+ */
+class KeyedMutex {
+  private readonly chains = new Map<string, Promise<void>>();
+
+  async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.chains.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolveRelease) => {
+      release = resolveRelease;
+    });
+    const nextChain = prev.then(() => current);
+    this.chains.set(key, nextChain);
+
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.chains.get(key) === nextChain) {
+        this.chains.delete(key);
+      }
+    }
+  }
+}
+
+function matchPath(pathname: string, pattern: RegExp): RegExpMatchArray | null {
   return pathname.match(pattern);
 }
 
@@ -79,6 +105,8 @@ export function createOpenWaylineServer(
   const storage = options.storage ?? new FileStorageAdapter(options.dataDir);
   const corsOrigin = options.corsOrigin ?? '*';
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const maxJsonBodyBytes = Math.min(maxBodyBytes, DEFAULT_MAX_JSON_BODY_BYTES);
+  const mutex = new KeyedMutex();
 
   let cachedOpenApiYaml: string | null = null;
 
@@ -92,7 +120,13 @@ export function createOpenWaylineServer(
       return;
     }
 
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    // Parse request target against static origin so malformed Host headers never cause 500s
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      throw new HttpError(400, 'INVALID_URL', 'Malformed request target URL.');
+    }
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     // ---- Health & OpenAPI ----
@@ -129,9 +163,19 @@ export function createOpenWaylineServer(
         return;
       }
       if (method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxJsonBodyBytes);
         const record = validateMissionPayload(body);
-        const saved = await storage.saveMission(record);
+        const saved = await mutex.run(`mission:${record.id}`, async () => {
+          const existing = await storage.getMission(record.id);
+          if (existing) {
+            throw new HttpError(
+              409,
+              'MISSION_ALREADY_EXISTS',
+              `Mission "${record.id}" already exists. Use PUT /api/missions/${record.id} to update it.`,
+            );
+          }
+          return storage.saveMission(record);
+        });
         sendJson(res, 201, saved);
         return;
       }
@@ -152,9 +196,18 @@ export function createOpenWaylineServer(
         ...storedNfzs.filter((s) => !(mission.noFlyZones ?? []).some((m) => m.id === s.id)),
       ];
 
-      const compiled = compileMissionToKmz(mission, {
-        noFlyZones: mergedNfzs.length > 0 ? mergedNfzs : undefined,
-      });
+      let compiled;
+      try {
+        compiled = compileMissionToKmz(mission, {
+          noFlyZones: mergedNfzs.length > 0 ? mergedNfzs : undefined,
+        });
+      } catch (err) {
+        throw new HttpError(
+          400,
+          'MISSION_COMPILE_FAILED',
+          `Unable to compile mission "${id}" to KMZ: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
 
       const fileName = sanitizeDownloadFilename(mission.name, mission.id);
       const kmzBuffer = Buffer.from(
@@ -187,22 +240,27 @@ export function createOpenWaylineServer(
       }
 
       if (method === 'PUT') {
-        const existing = await storage.getMission(id);
-        if (!existing) {
-          throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
-        }
-        const body = await readJsonBody(req);
-        const updated = validateMissionPayload(body, {
-          forcedId: id,
-          existingCreatedAt: existing.createdAt,
+        // Read & validate request body BEFORE acquiring per-ID lock to eliminate TOCTOU races
+        const body = await readJsonBody(req, maxJsonBodyBytes);
+        validateMissionPayload(body, { forcedId: id });
+
+        const saved = await mutex.run(`mission:${id}`, async () => {
+          const existing = await storage.getMission(id);
+          if (!existing) {
+            throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
+          }
+          const updated = validateMissionPayload(body, {
+            forcedId: id,
+            existingCreatedAt: existing.createdAt,
+          });
+          return storage.saveMission(updated);
         });
-        const saved = await storage.saveMission(updated);
         sendJson(res, 200, saved);
         return;
       }
 
       if (method === 'DELETE') {
-        const deleted = await storage.deleteMission(id);
+        const deleted = await mutex.run(`mission:${id}`, () => storage.deleteMission(id));
         if (!deleted) {
           throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
         }
@@ -309,9 +367,19 @@ export function createOpenWaylineServer(
         return;
       }
       if (method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxJsonBodyBytes);
         const record = validateNoFlyZonePayload(body);
-        const saved = await storage.saveNoFlyZone(record);
+        const saved = await mutex.run(`nfz:${record.id}`, async () => {
+          const existing = await storage.getNoFlyZone(record.id);
+          if (existing) {
+            throw new HttpError(
+              409,
+              'NFZ_ALREADY_EXISTS',
+              `No-Fly Zone "${record.id}" already exists.`,
+            );
+          }
+          return storage.saveNoFlyZone(record);
+        });
         sendJson(res, 201, saved);
         return;
       }
@@ -320,7 +388,7 @@ export function createOpenWaylineServer(
     const nfzByIdMatch = matchPath(pathname, /^\/api\/nfz\/([^/]+)$/);
     if (nfzByIdMatch && method === 'DELETE') {
       const id = normalizeSafeId(decodePathParam(nfzByIdMatch[1]!));
-      const deleted = await storage.deleteNoFlyZone(id);
+      const deleted = await mutex.run(`nfz:${id}`, () => storage.deleteNoFlyZone(id));
       if (!deleted) {
         throw new HttpError(404, 'NFZ_NOT_FOUND', `No-Fly Zone "${id}" was not found.`);
       }
@@ -347,9 +415,19 @@ export function createOpenWaylineServer(
         return;
       }
       if (method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxJsonBodyBytes);
         const record = validateModelAssetPayload(body);
-        const saved = await storage.saveModel(record);
+        const saved = await mutex.run(`model:${record.id}`, async () => {
+          const existing = await storage.getModel(record.id);
+          if (existing) {
+            throw new HttpError(
+              409,
+              'MODEL_ALREADY_EXISTS',
+              `Model asset "${record.id}" already exists.`,
+            );
+          }
+          return storage.saveModel(record);
+        });
         sendJson(res, 201, saved);
         return;
       }
@@ -358,7 +436,7 @@ export function createOpenWaylineServer(
     const modelByIdMatch = matchPath(pathname, /^\/api\/models\/([^/]+)$/);
     if (modelByIdMatch && method === 'DELETE') {
       const id = normalizeSafeId(decodePathParam(modelByIdMatch[1]!));
-      const deleted = await storage.deleteModel(id);
+      const deleted = await mutex.run(`model:${id}`, () => storage.deleteModel(id));
       if (!deleted) {
         throw new HttpError(404, 'MODEL_NOT_FOUND', `Model asset "${id}" was not found.`);
       }
@@ -392,7 +470,8 @@ export function createOpenWaylineServer(
           const addr = server.address();
           const actualPort = typeof addr === 'object' && addr ? addr.port : port;
           const actualHost = typeof addr === 'object' && addr ? addr.address : host;
-          const displayHost = actualHost === '::' || actualHost === '0.0.0.0' ? 'localhost' : actualHost;
+          const displayHost =
+            actualHost === '::' || actualHost === '0.0.0.0' ? 'localhost' : actualHost;
           resolveListen({
             port: actualPort,
             host: actualHost,
