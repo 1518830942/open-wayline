@@ -4,11 +4,18 @@
 
 [English](#english) · [中文说明](#中文说明) · [Architecture](./docs/architecture.md) · [WPML 1.0.6 Spec](./docs/wpml-spec-coverage.md) · [SDK Embedding](./docs/sdk-embedding.md) · [Clean-Room Statement](./CLEAN_ROOM_STATEMENT.md)
 
-[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-2563eb.svg)](./CHANGELOG.md)
+[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-2563eb.svg)](https://github.com/1518830942/open-wayline/releases/tag/v1.1.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![WPML 1.0.6](https://img.shields.io/badge/Protocol-WPML%201.0.6-0ea5e9.svg)](./docs/wpml-spec-coverage.md)
-[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-16a34a.svg)](./.github/workflows/ci.yml)
+[![CI](https://github.com/1518830942/open-wayline/actions/workflows/ci.yml/badge.svg)](https://github.com/1518830942/open-wayline/actions/workflows/ci.yml)
 [![Node >= 20](https://img.shields.io/badge/Node-%3E%3D20-22c55e.svg)](#quick-start)
+
+> [!IMPORTANT]
+> **实操提醒 / Pre-Flight Hardware Verification Notice**
+>
+> 当前所有公开 WPML 1.0.6 规范与飞控运动学约束已全部通过程序化实证校验；**首次投入实际外业任务前，仍强烈建议将开启「严格 DJI 硬件导出（Strict DJI Export）」模式生成的 `.kmz` 文件，先导入手头的 DJI Pilot 2 遥控器或大疆机场测试环境做一次实机加载 / 仿真验证**，确认目标机型与固件版本无额外私有字段要求，并在合规空域内严格遵守当地无人机飞行安全法规。
+>
+> *All public WPML 1.0.6 specifications and flight-controller kinematic invariants are programmatically verified; however, before your first live field operation, please import an exported `.kmz` (using **Strict DJI Export**) into your target **DJI Pilot 2** controller or **DJI Dock** test/simulation environment to verify firmware-specific compatibility and always comply with local aviation safety regulations.*
 
 ---
 
@@ -168,6 +175,9 @@ npm test
 ## 中文说明
 
 **OpenWayline `v1.1.0`** 是一个 **100% 净室（Clean-Room）自研、MIT 协议开源**的浏览器优先三维无人机航线规划工作台、真机级 WPML 1.0.6 `.kmz` 双向编译器与可嵌入 SDK。
+
+> [!IMPORTANT]
+> **实操提醒**：当前所有公开 WPML 1.0.6 规范与飞控运动学约束已全部通过程序化实证校验；**首次投入实际外业任务前，仍建议将「严格 DJI 硬件导出」的 `.kmz` 先导入一台手头的 DJI Pilot 2 遥控器或机场测试环境做一次实机加载 / 仿真验证**，确认目标固件版本无额外私有字段要求。
 
 ### 核心设计特点
 
