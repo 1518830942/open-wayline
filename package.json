@@ -10,7 +10,7 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run build --workspace=@open-wayline/core && npm run build --workspace=@open-wayline/worker && npm run build --workspace=@open-wayline/sdk && npm run build --workspace=@open-wayline/server && npm run build --workspace=@open-wayline/web",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "dev": "npm run dev:web",
