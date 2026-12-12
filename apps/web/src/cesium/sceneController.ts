@@ -1,0 +1,913 @@
+import * as Cesium from 'cesium';
+import type {
+  CameraFrustum,
+  CompiledWayline,
+  GeoPoint2D,
+  GeoPoint3D,
+  Mission,
+  NoFlyZone,
+  Waypoint,
+} from '@open-wayline/core';
+import type { BasemapConfig, EditorTheme } from '@open-wayline/sdk/protocol';
+import {
+  createBasemapImageryProvider,
+  createOfflineImageryProvider,
+} from './offlineImagery';
+import { DEMO_CAMPUS_CENTER, buildDemoCampusDataSource } from './demoCampus';
+import { EnuGizmoController } from './enuGizmo';
+import { FovFrustumRenderer } from './fovFrustum';
+import { createDroneSvgDataUrl, createWaypointBadgeDataUrl } from './droneVisual';
+
+export type MapInteractionTool =
+  | 'select'
+  | 'addWaypoint'
+  | 'drawPolygon'
+  | 'drawPolyline'
+  | 'drawNfz'
+  | 'pickCenter';
+
+export interface CursorReadout {
+  lng: number;
+  lat: number;
+  alt: number;
+}
+
+export interface LoadedAssetItem {
+  id: string;
+  name: string;
+  kind: '3dtiles' | 'gltf';
+  url: string;
+  visible: boolean;
+}
+
+export interface SceneCallbacks {
+  onSelectWaypoint: (index: number | null) => void;
+  onMapClick: (pos: GeoPoint3D) => void;
+  onCursorMove: (pos: CursorReadout | null) => void;
+  onWaypointDrag: (index: number, pos: GeoPoint3D, final: boolean) => void;
+}
+
+interface SavedCameraPose {
+  destination: Cesium.Cartesian3;
+  heading: number;
+  pitch: number;
+  roll: number;
+  fov: number;
+}
+
+const PASS_COLORS = ['#38bdf8', '#22c55e', '#f59e0b', '#a78bfa', '#fb7185'];
+
+export class WaylineSceneController {
+  readonly viewer: Cesium.Viewer;
+
+  private readonly callbacks: SceneCallbacks;
+  private readonly campusDataSource: Cesium.CustomDataSource;
+  private readonly missionDataSource: Cesium.CustomDataSource;
+  private readonly draftDataSource: Cesium.CustomDataSource;
+  private readonly nfzDataSource: Cesium.CustomDataSource;
+  private readonly simDataSource: Cesium.CustomDataSource;
+  private readonly gltfDataSource: Cesium.CustomDataSource;
+
+  private readonly gizmo: EnuGizmoController;
+  private readonly fovRenderer: FovFrustumRenderer;
+
+  private baseOfflineLayer: Cesium.ImageryLayer | null = null;
+  private activeOnlineLayer: Cesium.ImageryLayer | null = null;
+  private currentBasemap: BasemapConfig = { provider: 'offline-grid' };
+  private currentTheme: EditorTheme = 'dark';
+
+  private tilesets = new Map<string, Cesium.Cesium3DTileset>();
+  private gltfObjectUrls = new Map<string, string>();
+  private clickHandler: Cesium.ScreenSpaceEventHandler | null = null;
+
+  private interactionTool: MapInteractionTool = 'select';
+  private selectedWaypointIndex: number | null = null;
+  private fpvSavedCamera: SavedCameraPose | null = null;
+  private droneEntity: Cesium.Entity | null = null;
+
+  constructor(container: HTMLElement, callbacks: SceneCallbacks, initialTheme: EditorTheme = 'dark') {
+    // STRICTLY disable Cesium Ion so zero 401 Ion errors or external token requests occur
+    Cesium.Ion.defaultAccessToken = '';
+
+    this.callbacks = callbacks;
+    this.currentTheme = initialTheme;
+
+    const hiddenCredit = document.createElement('div');
+    hiddenCredit.className = 'cesium-credit-hidden';
+    container.appendChild(hiddenCredit);
+
+    this.viewer = new Cesium.Viewer(container, {
+      baseLayer: false,
+      baseLayerPicker: false,
+      geocoder: false,
+      homeButton: false,
+      sceneModePicker: false,
+      navigationHelpButton: false,
+      animation: false,
+      timeline: false,
+      fullscreenButton: false,
+      selectionIndicator: false,
+      infoBox: false,
+      vrButton: false,
+      creditContainer: hiddenCredit,
+      terrainProvider: new Cesium.EllipsoidTerrainProvider(),
+      skyAtmosphere: new Cesium.SkyAtmosphere(),
+      contextOptions: {
+        webgl: {
+          alpha: false,
+          antialias: true,
+          preserveDrawingBuffer: true,
+        },
+      },
+    });
+
+    this.viewer.scene.globe.depthTestAgainstTerrain = false;
+    this.viewer.scene.globe.enableLighting = false;
+    this.viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString(
+      initialTheme === 'dark' ? '#0b1220' : '#dbe5f0',
+    );
+    this.viewer.scene.backgroundColor = Cesium.Color.fromCssColorString(
+      initialTheme === 'dark' ? '#070b13' : '#e2ebf5',
+    );
+    this.viewer.scene.highDynamicRange = false;
+
+    // Install offline tactical grid imagery layer as permanent zero-network foundation
+    this.installOfflineBaseLayer(initialTheme);
+
+    // Data sources
+    this.campusDataSource = buildDemoCampusDataSource();
+    this.missionDataSource = new Cesium.CustomDataSource('openwayline-mission');
+    this.draftDataSource = new Cesium.CustomDataSource('openwayline-draft');
+    this.nfzDataSource = new Cesium.CustomDataSource('openwayline-nfz');
+    this.simDataSource = new Cesium.CustomDataSource('openwayline-sim');
+    this.gltfDataSource = new Cesium.CustomDataSource('openwayline-gltf');
+
+    void this.viewer.dataSources.add(this.campusDataSource);
+    void this.viewer.dataSources.add(this.nfzDataSource);
+    void this.viewer.dataSources.add(this.missionDataSource);
+    void this.viewer.dataSources.add(this.draftDataSource);
+    void this.viewer.dataSources.add(this.simDataSource);
+    void this.viewer.dataSources.add(this.gltfDataSource);
+
+    this.fovRenderer = new FovFrustumRenderer(this.viewer);
+    this.gizmo = new EnuGizmoController(this.viewer, {
+      onDrag: (pos) => {
+        if (this.selectedWaypointIndex !== null) {
+          this.callbacks.onWaypointDrag(this.selectedWaypointIndex, pos, false);
+        }
+      },
+      onDragEnd: (pos) => {
+        if (this.selectedWaypointIndex !== null) {
+          this.callbacks.onWaypointDrag(this.selectedWaypointIndex, pos, true);
+        }
+      },
+    });
+
+    this.bindInteractionHandlers();
+    this.flyToCampus(0);
+  }
+
+  private installOfflineBaseLayer(theme: EditorTheme): void {
+    if (this.baseOfflineLayer) {
+      this.viewer.imageryLayers.remove(this.baseOfflineLayer, true);
+      this.baseOfflineLayer = null;
+    }
+    const offlineProvider = createOfflineImageryProvider(theme);
+    this.baseOfflineLayer = this.viewer.imageryLayers.addImageryProvider(offlineProvider, 0);
+  }
+
+  setTheme(theme: EditorTheme): void {
+    this.currentTheme = theme;
+    this.viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString(
+      theme === 'dark' ? '#0b1220' : '#dbe5f0',
+    );
+    this.viewer.scene.backgroundColor = Cesium.Color.fromCssColorString(
+      theme === 'dark' ? '#070b13' : '#e2ebf5',
+    );
+    this.installOfflineBaseLayer(theme);
+  }
+
+  setBasemap(config: BasemapConfig): void {
+    this.currentBasemap = { ...config };
+    if (this.activeOnlineLayer) {
+      this.viewer.imageryLayers.remove(this.activeOnlineLayer, true);
+      this.activeOnlineLayer = null;
+    }
+    if (config.provider === 'offline-grid') {
+      return;
+    }
+    const provider = createBasemapImageryProvider(config, this.currentTheme);
+    if (!provider) return;
+    // Prevent network tile failures from bubbling uncaught console errors
+    provider.errorEvent.addEventListener(() => {
+      // Fallback offline base layer beneath remains visible
+    });
+    this.activeOnlineLayer = this.viewer.imageryLayers.addImageryProvider(provider);
+  }
+
+  setDemoCampusVisible(visible: boolean): void {
+    this.campusDataSource.show = visible;
+  }
+
+  setInteractionTool(tool: MapInteractionTool): void {
+    this.interactionTool = tool;
+    this.viewer.canvas.style.cursor = tool === 'select' ? 'default' : 'crosshair';
+  }
+
+  setGizmoVisible(visible: boolean): void {
+    this.gizmo.setVisible(visible);
+  }
+
+  setFovVisible(visible: boolean): void {
+    this.fovRenderer.setVisible(visible);
+  }
+
+  renderFrustum(frustum: CameraFrustum | null): void {
+    this.fovRenderer.render(frustum);
+  }
+
+  setSceneMode(mode: '3d' | '2d' | 'top'): void {
+    if (mode === '2d') {
+      this.viewer.scene.morphTo2D(0.4);
+    } else if (mode === '3d') {
+      this.viewer.scene.morphTo3D(0.4);
+    } else {
+      this.viewer.scene.morphTo3D(0.25);
+      const center = Cesium.Cartesian3.fromDegrees(
+        DEMO_CAMPUS_CENTER.lng,
+        DEMO_CAMPUS_CENTER.lat,
+        320,
+      );
+      this.viewer.camera.flyTo({
+        destination: center,
+        orientation: {
+          heading: 0,
+          pitch: Cesium.Math.toRadians(-89.5),
+          roll: 0,
+        },
+        duration: 0.6,
+      });
+    }
+  }
+
+  resetNorth(): void {
+    const camPos = this.viewer.camera.positionWC.clone();
+    this.viewer.camera.flyTo({
+      destination: camPos,
+      orientation: {
+        heading: 0,
+        pitch: this.viewer.camera.pitch,
+        roll: 0,
+      },
+      duration: 0.45,
+    });
+  }
+
+  flyToCampus(duration = 0.8): void {
+    const target = Cesium.Cartesian3.fromDegrees(
+      DEMO_CAMPUS_CENTER.lng,
+      DEMO_CAMPUS_CENTER.lat,
+      24,
+    );
+    const offset = new Cesium.HeadingPitchRange(
+      Cesium.Math.toRadians(28),
+      Cesium.Math.toRadians(-34),
+      265,
+    );
+    if (duration <= 0) {
+      this.viewer.camera.lookAt(target, offset);
+      this.viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+      return;
+    }
+    this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(target, 65), {
+      offset,
+      duration,
+    });
+  }
+
+  flyToPoint(pos: GeoPoint3D, rangeM = 110): void {
+    const target = Cesium.Cartesian3.fromDegrees(pos.lng, pos.lat, pos.alt);
+    this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(target, 18), {
+      offset: new Cesium.HeadingPitchRange(
+        Cesium.Math.toRadians(22),
+        Cesium.Math.toRadians(-32),
+        rangeM,
+      ),
+      duration: 0.7,
+    });
+  }
+
+  flyToMission(waypoints: Waypoint[]): void {
+    if (waypoints.length === 0) {
+      this.flyToCampus(0.7);
+      return;
+    }
+    const pts = waypoints.map((wp) => Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, wp.alt));
+    const sphere = Cesium.BoundingSphere.fromPoints(pts);
+    this.viewer.camera.flyToBoundingSphere(sphere, {
+      offset: new Cesium.HeadingPitchRange(
+        Cesium.Math.toRadians(24),
+        Cesium.Math.toRadians(-36),
+        Math.max(160, sphere.radius * 2.4),
+      ),
+      duration: 0.8,
+    });
+  }
+
+  /**
+   * First-Person Camera Simulator (FPV / Virtual Drone View):
+   * Repositions Cesium's camera to the selected waypoint's exact 3D pose,
+   * heading, gimbal pitch, and matching optical camera FOV.
+   */
+  enterFpvView(wp: Waypoint, vfovDeg = 48): void {
+    if (!this.fpvSavedCamera) {
+      const frustum = this.viewer.camera.frustum;
+      this.fpvSavedCamera = {
+        destination: this.viewer.camera.positionWC.clone(),
+        heading: this.viewer.camera.heading,
+        pitch: this.viewer.camera.pitch,
+        roll: this.viewer.camera.roll,
+        fov: frustum instanceof Cesium.PerspectiveFrustum ? (frustum.fov ?? Math.PI / 3) : Math.PI / 3,
+      };
+    }
+    const headingRad = Cesium.Math.toRadians(wp.headingDeg ?? 0);
+    const pitchRad = Cesium.Math.toRadians(Math.max(-89, Math.min(30, wp.gimbalPitchDeg ?? -20)));
+    if (this.viewer.camera.frustum instanceof Cesium.PerspectiveFrustum) {
+      this.viewer.camera.frustum.fov = Cesium.Math.toRadians(Math.max(20, Math.min(110, vfovDeg)));
+    }
+    this.viewer.camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, wp.alt),
+      orientation: {
+        heading: headingRad,
+        pitch: pitchRad,
+        roll: 0,
+      },
+    });
+  }
+
+  exitFpvView(): void {
+    if (!this.fpvSavedCamera) return;
+    const saved = this.fpvSavedCamera;
+    this.fpvSavedCamera = null;
+    if (this.viewer.camera.frustum instanceof Cesium.PerspectiveFrustum) {
+      this.viewer.camera.frustum.fov = saved.fov;
+    }
+    this.viewer.camera.flyTo({
+      destination: saved.destination,
+      orientation: {
+        heading: saved.heading,
+        pitch: saved.pitch,
+        roll: saved.roll,
+      },
+      duration: 0.55,
+    });
+  }
+
+  renderMission(
+    mission: Mission,
+    compiled: CompiledWayline | null,
+    selectedIndex: number | null,
+    errorWaypointIndices: Set<number>,
+  ): void {
+    this.selectedWaypointIndex = selectedIndex;
+    this.missionDataSource.entities.removeAll();
+
+    // 1. Render Mission Geometry Guides (polygons, polylines, baselines, inspect volumes)
+    this.renderMissionGuides(mission);
+
+    // 2. Render Takeoff point marker
+    const takeoff = mission.config.takeoffPoint;
+    if (takeoff) {
+      this.missionDataSource.entities.add({
+        id: 'mission-takeoff',
+        position: Cesium.Cartesian3.fromDegrees(takeoff.lng, takeoff.lat, Math.max(1.2, takeoff.alt)),
+        point: {
+          pixelSize: 9,
+          color: Cesium.Color.fromCssColorString('#10b981'),
+          outlineColor: Cesium.Color.WHITE,
+          outlineWidth: 2,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+    }
+
+    const waypoints = compiled?.waypoints ?? mission.waypoints;
+    if (waypoints.length === 0) {
+      this.gizmo.setAnchor(null);
+      return;
+    }
+
+    // 3. Render 3D Wayline path grouped by passIndex so 5-way oblique & multi-layer scans shine
+    if (waypoints.length >= 2) {
+      const grouped = new Map<number, Cesium.Cartesian3[]>();
+      for (const wp of waypoints) {
+        const pass = wp.passIndex ?? 0;
+        let arr = grouped.get(pass);
+        if (!arr) {
+          arr = [];
+          grouped.set(pass, arr);
+        }
+        arr.push(Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, wp.alt));
+      }
+
+      // Full continuous path spine
+      const fullPositions = waypoints.map((wp) =>
+        Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, wp.alt),
+      );
+      this.missionDataSource.entities.add({
+        id: 'wayline-full-spine',
+        polyline: {
+          positions: fullPositions,
+          width: 2.2,
+          material: Cesium.Color.fromCssColorString('#38bdf8').withAlpha(0.35),
+        },
+      });
+
+      for (const [passIdx, pts] of grouped.entries()) {
+        if (pts.length < 2) continue;
+        const hex = PASS_COLORS[passIdx % PASS_COLORS.length]!;
+        this.missionDataSource.entities.add({
+          id: `wayline-pass-${passIdx}`,
+          polyline: {
+            positions: pts,
+            width: 3.4,
+            material: new Cesium.PolylineGlowMaterialProperty({
+              glowPower: 0.16,
+              color: Cesium.Color.fromCssColorString(hex),
+            }),
+          },
+        });
+      }
+    }
+
+    // 4. Render Waypoint markers (thin out billboards cleanly when >80 automated photogrammetry points)
+    const dense = waypoints.length > 80;
+    waypoints.forEach((wp, idx) => {
+      const isSelected = idx === selectedIndex;
+      const hasError = errorWaypointIndices.has(idx);
+      const posCar = Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, wp.alt);
+
+      if (!dense || isSelected || hasError || idx === 0 || idx === waypoints.length - 1 || idx % 5 === 0) {
+        this.missionDataSource.entities.add({
+          id: `waypoint:${idx}`,
+          position: posCar,
+          billboard: {
+            image: createWaypointBadgeDataUrl(idx, isSelected, hasError),
+            width: isSelected ? 30 : dense ? 20 : 25,
+            height: isSelected ? 30 : dense ? 20 : 25,
+            verticalOrigin: Cesium.VerticalOrigin.CENTER,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        });
+      } else {
+        this.missionDataSource.entities.add({
+          id: `waypoint:${idx}`,
+          position: posCar,
+          point: {
+            pixelSize: 6,
+            color: Cesium.Color.fromCssColorString('#38bdf8'),
+            outlineColor: Cesium.Color.fromCssColorString('#090e17'),
+            outlineWidth: 1,
+          },
+        });
+      }
+
+      // Vertical drop line for manual waypoint mode or endpoints
+      if (mission.type === 'waypoint' || isSelected || idx === 0 || idx === waypoints.length - 1) {
+        this.missionDataSource.entities.add({
+          id: `wp-drop:${idx}`,
+          polyline: {
+            positions: [
+              Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, 0.5),
+              posCar,
+            ],
+            width: 1,
+            material: Cesium.Color.fromCssColorString(isSelected ? '#f59e0b' : '#64748b').withAlpha(0.55),
+          },
+        });
+      }
+    });
+
+    // 5. Anchor ENU 3D Gizmo on selected waypoint (when editable / selected)
+    const selectedWp =
+      selectedIndex !== null && selectedIndex >= 0 && selectedIndex < waypoints.length
+        ? waypoints[selectedIndex]!
+        : null;
+    this.gizmo.setAnchor(
+      selectedWp ? { lng: selectedWp.lng, lat: selectedWp.lat, alt: selectedWp.alt } : null,
+    );
+  }
+
+  private renderMissionGuides(mission: Mission): void {
+    const cyan = Cesium.Color.fromCssColorString('#38bdf8');
+    const emerald = Cesium.Color.fromCssColorString('#10b981');
+    const amber = Cesium.Color.fromCssColorString('#f59e0b');
+
+    if ((mission.type === 'mapping2d' || mission.type === 'mapping3d') && mission.areaParams) {
+      const poly = mission.areaParams.polygon;
+      if (poly.length >= 3) {
+        const ring = poly.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 1.5));
+        this.missionDataSource.entities.add({
+          id: 'guide-area-poly',
+          polygon: {
+            hierarchy: new Cesium.PolygonHierarchy(ring),
+            height: 1.5,
+            material: cyan.withAlpha(0.11),
+            outline: true,
+            outlineColor: cyan,
+            outlineWidth: 2,
+          },
+        });
+      }
+    }
+
+    if (mission.type === 'mappingStrip' && mission.stripParams) {
+      const line = mission.stripParams.polyline;
+      if (line.length >= 2) {
+        this.missionDataSource.entities.add({
+          id: 'guide-strip-centerline',
+          polyline: {
+            positions: line.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 2.5)),
+            width: 3,
+            material: new Cesium.PolylineDashMaterialProperty({
+              color: amber,
+              dashLength: 12,
+            }),
+          },
+        });
+      }
+    }
+
+    if (mission.type === 'facade' && mission.facadeParams) {
+      const base = mission.facadeParams.baseline;
+      if (base.length >= 2) {
+        this.missionDataSource.entities.add({
+          id: 'guide-facade-wall',
+          wall: {
+            positions: base.map((p) =>
+              Cesium.Cartesian3.fromDegrees(p.lng, p.lat, mission.facadeParams!.topHeightM),
+            ),
+            minimumHeights: base.map(() => mission.facadeParams!.bottomHeightM),
+            material: amber.withAlpha(0.2),
+            outline: true,
+            outlineColor: amber,
+          },
+        });
+      }
+    }
+
+    if (
+      (mission.type === 'mappingPrism' || mission.type === 'mappingCylinder') &&
+      mission.solidParams
+    ) {
+      const sp = mission.solidParams;
+      if (sp.shape === 'cylinder') {
+        this.missionDataSource.entities.add({
+          id: 'guide-orbit-cyl',
+          position: Cesium.Cartesian3.fromDegrees(
+            sp.center.lng,
+            sp.center.lat,
+            (sp.bottomHeightM + sp.topHeightM) / 2,
+          ),
+          cylinder: {
+            length: Math.max(4, sp.topHeightM - sp.bottomHeightM),
+            topRadius: sp.radiusM,
+            bottomRadius: sp.radiusM,
+            material: emerald.withAlpha(0.1),
+            outline: true,
+            outlineColor: emerald.withAlpha(0.75),
+          },
+        });
+      } else if (sp.footprint && sp.footprint.length >= 3) {
+        this.missionDataSource.entities.add({
+          id: 'guide-orbit-prism',
+          polygon: {
+            hierarchy: new Cesium.PolygonHierarchy(
+              sp.footprint.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0)),
+            ),
+            height: sp.bottomHeightM,
+            extrudedHeight: sp.topHeightM,
+            material: emerald.withAlpha(0.12),
+            outline: true,
+            outlineColor: emerald,
+          },
+        });
+      }
+    }
+
+    if (mission.type === 'surfaceInspect' && mission.surfaceInspectParams) {
+      for (const vol of mission.surfaceInspectParams.volumes) {
+        if (vol.footprint.length < 3) continue;
+        this.missionDataSource.entities.add({
+          id: `guide-inspect-${vol.id}`,
+          polygon: {
+            hierarchy: new Cesium.PolygonHierarchy(
+              vol.footprint.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0)),
+            ),
+            height: vol.baseHeightM,
+            extrudedHeight: vol.topHeightM,
+            material: amber.withAlpha(0.12),
+            outline: true,
+            outlineColor: amber,
+          },
+        });
+      }
+    }
+
+    if (mission.type === 'targetDetection' && mission.patrolParams) {
+      const pp = mission.patrolParams;
+      if (pp.mode === 'route' && pp.route.length >= 2) {
+        this.missionDataSource.entities.add({
+          id: 'guide-patrol-route',
+          polyline: {
+            positions: pp.route.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 2.5)),
+            width: 2.5,
+            material: new Cesium.PolylineDashMaterialProperty({ color: emerald, dashLength: 10 }),
+          },
+        });
+      } else if (pp.mode === 'area' && pp.polygon.length >= 3) {
+        this.missionDataSource.entities.add({
+          id: 'guide-patrol-area',
+          polygon: {
+            hierarchy: new Cesium.PolygonHierarchy(
+              pp.polygon.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 1.5)),
+            ),
+            height: 1.5,
+            material: emerald.withAlpha(0.12),
+            outline: true,
+            outlineColor: emerald,
+          },
+        });
+      }
+    }
+  }
+
+  renderDraftVertices(vertices: GeoPoint2D[], closed: boolean): void {
+    this.draftDataSource.entities.removeAll();
+    if (vertices.length === 0) return;
+
+    const pts = vertices.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 3));
+    const accent = Cesium.Color.fromCssColorString('#f59e0b');
+
+    vertices.forEach((p, idx) => {
+      this.draftDataSource.entities.add({
+        id: `draft-pt-${idx}`,
+        position: Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 3),
+        point: {
+          pixelSize: 10,
+          color: accent,
+          outlineColor: Cesium.Color.WHITE,
+          outlineWidth: 2,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+    });
+
+    if (pts.length >= 2) {
+      this.draftDataSource.entities.add({
+        id: 'draft-line',
+        polyline: {
+          positions: closed ? [...pts, pts[0]!] : pts,
+          width: 3,
+          material: accent,
+        },
+      });
+    }
+
+    if (closed && pts.length >= 3) {
+      this.draftDataSource.entities.add({
+        id: 'draft-poly',
+        polygon: {
+          hierarchy: new Cesium.PolygonHierarchy(pts),
+          height: 2,
+          material: accent.withAlpha(0.22),
+          outline: true,
+          outlineColor: accent,
+        },
+      });
+    }
+  }
+
+  renderNoFlyZones(nfzs: NoFlyZone[]): void {
+    this.nfzDataSource.entities.removeAll();
+    const danger = Cesium.Color.fromCssColorString('#ef4444');
+    for (const z of nfzs) {
+      if (z.polygon.length < 3) continue;
+      const ring = z.polygon.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0));
+      this.nfzDataSource.entities.add({
+        id: `nfz:${z.id}`,
+        name: z.name,
+        polygon: {
+          hierarchy: new Cesium.PolygonHierarchy(ring),
+          height: z.minAltM ?? 0,
+          extrudedHeight: z.maxAltM ?? 140,
+          material: danger.withAlpha(0.28),
+          outline: true,
+          outlineColor: danger.withAlpha(0.95),
+          outlineWidth: 2,
+        },
+      });
+
+      // Compute centroid label
+      const avgLng = z.polygon.reduce((s, p) => s + p.lng, 0) / z.polygon.length;
+      const avgLat = z.polygon.reduce((s, p) => s + p.lat, 0) / z.polygon.length;
+      this.nfzDataSource.entities.add({
+        id: `nfz-label:${z.id}`,
+        position: Cesium.Cartesian3.fromDegrees(avgLng, avgLat, (z.maxAltM ?? 140) + 4),
+        label: {
+          text: `NFZ · ${z.name}`,
+          font: '700 11px Inter, sans-serif',
+          fillColor: Cesium.Color.fromCssColorString('#fecaca'),
+          outlineColor: Cesium.Color.fromCssColorString('#7f1d1d'),
+          outlineWidth: 3,
+          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+    }
+  }
+
+  updateSimulatedDrone(pos: GeoPoint3D | null, headingDeg = 0): void {
+    if (!pos) {
+      if (this.droneEntity) {
+        this.simDataSource.entities.remove(this.droneEntity);
+        this.droneEntity = null;
+      }
+      return;
+    }
+    const car = Cesium.Cartesian3.fromDegrees(pos.lng, pos.lat, pos.alt);
+    if (!this.droneEntity) {
+      this.droneEntity = this.simDataSource.entities.add({
+        id: 'simulated-drone',
+        position: car,
+        billboard: {
+          image: createDroneSvgDataUrl('#38bdf8'),
+          width: 44,
+          height: 44,
+          rotation: Cesium.Math.toRadians(-headingDeg),
+          verticalOrigin: Cesium.VerticalOrigin.CENTER,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+    } else {
+      this.droneEntity.position = new Cesium.ConstantPositionProperty(car);
+      if (this.droneEntity.billboard) {
+        this.droneEntity.billboard.rotation = new Cesium.ConstantProperty(
+          Cesium.Math.toRadians(-headingDeg),
+        );
+      }
+    }
+  }
+
+  async load3DTileset(url: string, name?: string): Promise<LoadedAssetItem> {
+    const tileset = await Cesium.Cesium3DTileset.fromUrl(url);
+    this.viewer.scene.primitives.add(tileset);
+    const id = `tiles_${Date.now().toString(36)}`;
+    this.tilesets.set(id, tileset);
+    void this.viewer.zoomTo(tileset);
+    return {
+      id,
+      name: name?.trim() || url.split('/').slice(-2).join('/') || '3D Tileset',
+      kind: '3dtiles',
+      url,
+      visible: true,
+    };
+  }
+
+  loadLocalGltfFile(file: File, center: GeoPoint3D = DEMO_CAMPUS_CENTER): LoadedAssetItem {
+    const objectUrl = URL.createObjectURL(file);
+    const id = `gltf_${Date.now().toString(36)}`;
+    this.gltfObjectUrls.set(id, objectUrl);
+
+    const position = Cesium.Cartesian3.fromDegrees(center.lng, center.lat, center.alt);
+    const orientation = Cesium.Transforms.headingPitchRollQuaternion(
+      position,
+      new Cesium.HeadingPitchRoll(0, 0, 0),
+    );
+    this.gltfDataSource.entities.add({
+      id,
+      name: file.name,
+      position,
+      orientation,
+      model: {
+        uri: objectUrl,
+        minimumPixelSize: 64,
+        maximumScale: 2000,
+      },
+    });
+    this.flyToPoint({ lng: center.lng, lat: center.lat, alt: center.alt + 20 }, 160);
+    return {
+      id,
+      name: file.name,
+      kind: 'gltf',
+      url: objectUrl,
+      visible: true,
+    };
+  }
+
+  removeAsset(asset: LoadedAssetItem): void {
+    if (asset.kind === '3dtiles') {
+      const ts = this.tilesets.get(asset.id);
+      if (ts) {
+        this.viewer.scene.primitives.remove(ts);
+        this.tilesets.delete(asset.id);
+      }
+    } else {
+      this.gltfDataSource.entities.removeById(asset.id);
+      const url = this.gltfObjectUrls.get(asset.id);
+      if (url) {
+        URL.revokeObjectURL(url);
+        this.gltfObjectUrls.delete(asset.id);
+      }
+    }
+  }
+
+  private pickGeoPosition(windowPosition: Cesium.Cartesian2): GeoPoint3D | null {
+    const scene = this.viewer.scene;
+    let cartesian: Cesium.Cartesian3 | undefined;
+
+    // Try 3D geometry / building pickPosition first
+    if (scene.pickPositionSupported) {
+      const pickedObj = scene.pick(windowPosition);
+      if (pickedObj) {
+        const picked3d = scene.pickPosition(windowPosition);
+        if (picked3d && Cesium.defined(picked3d)) {
+          cartesian = picked3d;
+        }
+      }
+    }
+
+    // Fallback to WGS84 ellipsoid pick
+    if (!cartesian) {
+      cartesian = this.viewer.camera.pickEllipsoid(windowPosition, scene.globe.ellipsoid);
+    }
+    if (!cartesian) return null;
+
+    const carto = Cesium.Cartographic.fromCartesian(cartesian);
+    return {
+      lng: Number(Cesium.Math.toDegrees(carto.longitude).toFixed(7)),
+      lat: Number(Cesium.Math.toDegrees(carto.latitude).toFixed(7)),
+      alt: Math.max(0, Number(carto.height.toFixed(2))),
+    };
+  }
+
+  private bindInteractionHandlers(): void {
+    const handler = new Cesium.ScreenSpaceEventHandler(this.viewer.scene.canvas);
+    this.clickHandler = handler;
+
+    handler.setInputAction((movement: { position: Cesium.Cartesian2 }) => {
+      if (this.gizmo.isDragging()) return;
+
+      const picked = this.viewer.scene.pick(movement.position);
+      const pickedId =
+        picked && typeof picked === 'object' && 'id' in picked
+          ? ((picked as { id?: { id?: string } }).id?.id ?? '')
+          : '';
+
+      // Ignore clicks on ENU gizmo handles (handled by EnuGizmoController)
+      if (pickedId.startsWith('enu-handle:') || pickedId.startsWith('enu-shaft:')) {
+        return;
+      }
+
+      if (this.interactionTool === 'select' && pickedId.startsWith('waypoint:')) {
+        const idx = Number.parseInt(pickedId.split(':')[1] ?? '', 10);
+        if (Number.isFinite(idx)) {
+          this.callbacks.onSelectWaypoint(idx);
+          return;
+        }
+      }
+
+      if (this.interactionTool !== 'select') {
+        const geo = this.pickGeoPosition(movement.position);
+        if (geo) {
+          this.callbacks.onMapClick(geo);
+        }
+      }
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+
+    let lastMoveTime = 0;
+    handler.setInputAction((movement: { endPosition: Cesium.Cartesian2 }) => {
+      const now = performance.now();
+      if (now - lastMoveTime < 60) return;
+      lastMoveTime = now;
+      const geo = this.pickGeoPosition(movement.endPosition);
+      this.callbacks.onCursorMove(geo);
+    }, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
+  }
+
+  destroy(): void {
+    if (this.clickHandler) {
+      this.clickHandler.destroy();
+      this.clickHandler = null;
+    }
+    this.gizmo.destroy();
+    this.fovRenderer.destroy();
+    for (const url of this.gltfObjectUrls.values()) {
+      URL.revokeObjectURL(url);
+    }
+    this.gltfObjectUrls.clear();
+    if (!this.viewer.isDestroyed()) {
+      this.viewer.destroy();
+    }
+  }
+}

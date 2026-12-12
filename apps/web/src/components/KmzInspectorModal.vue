@@ -1,0 +1,299 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue';
+import { messages } from '../i18n';
+import {
+  exportCurrentKmz,
+  importKmzFile,
+  kmzBytes,
+  kmzModalOpen,
+  templateKml,
+  waylinesWpml,
+} from '../store/studioStore';
+import AppIcon from './AppIcon.vue';
+
+const activeTab = ref<'template' | 'waylines'>('template');
+const copied = ref(false);
+const fileInputRef = ref<HTMLInputElement | null>(null);
+const dropActive = ref(false);
+
+const activeXml = computed(() =>
+  activeTab.value === 'template' ? templateKml.value : waylinesWpml.value,
+);
+
+const sizeKb = computed(() => {
+  const bytes = kmzBytes.value?.byteLength ?? 0;
+  return `${(bytes / 1024).toFixed(2)} KB`;
+});
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+const highlightedXml = computed(() => {
+  const escaped = escapeHtml(activeXml.value || '<!-- Compiling WPML 1.0.6 XML... -->');
+  return escaped.replace(
+    /(&lt;\/?)([a-zA-Z0-9_:-]+)([^&]*?)(\/?&gt;)/g,
+    (_m, open: string, tag: string, attrs: string, close: string) => {
+      const styledAttrs = attrs.replace(
+        /([a-zA-Z0-9_:-]+)=("[^"]*")/g,
+        '<span class="xml-attr">$1</span>=<span class="xml-val">$2</span>',
+      );
+      return `<span class="xml-punct">${open}</span><span class="xml-tag">${tag}</span>${styledAttrs}<span class="xml-punct">${close}</span>`;
+    },
+  );
+});
+
+async function copyXml(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(activeXml.value);
+    copied.value = true;
+    window.setTimeout(() => {
+      copied.value = false;
+    }, 1500);
+  } catch {
+    // ignore clipboard restrictions
+  }
+}
+
+async function onFileSelected(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) {
+    await importKmzFile(file);
+  }
+  input.value = '';
+}
+
+async function onDropKmz(ev: DragEvent): Promise<void> {
+  dropActive.value = false;
+  const file = ev.dataTransfer?.files?.[0];
+  if (file) {
+    await importKmzFile(file);
+  }
+}
+</script>
+
+<template>
+  <div
+    v-if="kmzModalOpen"
+    class="modal-backdrop"
+    data-testid="kmz-inspector-modal"
+    @click.self="kmzModalOpen = false"
+  >
+    <div class="modal-card" role="dialog" aria-modal="true" :aria-label="messages.kmz.title">
+      <header class="modal-header">
+        <div>
+          <h2 class="modal-title">{{ messages.kmz.title }}</h2>
+          <p class="modal-sub">{{ messages.kmz.subtitle }}</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          data-testid="btn-close-kmz-modal"
+          @click="kmzModalOpen = false"
+        >
+          <AppIcon name="x" :size="16" />
+        </button>
+      </header>
+
+      <div class="modal-toolbar">
+        <div class="file-tabs">
+          <button
+            type="button"
+            class="file-tab mono"
+            :class="{ active: activeTab === 'template' }"
+            data-testid="kmz-tab-template"
+            @click="activeTab = 'template'"
+          >
+            {{ messages.kmz.tabTemplate }}
+          </button>
+          <button
+            type="button"
+            class="file-tab mono"
+            :class="{ active: activeTab === 'waylines' }"
+            data-testid="kmz-tab-waylines"
+            @click="activeTab = 'waylines'"
+          >
+            {{ messages.kmz.tabWaylines }}
+          </button>
+        </div>
+
+        <div class="toolbar-actions">
+          <span class="badge badge-info mono">{{ messages.kmz.sizeLabel }}: {{ sizeKb }}</span>
+          <button type="button" class="btn btn-sm" @click="copyXml">
+            <AppIcon :name="copied ? 'check' : 'copy'" :size="12" />
+            {{ copied ? messages.kmz.copied : messages.kmz.copyXml }}
+          </button>
+          <button type="button" class="btn btn-sm btn-primary" @click="exportCurrentKmz">
+            <AppIcon name="download" :size="12" />
+            {{ messages.kmz.exportBtn }}
+          </button>
+        </div>
+      </div>
+
+      <pre class="xml-viewer mono" data-testid="kmz-xml-content"><code v-html="highlightedXml" /></pre>
+
+      <div
+        class="import-dropzone"
+        :class="{ active: dropActive }"
+        @dragover.prevent="dropActive = true"
+        @dragleave.prevent="dropActive = false"
+        @drop.prevent="onDropKmz"
+        @click="fileInputRef?.click()"
+      >
+        <input
+          ref="fileInputRef"
+          type="file"
+          accept=".kmz"
+          class="sr-only"
+          @change="onFileSelected"
+        />
+        <AppIcon name="upload" :size="15" />
+        <span>{{ messages.kmz.importDrop }}</span>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--bg-backdrop);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 60;
+}
+
+.modal-card {
+  width: min(920px, 100%);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-modal);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.modal-sub {
+  margin: 2px 0 0 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.modal-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.file-tabs,
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.file-tab {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.file-tab.active {
+  border-color: var(--border-accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.xml-viewer {
+  flex: 1;
+  min-height: 220px;
+  max-height: 52vh;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  background: var(--bg-input);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.xml-viewer :deep(.xml-tag) {
+  color: var(--accent);
+}
+
+.xml-viewer :deep(.xml-attr) {
+  color: var(--warning);
+}
+
+.xml-viewer :deep(.xml-val) {
+  color: var(--success);
+}
+
+.xml-viewer :deep(.xml-punct) {
+  color: var(--text-muted);
+}
+
+.import-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 10px 14px 12px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.import-dropzone:hover,
+.import-dropzone.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+</style>

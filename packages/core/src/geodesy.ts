@@ -1,0 +1,616 @@
+import type { EnuPoint, GeoPoint2D, GeoPoint3D, HeightMode } from './types.js';
+
+export const WGS84_A = 6378137.0;
+export const WGS84_F = 1 / 298.257223563;
+export const WGS84_B = WGS84_A * (1 - WGS84_F);
+export const WGS84_E2 = 2 * WGS84_F - WGS84_F * WGS84_F;
+export const EARTH_MEAN_RADIUS_M = 6371008.8;
+
+const DEG_TO_RAD = Math.PI / 180;
+const RAD_TO_DEG = 180 / Math.PI;
+
+export function degToRad(deg: number): number {
+  return deg * DEG_TO_RAD;
+}
+
+export function radToDeg(rad: number): number {
+  return rad * RAD_TO_DEG;
+}
+
+export function normalizeHeadingDeg(deg: number): number {
+  const m = deg % 360;
+  return m < 0 ? m + 360 : m;
+}
+
+export function normalizeSignedAngleDeg(deg: number): number {
+  let a = ((deg + 180) % 360 + 360) % 360 - 180;
+  if (a === -180 && deg > 0) a = 180;
+  return a;
+}
+
+export interface EcefPoint {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export function wgs84ToEcef(pt: GeoPoint3D): EcefPoint {
+  const latRad = degToRad(pt.lat);
+  const lngRad = degToRad(pt.lng);
+  const sinLat = Math.sin(latRad);
+  const cosLat = Math.cos(latRad);
+  const sinLng = Math.sin(lngRad);
+  const cosLng = Math.cos(lngRad);
+  const N = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
+  return {
+    x: (N + pt.alt) * cosLat * cosLng,
+    y: (N + pt.alt) * cosLat * sinLng,
+    z: (N * (1 - WGS84_E2) + pt.alt) * sinLat,
+  };
+}
+
+export function ecefToWgs84(ecef: EcefPoint): GeoPoint3D {
+  const { x, y, z } = ecef;
+  const lng = Math.atan2(y, x);
+  const p = Math.hypot(x, y);
+  if (p < 1e-10) {
+    const lat = z >= 0 ? Math.PI / 2 : -Math.PI / 2;
+    return { lng: 0, lat: radToDeg(lat), alt: Math.abs(z) - WGS84_B };
+  }
+  let lat = Math.atan2(z, p * (1 - WGS84_E2));
+  let N = WGS84_A;
+  for (let i = 0; i < 8; i++) {
+    const sinLat = Math.sin(lat);
+    N = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
+    const nextLat = Math.atan2(z + WGS84_E2 * N * sinLat, p);
+    if (Math.abs(nextLat - lat) < 1e-13) {
+      lat = nextLat;
+      break;
+    }
+    lat = nextLat;
+  }
+  const cosLat = Math.cos(lat);
+  const alt =
+    Math.abs(cosLat) > 1e-10
+      ? p / cosLat - N
+      : Math.abs(z) / Math.abs(Math.sin(lat)) - N * (1 - WGS84_E2);
+  return {
+    lng: radToDeg(lng),
+    lat: radToDeg(lat),
+    alt,
+  };
+}
+
+export function wgs84ToEnu(pt: GeoPoint3D, origin: GeoPoint3D): EnuPoint {
+  const pEcef = wgs84ToEcef(pt);
+  const oEcef = wgs84ToEcef(origin);
+  const dx = pEcef.x - oEcef.x;
+  const dy = pEcef.y - oEcef.y;
+  const dz = pEcef.z - oEcef.z;
+
+  const latRad = degToRad(origin.lat);
+  const lngRad = degToRad(origin.lng);
+  const sinLat = Math.sin(latRad);
+  const cosLat = Math.cos(latRad);
+  const sinLng = Math.sin(lngRad);
+  const cosLng = Math.cos(lngRad);
+
+  return {
+    east: -sinLng * dx + cosLng * dy,
+    north: -sinLat * cosLng * dx - sinLat * sinLng * dy + cosLat * dz,
+    up: cosLat * cosLng * dx + cosLat * sinLng * dy + sinLat * dz,
+  };
+}
+
+export function enuToWgs84(enu: EnuPoint, origin: GeoPoint3D): GeoPoint3D {
+  const oEcef = wgs84ToEcef(origin);
+  const latRad = degToRad(origin.lat);
+  const lngRad = degToRad(origin.lng);
+  const sinLat = Math.sin(latRad);
+  const cosLat = Math.cos(latRad);
+  const sinLng = Math.sin(lngRad);
+  const cosLng = Math.cos(lngRad);
+
+  const dx =
+    -sinLng * enu.east -
+    sinLat * cosLng * enu.north +
+    cosLat * cosLng * enu.up;
+  const dy =
+    cosLng * enu.east -
+    sinLat * sinLng * enu.north +
+    cosLat * sinLng * enu.up;
+  const dz = cosLat * enu.north + sinLat * enu.up;
+
+  return ecefToWgs84({
+    x: oEcef.x + dx,
+    y: oEcef.y + dy,
+    z: oEcef.z + dz,
+  });
+}
+
+export function haversineDistanceM(a: GeoPoint2D, b: GeoPoint2D): number {
+  const dLat = degToRad(b.lat - a.lat);
+  const dLng = degToRad(b.lng - a.lng);
+  const lat1 = degToRad(a.lat);
+  const lat2 = degToRad(b.lat);
+  const sinDLat = Math.sin(dLat / 2);
+  const sinDLng = Math.sin(dLng / 2);
+  const h =
+    sinDLat * sinDLat + Math.cos(lat1) * Math.cos(lat2) * sinDLng * sinDLng;
+  return 2 * EARTH_MEAN_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/**
+ * Vincenty inverse formula on WGS84 ellipsoid with Haversine fallback for
+ * nearly antipodal or coincident coordinates.
+ */
+export function vincentyDistanceM(a: GeoPoint2D, b: GeoPoint2D): number {
+  if (Math.abs(a.lat - b.lat) < 1e-12 && Math.abs(a.lng - b.lng) < 1e-12) {
+    return 0;
+  }
+  const phi1 = degToRad(a.lat);
+  const phi2 = degToRad(b.lat);
+  const L = degToRad(b.lng - a.lng);
+  const U1 = Math.atan((1 - WGS84_F) * Math.tan(phi1));
+  const U2 = Math.atan((1 - WGS84_F) * Math.tan(phi2));
+  const sinU1 = Math.sin(U1);
+  const cosU1 = Math.cos(U1);
+  const sinU2 = Math.sin(U2);
+  const cosU2 = Math.cos(U2);
+
+  let lambda = L;
+  let sinSigma = 0;
+  let cosSigma = 0;
+  let sigma = 0;
+  let cosSqAlpha = 0;
+  let cos2SigmaM = 0;
+  let converged = false;
+
+  for (let i = 0; i < 60; i++) {
+    const sinLambda = Math.sin(lambda);
+    const cosLambda = Math.cos(lambda);
+    const t1 = cosU2 * sinLambda;
+    const t2 = cosU1 * sinU2 - sinU1 * cosU2 * cosLambda;
+    sinSigma = Math.hypot(t1, t2);
+    if (sinSigma === 0) return 0;
+    cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda;
+    sigma = Math.atan2(sinSigma, cosSigma);
+    const sinAlpha = (cosU1 * cosU2 * sinLambda) / sinSigma;
+    cosSqAlpha = 1 - sinAlpha * sinAlpha;
+    cos2SigmaM =
+      cosSqAlpha !== 0 ? cosSigma - (2 * sinU1 * sinU2) / cosSqAlpha : 0;
+    const C =
+      (WGS84_F / 16) * cosSqAlpha * (4 + WGS84_F * (4 - 3 * cosSqAlpha));
+    const nextLambda =
+      L +
+      (1 - C) *
+        WGS84_F *
+        sinAlpha *
+        (sigma +
+          C *
+            sinSigma *
+            (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)));
+    if (Math.abs(nextLambda - lambda) < 1e-12) {
+      lambda = nextLambda;
+      converged = true;
+      break;
+    }
+    lambda = nextLambda;
+  }
+
+  if (!converged) {
+    return haversineDistanceM(a, b);
+  }
+
+  const uSq =
+    (cosSqAlpha * (WGS84_A * WGS84_A - WGS84_B * WGS84_B)) /
+    (WGS84_B * WGS84_B);
+  const A =
+    1 +
+    (uSq / 16384) * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
+  const B = (uSq / 1024) * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
+  const deltaSigma =
+    B *
+    sinSigma *
+    (cos2SigmaM +
+      (B / 4) *
+        (cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM) -
+          (B / 6) *
+            cos2SigmaM *
+            (-3 + 4 * sinSigma * sinSigma) *
+            (-3 + 4 * cos2SigmaM * cos2SigmaM)));
+  return WGS84_B * A * (sigma - deltaSigma);
+}
+
+/** Forward azimuth bearing in degrees [0, 360), clockwise from true North. */
+export function bearingDeg(a: GeoPoint2D, b: GeoPoint2D): number {
+  const lat1 = degToRad(a.lat);
+  const lat2 = degToRad(b.lat);
+  const dLng = degToRad(b.lng - a.lng);
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  return normalizeHeadingDeg(radToDeg(Math.atan2(y, x)));
+}
+
+/** Destination point given start, distance in meters, and bearing in degrees. */
+export function destinationPoint(
+  origin: GeoPoint2D,
+  distanceM: number,
+  bearingDegVal: number,
+): GeoPoint2D {
+  const angularDist = distanceM / EARTH_MEAN_RADIUS_M;
+  const brng = degToRad(bearingDegVal);
+  const lat1 = degToRad(origin.lat);
+  const lng1 = degToRad(origin.lng);
+
+  const sinLat2 =
+    Math.sin(lat1) * Math.cos(angularDist) +
+    Math.cos(lat1) * Math.sin(angularDist) * Math.cos(brng);
+  const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
+  const lng2 =
+    lng1 +
+    Math.atan2(
+      Math.sin(brng) * Math.sin(angularDist) * Math.cos(lat1),
+      Math.cos(angularDist) - Math.sin(lat1) * Math.sin(lat2),
+    );
+  return {
+    lng: ((radToDeg(lng2) + 540) % 360) - 180,
+    lat: radToDeg(lat2),
+  };
+}
+
+export interface Point2D {
+  east: number;
+  north: number;
+}
+
+export function polygonSignedAreaEnu(ring: Point2D[]): number {
+  if (ring.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    sum += a.east * b.north - b.east * a.north;
+  }
+  return sum / 2;
+}
+
+export function polygonCentroid(polygon: GeoPoint2D[]): GeoPoint2D {
+  if (polygon.length === 0) return { lng: 0, lat: 0 };
+  if (polygon.length < 3) {
+    const sum = polygon.reduce(
+      (acc, p) => ({ lng: acc.lng + p.lng, lat: acc.lat + p.lat }),
+      { lng: 0, lat: 0 },
+    );
+    return { lng: sum.lng / polygon.length, lat: sum.lat / polygon.length };
+  }
+  const ref: GeoPoint3D = { lng: polygon[0].lng, lat: polygon[0].lat, alt: 0 };
+  const enu = polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, ref));
+  let area2 = 0;
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < enu.length; i++) {
+    const a = enu[i];
+    const b = enu[(i + 1) % enu.length];
+    const cross = a.east * b.north - b.east * a.north;
+    area2 += cross;
+    cx += (a.east + b.east) * cross;
+    cy += (a.north + b.north) * cross;
+  }
+  if (Math.abs(area2) < 1e-9) {
+    const avgE = enu.reduce((s, p) => s + p.east, 0) / enu.length;
+    const avgN = enu.reduce((s, p) => s + p.north, 0) / enu.length;
+    const geo = enuToWgs84({ east: avgE, north: avgN, up: 0 }, ref);
+    return { lng: geo.lng, lat: geo.lat };
+  }
+  const geo = enuToWgs84(
+    { east: cx / (3 * area2), north: cy / (3 * area2), up: 0 },
+    ref,
+  );
+  return { lng: geo.lng, lat: geo.lat };
+}
+
+export function polygonAreaSqm(polygon: GeoPoint2D[]): number {
+  if (polygon.length < 3) return 0;
+  const center = polygonCentroid(polygon);
+  const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
+  const enu = polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+  return Math.abs(polygonSignedAreaEnu(enu));
+}
+
+export function isClockwise(polygon: GeoPoint2D[]): boolean {
+  if (polygon.length < 3) return false;
+  const center = polygonCentroid(polygon);
+  const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
+  const enu = polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+  return polygonSignedAreaEnu(enu) < 0;
+}
+
+export function ensureCounterClockwise(polygon: GeoPoint2D[]): GeoPoint2D[] {
+  return isClockwise(polygon) ? [...polygon].reverse() : [...polygon];
+}
+
+export function pointInPolygon(pt: GeoPoint2D, polygon: GeoPoint2D[]): boolean {
+  if (polygon.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].lng;
+    const yi = polygon[i].lat;
+    const xj = polygon[j].lng;
+    const yj = polygon[j].lat;
+    const intersects =
+      yi > pt.lat !== yj > pt.lat &&
+      pt.lng < ((xj - xi) * (pt.lat - yi)) / (yj - yi + 1e-18) + xi;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function orient2d(a: GeoPoint2D, b: GeoPoint2D, c: GeoPoint2D): number {
+  return (b.lng - a.lng) * (c.lat - a.lat) - (b.lat - a.lat) * (c.lng - a.lng);
+}
+
+function onSegment(a: GeoPoint2D, b: GeoPoint2D, p: GeoPoint2D): boolean {
+  return (
+    p.lng <= Math.max(a.lng, b.lng) + 1e-12 &&
+    p.lng + 1e-12 >= Math.min(a.lng, b.lng) &&
+    p.lat <= Math.max(a.lat, b.lat) + 1e-12 &&
+    p.lat + 1e-12 >= Math.min(a.lat, b.lat)
+  );
+}
+
+export function segmentsIntersect(
+  a1: GeoPoint2D,
+  a2: GeoPoint2D,
+  b1: GeoPoint2D,
+  b2: GeoPoint2D,
+): boolean {
+  const o1 = orient2d(a1, a2, b1);
+  const o2 = orient2d(a1, a2, b2);
+  const o3 = orient2d(b1, b2, a1);
+  const o4 = orient2d(b1, b2, a2);
+
+  if (o1 * o2 < 0 && o3 * o4 < 0) return true;
+  if (Math.abs(o1) < 1e-14 && onSegment(a1, a2, b1)) return true;
+  if (Math.abs(o2) < 1e-14 && onSegment(a1, a2, b2)) return true;
+  if (Math.abs(o3) < 1e-14 && onSegment(b1, b2, a1)) return true;
+  if (Math.abs(o4) < 1e-14 && onSegment(b1, b2, a2)) return true;
+  return false;
+}
+
+export function segmentIntersectsPolygon(
+  a: GeoPoint2D,
+  b: GeoPoint2D,
+  polygon: GeoPoint2D[],
+): boolean {
+  if (polygon.length < 3) return false;
+  if (pointInPolygon(a, polygon) || pointInPolygon(b, polygon)) return true;
+  const mid: GeoPoint2D = { lng: (a.lng + b.lng) / 2, lat: (a.lat + b.lat) / 2 };
+  if (pointInPolygon(mid, polygon)) return true;
+  for (let i = 0; i < polygon.length; i++) {
+    const p1 = polygon[i];
+    const p2 = polygon[(i + 1) % polygon.length];
+    if (segmentsIntersect(a, b, p1, p2)) return true;
+  }
+  return false;
+}
+
+/**
+ * Offsets a simple 2D ENU polygon outward (offsetM > 0) or inward (offsetM < 0).
+ * Uses outward edge normals with clamped miter intersections to prevent spikes.
+ */
+export function bufferPolygonEnu(
+  polygon: Point2D[],
+  offsetM: number,
+): Point2D[] {
+  if (polygon.length < 3 || Math.abs(offsetM) < 1e-6) {
+    return polygon.map((p) => ({ ...p }));
+  }
+  const signedArea = polygonSignedAreaEnu(polygon);
+  const ccw = signedArea >= 0 ? polygon : [...polygon].reverse();
+  const n = ccw.length;
+
+  // For CCW polygon, outward unit normal of edge (p_i -> p_{i+1}) is (dy, -dx) / len
+  const edgeNormals: Point2D[] = [];
+  for (let i = 0; i < n; i++) {
+    const a = ccw[i];
+    const b = ccw[(i + 1) % n];
+    const dx = b.east - a.east;
+    const dy = b.north - a.north;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-9) {
+      edgeNormals.push({ east: 0, north: 0 });
+    } else {
+      edgeNormals.push({ east: dy / len, north: -dx / len });
+    }
+  }
+
+  const out: Point2D[] = [];
+  const miterLimit = 3.0;
+  for (let i = 0; i < n; i++) {
+    const nPrev = edgeNormals[(i - 1 + n) % n];
+    const nCurr = edgeNormals[i];
+    const bx = nPrev.east + nCurr.east;
+    const by = nPrev.north + nCurr.north;
+    const bLen = Math.hypot(bx, by);
+    if (bLen < 1e-6) {
+      out.push({
+        east: ccw[i].east + nCurr.east * offsetM,
+        north: ccw[i].north + nCurr.north * offsetM,
+      });
+    } else {
+      const ux = bx / bLen;
+      const uy = by / bLen;
+      const cosHalf = ux * nCurr.east + uy * nCurr.north;
+      const scale =
+        Math.abs(cosHalf) > 1 / miterLimit
+          ? Math.min(miterLimit, 1 / Math.max(1e-6, cosHalf))
+          : miterLimit;
+      out.push({
+        east: ccw[i].east + ux * offsetM * scale,
+        north: ccw[i].north + uy * offsetM * scale,
+      });
+    }
+  }
+
+  // Guard against degenerate inverted inset
+  if (offsetM < 0 && polygonSignedAreaEnu(out) <= 0) {
+    return polygon.map((p) => ({ ...p }));
+  }
+
+  return signedArea >= 0 ? out : out.reverse();
+}
+
+export function bufferPolygonGeo(
+  polygon: GeoPoint2D[],
+  offsetM: number,
+): GeoPoint2D[] {
+  if (polygon.length < 3 || Math.abs(offsetM) < 1e-6) {
+    return polygon.map((p) => ({ ...p }));
+  }
+  const center = polygonCentroid(polygon);
+  const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
+  const enu = polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+  const buffered = bufferPolygonEnu(enu, offsetM);
+  return buffered.map((p) => {
+    const geo = enuToWgs84({ east: p.east, north: p.north, up: 0 }, origin);
+    return { lng: geo.lng, lat: geo.lat };
+  });
+}
+
+/**
+ * Clean-room coarse global EGM96 geoid undulation table (N = H_WGS84 - H_EGM96, meters)
+ * derived from public-domain NGA/NASA EGM96 geopotential reference values on a
+ * 30-degree latitude x 30-degree longitude grid (lat: +90 down to -90, lng: -180 to +150).
+ * Interpolated smoothly with bilinear interpolation and periodic longitude wrapping.
+ */
+const EGM96_COARSE_GRID: readonly (readonly number[])[] = [
+  // lat = +90
+  [13.6, 13.6, 13.6, 13.6, 13.6, 13.6, 13.6, 13.6, 13.6, 13.6, 13.6, 13.6],
+  // lat = +60 (lng: -180, -150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150)
+  [12.0, 14.5, -22.0, -48.0, -16.0, 52.0, 48.0, 18.0, -11.0, -34.0, -16.0, 21.0],
+  // lat = +30
+  [-18.0, -15.0, -35.0, -29.0, -44.0, 29.0, 34.0, 15.0, -42.0, -38.0, 10.0, 28.0],
+  // lat = 0
+  [15.0, -5.0, -15.0, 12.0, -16.0, 12.0, 16.0, -14.0, -64.0, -78.0, 56.0, 72.0],
+  // lat = -30
+  [18.0, 2.0, -10.0, 10.0, 6.0, -6.0, 22.0, 28.0, 10.0, -22.0, -18.0, 26.0],
+  // lat = -60
+  [-12.0, -24.0, -18.0, -8.0, 14.0, 12.0, 16.0, 22.0, 36.0, 12.0, -18.0, -28.0],
+  // lat = -90
+  [-29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5],
+];
+
+/**
+ * Returns the EGM96 geoid undulation N(lat, lng) in meters, where:
+ *   H_WGS84 (ellipsoidal) = H_EGM96 (orthometric) + N
+ * Pure zero-dependency clean-room interpolation of public NGA EGM96 global field.
+ */
+export function getEgm96UndulationM(lat: number, lng: number): number {
+  const clampedLat = Math.max(-90, Math.min(90, lat));
+  const wrappedLng = ((((lng + 180) % 360) + 360) % 360) - 180;
+
+  const latStep = 30;
+  const lngStep = 30;
+  const rowFloat = (90 - clampedLat) / latStep;
+  const colFloat = (wrappedLng + 180) / lngStep;
+
+  const r0 = Math.min(EGM96_COARSE_GRID.length - 2, Math.max(0, Math.floor(rowFloat)));
+  const r1 = r0 + 1;
+  const dr = rowFloat - r0;
+
+  const numCols = EGM96_COARSE_GRID[0].length;
+  const c0 = ((Math.floor(colFloat) % numCols) + numCols) % numCols;
+  const c1 = (c0 + 1) % numCols;
+  const dc = colFloat - Math.floor(colFloat);
+
+  const v00 = EGM96_COARSE_GRID[r0][c0];
+  const v01 = EGM96_COARSE_GRID[r0][c1];
+  const v10 = EGM96_COARSE_GRID[r1][c0];
+  const v11 = EGM96_COARSE_GRID[r1][c1];
+
+  const top = v00 * (1 - dc) + v01 * dc;
+  const bottom = v10 * (1 - dc) + v11 * dc;
+  return top * (1 - dr) + bottom * dr;
+}
+
+export interface AltitudeContext {
+  lat: number;
+  lng: number;
+  /** Reference takeoff point elevation in EGM96 orthometric meters */
+  takeoffEgm96AltM: number;
+  /** Local terrain elevation in EGM96 orthometric meters (falls back to takeoffEgm96AltM) */
+  groundEgm96AltM?: number;
+}
+
+export interface ResolvedAltitudes {
+  relativeAltM: number;
+  egm96AltM: number;
+  wgs84AltM: number;
+  aglAltM: number;
+  geoidUndulationM: number;
+}
+
+/**
+ * Resolves an altitude value from any of the 5 OpenWayline/WPML height modes
+ * into all vertical datums simultaneously.
+ */
+export function resolveAltitude(
+  altitudeM: number,
+  fromMode: HeightMode,
+  ctx: AltitudeContext,
+): ResolvedAltitudes {
+  const N = getEgm96UndulationM(ctx.lat, ctx.lng);
+  const groundEgm96 = ctx.groundEgm96AltM ?? ctx.takeoffEgm96AltM;
+
+  let egm96AltM: number;
+  switch (fromMode) {
+    case 'relativeToStartPoint':
+      egm96AltM = ctx.takeoffEgm96AltM + altitudeM;
+      break;
+    case 'EGM96':
+      egm96AltM = altitudeM;
+      break;
+    case 'WGS84':
+      egm96AltM = altitudeM - N;
+      break;
+    case 'aboveGroundLevel':
+    case 'realTimeFollowSurface':
+      egm96AltM = groundEgm96 + altitudeM;
+      break;
+  }
+
+  return {
+    egm96AltM,
+    wgs84AltM: egm96AltM + N,
+    relativeAltM: egm96AltM - ctx.takeoffEgm96AltM,
+    aglAltM: egm96AltM - groundEgm96,
+    geoidUndulationM: N,
+  };
+}
+
+/**
+ * Converts an altitude value between any two of the 5 vertical datum modes.
+ */
+export function convertAltitude(
+  altitudeM: number,
+  fromMode: HeightMode,
+  toMode: HeightMode,
+  ctx: AltitudeContext,
+): number {
+  if (fromMode === toMode) return altitudeM;
+  const resolved = resolveAltitude(altitudeM, fromMode, ctx);
+  switch (toMode) {
+    case 'relativeToStartPoint':
+      return resolved.relativeAltM;
+    case 'EGM96':
+      return resolved.egm96AltM;
+    case 'WGS84':
+      return resolved.wgs84AltM;
+    case 'aboveGroundLevel':
+    case 'realTimeFollowSurface':
+      return resolved.aglAltM;
+  }
+}

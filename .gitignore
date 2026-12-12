@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Local runtime data
+.openwayline-data/
+*.kmz
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Logs & coverage
+*.log
+npm-debug.log*
+coverage/
+.vitest/

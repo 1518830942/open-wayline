@@ -1,0 +1,413 @@
+/**
+ * @open-wayline/server — Zero-External-DB Lightweight Mission & KMZ Validation HTTP Server
+ *
+ * Implements the OpenAPI 3.1 contract in `apps/server/openapi.yaml` using Node's
+ * built-in `node:http` module and `@open-wayline/core`.
+ */
+
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  compileMissionToKmz,
+  parseKmzToMission,
+  validateMissionSafety,
+  type NoFlyZone,
+  type SafetyValidatorOptions,
+} from '@open-wayline/core';
+import {
+  DEFAULT_MAX_BODY_BYTES,
+  HttpError,
+  applyCorsHeaders,
+  readJsonBody,
+  readKmzUpload,
+  sanitizeDownloadFilename,
+  sendError,
+  sendJson,
+} from './http-utils.js';
+import { FileStorageAdapter, type StorageAdapter } from './storage.js';
+import {
+  extractOptionalSafetyOptions,
+  isValidModelAssetType,
+  normalizeSafeId,
+  validateMissionPayload,
+  validateModelAssetPayload,
+  validateNoFlyZonePayload,
+} from './validators.js';
+
+export const SERVER_VERSION = '0.1.0';
+
+export interface OpenWaylineServerOptions {
+  /** Custom StorageAdapter (defaults to FileStorageAdapter under `.openwayline-data/`) */
+  storage?: StorageAdapter;
+  /** Data directory when using the default FileStorageAdapter */
+  dataDir?: string;
+  /** CORS Access-Control-Allow-Origin policy (default: "*") */
+  corsOrigin?: string;
+  /** Maximum upload payload size in bytes (default: 50 MiB) */
+  maxBodyBytes?: number;
+}
+
+export interface OpenWaylineServerHandle {
+  readonly server: Server;
+  readonly storage: StorageAdapter;
+  listen(port?: number, host?: string): Promise<{ port: number; host: string; url: string }>;
+  close(): Promise<void>;
+}
+
+const OPENAPI_PATH = resolve(fileURLToPath(new URL('..', import.meta.url)), 'openapi.yaml');
+
+function matchPath(
+  pathname: string,
+  pattern: RegExp,
+): RegExpMatchArray | null {
+  return pathname.match(pattern);
+}
+
+function decodePathParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, 'INVALID_PATH_PARAM', 'Malformed percent-encoding in resource ID.');
+  }
+}
+
+export function createOpenWaylineServer(
+  options: OpenWaylineServerOptions = {},
+): OpenWaylineServerHandle {
+  const storage = options.storage ?? new FileStorageAdapter(options.dataDir);
+  const corsOrigin = options.corsOrigin ?? '*';
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+
+  let cachedOpenApiYaml: string | null = null;
+
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    applyCorsHeaders(req, res, corsOrigin);
+
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+    // ---- Health & OpenAPI ----
+
+    if (method === 'GET' && pathname === '/api/health') {
+      sendJson(res, 200, {
+        status: 'ok',
+        service: 'open-wayline-server',
+        version: SERVER_VERSION,
+        storage: storage.kind,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/openapi.yaml') {
+      if (!cachedOpenApiYaml) {
+        cachedOpenApiYaml = await readFile(OPENAPI_PATH, 'utf8');
+      }
+      const buf = Buffer.from(cachedOpenApiYaml, 'utf8');
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/yaml; charset=utf-8');
+      res.setHeader('Content-Length', String(buf.byteLength));
+      res.end(buf);
+      return;
+    }
+
+    // ---- Missions CRUD ----
+
+    if (pathname === '/api/missions') {
+      if (method === 'GET') {
+        const items = await storage.listMissions();
+        sendJson(res, 200, { items, total: items.length });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const record = validateMissionPayload(body);
+        const saved = await storage.saveMission(record);
+        sendJson(res, 201, saved);
+        return;
+      }
+    }
+
+    const missionKmzMatch = matchPath(pathname, /^\/api\/missions\/([^/]+)\/kmz$/);
+    if (missionKmzMatch && method === 'GET') {
+      const id = normalizeSafeId(decodePathParam(missionKmzMatch[1]!));
+      const mission = await storage.getMission(id);
+      if (!mission) {
+        throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
+      }
+
+      const includeNfz = url.searchParams.get('includeNfz') !== 'false';
+      const storedNfzs = includeNfz ? await storage.listNoFlyZones() : [];
+      const mergedNfzs: NoFlyZone[] = [
+        ...(mission.noFlyZones ?? []),
+        ...storedNfzs.filter((s) => !(mission.noFlyZones ?? []).some((m) => m.id === s.id)),
+      ];
+
+      const compiled = compileMissionToKmz(mission, {
+        noFlyZones: mergedNfzs.length > 0 ? mergedNfzs : undefined,
+      });
+
+      const fileName = sanitizeDownloadFilename(mission.name, mission.id);
+      const kmzBuffer = Buffer.from(
+        compiled.kmzBytes.buffer,
+        compiled.kmzBytes.byteOffset,
+        compiled.kmzBytes.byteLength,
+      );
+
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/vnd.google-earth.kmz');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Content-Length', String(kmzBuffer.byteLength));
+      res.setHeader('X-OpenWayline-Waypoints', String(compiled.compiled.waypoints.length));
+      res.setHeader('X-OpenWayline-Safety-Passed', String(compiled.safety.passed));
+      res.end(kmzBuffer);
+      return;
+    }
+
+    const missionByIdMatch = matchPath(pathname, /^\/api\/missions\/([^/]+)$/);
+    if (missionByIdMatch) {
+      const id = normalizeSafeId(decodePathParam(missionByIdMatch[1]!));
+
+      if (method === 'GET') {
+        const mission = await storage.getMission(id);
+        if (!mission) {
+          throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
+        }
+        sendJson(res, 200, mission);
+        return;
+      }
+
+      if (method === 'PUT') {
+        const existing = await storage.getMission(id);
+        if (!existing) {
+          throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
+        }
+        const body = await readJsonBody(req);
+        const updated = validateMissionPayload(body, {
+          forcedId: id,
+          existingCreatedAt: existing.createdAt,
+        });
+        const saved = await storage.saveMission(updated);
+        sendJson(res, 200, saved);
+        return;
+      }
+
+      if (method === 'DELETE') {
+        const deleted = await storage.deleteMission(id);
+        if (!deleted) {
+          throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
+        }
+        sendJson(res, 200, { deleted: true, id });
+        return;
+      }
+    }
+
+    // ---- Stateless KMZ Validation & Parsing ----
+
+    if (pathname === '/api/kmz/validate' && method === 'POST') {
+      const { kmzBytes, extraJson } = await readKmzUpload(req, maxBodyBytes);
+      const { noFlyZones: requestNfzs, safetyLimits } = extractOptionalSafetyOptions(extraJson);
+
+      let parsed;
+      try {
+        parsed = parseKmzToMission(kmzBytes);
+      } catch (err) {
+        throw new HttpError(
+          400,
+          'INVALID_KMZ',
+          `Failed to parse KMZ archive: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      const useStoredNfz = url.searchParams.get('useStoredNfz') === 'true';
+      const storedNfzs = useStoredNfz ? await storage.listNoFlyZones() : [];
+      const mergedNfzs: NoFlyZone[] = [
+        ...(parsed.mission.noFlyZones ?? []),
+        ...(requestNfzs ?? []),
+        ...storedNfzs,
+      ];
+
+      const validatorOptions: SafetyValidatorOptions = {
+        ...safetyLimits,
+        ...(mergedNfzs.length > 0 ? { noFlyZones: mergedNfzs } : {}),
+      };
+
+      const safety =
+        mergedNfzs.length > 0 || safetyLimits
+          ? validateMissionSafety(
+              parsed.mission,
+              parsed.compiled.waypoints,
+              parsed.compiled.stats,
+              validatorOptions,
+            )
+          : parsed.compiled.safety;
+
+      sendJson(res, 200, {
+        valid: safety.passed,
+        safety,
+        issues: safety.issues,
+        stats: parsed.compiled.stats,
+        summary: {
+          id: parsed.mission.id,
+          name: parsed.mission.name,
+          type: parsed.mission.type,
+          wpmlTemplateType: parsed.compiled.wpmlTemplateType,
+          droneId: parsed.mission.droneId,
+          droneName: parsed.compiled.drone.name,
+          heightMode: parsed.mission.config.heightMode,
+          waypointCount: parsed.compiled.stats.waypointCount,
+          photoCount: parsed.compiled.stats.photoCount,
+          totalDistanceM: parsed.compiled.stats.totalDistanceM,
+          estimatedDurationSec: parsed.compiled.stats.estimatedDurationSec,
+        },
+        warnings: parsed.warnings,
+      });
+      return;
+    }
+
+    if (pathname === '/api/kmz/parse' && method === 'POST') {
+      const { kmzBytes } = await readKmzUpload(req, maxBodyBytes);
+
+      let parsed;
+      try {
+        parsed = parseKmzToMission(kmzBytes);
+      } catch (err) {
+        throw new HttpError(
+          400,
+          'INVALID_KMZ',
+          `Failed to parse KMZ archive: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      sendJson(res, 200, {
+        mission: parsed.mission,
+        compiled: parsed.compiled,
+        stats: parsed.compiled.stats,
+        safety: parsed.compiled.safety,
+        templateKml: parsed.templateKml,
+        waylinesWpml: parsed.waylinesWpml,
+        warnings: parsed.warnings,
+      });
+      return;
+    }
+
+    // ---- No-Fly Zones ----
+
+    if (pathname === '/api/nfz') {
+      if (method === 'GET') {
+        const items = await storage.listNoFlyZones();
+        sendJson(res, 200, { items, total: items.length });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const record = validateNoFlyZonePayload(body);
+        const saved = await storage.saveNoFlyZone(record);
+        sendJson(res, 201, saved);
+        return;
+      }
+    }
+
+    const nfzByIdMatch = matchPath(pathname, /^\/api\/nfz\/([^/]+)$/);
+    if (nfzByIdMatch && method === 'DELETE') {
+      const id = normalizeSafeId(decodePathParam(nfzByIdMatch[1]!));
+      const deleted = await storage.deleteNoFlyZone(id);
+      if (!deleted) {
+        throw new HttpError(404, 'NFZ_NOT_FOUND', `No-Fly Zone "${id}" was not found.`);
+      }
+      sendJson(res, 200, { deleted: true, id });
+      return;
+    }
+
+    // ---- 3D Models / DEM Catalog ----
+
+    if (pathname === '/api/models') {
+      if (method === 'GET') {
+        const assetTypeParam = url.searchParams.get('assetType');
+        if (assetTypeParam && !isValidModelAssetType(assetTypeParam)) {
+          throw new HttpError(
+            400,
+            'INVALID_ASSET_TYPE',
+            `Invalid assetType filter "${assetTypeParam}".`,
+          );
+        }
+        const items = await storage.listModels(
+          assetTypeParam ? (assetTypeParam as Parameters<typeof storage.listModels>[0]) : undefined,
+        );
+        sendJson(res, 200, { items, total: items.length });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const record = validateModelAssetPayload(body);
+        const saved = await storage.saveModel(record);
+        sendJson(res, 201, saved);
+        return;
+      }
+    }
+
+    const modelByIdMatch = matchPath(pathname, /^\/api\/models\/([^/]+)$/);
+    if (modelByIdMatch && method === 'DELETE') {
+      const id = normalizeSafeId(decodePathParam(modelByIdMatch[1]!));
+      const deleted = await storage.deleteModel(id);
+      if (!deleted) {
+        throw new HttpError(404, 'MODEL_NOT_FOUND', `Model asset "${id}" was not found.`);
+      }
+      sendJson(res, 200, { deleted: true, id });
+      return;
+    }
+
+    throw new HttpError(404, 'NOT_FOUND', `Route not found: ${method} ${pathname}`);
+  };
+
+  const server = createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      if (!res.writableEnded) {
+        sendError(res, err);
+      }
+    });
+  });
+
+  return {
+    server,
+    storage,
+    listen(port = 3100, host = '127.0.0.1') {
+      return new Promise((resolveListen, rejectListen) => {
+        const onError = (err: Error) => {
+          server.off('error', onError);
+          rejectListen(err);
+        };
+        server.once('error', onError);
+        server.listen(port, host, () => {
+          server.off('error', onError);
+          const addr = server.address();
+          const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+          const actualHost = typeof addr === 'object' && addr ? addr.address : host;
+          const displayHost = actualHost === '::' || actualHost === '0.0.0.0' ? 'localhost' : actualHost;
+          resolveListen({
+            port: actualPort,
+            host: actualHost,
+            url: `http://${displayHost}:${actualPort}`,
+          });
+        });
+      });
+    },
+    close() {
+      return new Promise((resolveClose, rejectClose) => {
+        server.close((err) => {
+          if (err) rejectClose(err);
+          else resolveClose();
+        });
+      });
+    },
+  };
+}

@@ -1,0 +1,30 @@
+{
+  "name": "@open-wayline/web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clean-room open-source 3D drone wayline editor web application built with Vue 3, TypeScript, and CesiumJS",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --port 4173",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@open-wayline/core": "0.1.0",
+    "@open-wayline/sdk": "0.1.0",
+    "@open-wayline/worker": "0.1.0",
+    "cesium": "^1.125.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7",
+    "vite-plugin-static-copy": "^2.3.0",
+    "vitest": "^3.0.5",
+    "vue-tsc": "^2.2.0"
+  }
+}

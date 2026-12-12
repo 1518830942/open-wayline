@@ -1,0 +1,39 @@
+{
+  "name": "@open-wayline/sdk",
+  "version": "0.1.0",
+  "description": "Embeddable ESM & UMD SDK for integrating the OpenWayline 3D drone wayline editor via origin-verified iframe postMessage bridge",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/open-wayline-sdk.umd.js",
+  "module": "./dist/open-wayline-sdk.es.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/open-wayline-sdk.es.js",
+      "require": "./dist/open-wayline-sdk.umd.js"
+    },
+    "./protocol": {
+      "types": "./dist/esm/protocol.d.ts",
+      "import": "./dist/esm/protocol.js"
+    },
+    "./child-bridge": {
+      "types": "./dist/esm/child-bridge.d.ts",
+      "import": "./dist/esm/child-bridge.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "jsdom": "^25.0.1",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7",
+    "vitest": "^3.0.5"
+  }
+}

@@ -1,0 +1,767 @@
+<script setup lang="ts">
+import { ref } from 'vue';
+import type { BuiltInBasemapId } from '@open-wayline/sdk/protocol';
+import { locale, messages } from '../i18n';
+import { BASEMAP_OPTIONS } from '../cesium/offlineImagery';
+import { CAMPUS_SAMPLE_PRESETS } from '../data/sampleMissions';
+import {
+  addDemoNfzNearCampus,
+  basemapConfig,
+  clearElevationGrid,
+  createNewMission,
+  elevationGrid,
+  finishDrawing,
+  getSceneController,
+  importNfzGeoJsonFile,
+  interactionTool,
+  leftDrawerOpen,
+  leftTab,
+  load3DTilesUrl,
+  loadCampusSample,
+  loadGeoTiffFile,
+  loadLocalGltf,
+  loadMissionIntoEditor,
+  loadSampleCampusDem,
+  loadedAssets,
+  mission,
+  nfzs,
+  pullMissionsFromLocalServer,
+  pushMissionToLocalServer,
+  removeLoadedAsset,
+  removeNfz,
+  removeSavedMission,
+  savedMissions,
+  serverConnected,
+  serverUrl,
+  setBasemap,
+  setTool,
+  showDemoCampus,
+  toggleDemoCampus,
+  type LeftTab,
+} from '../store/studioStore';
+import AppIcon, { type IconName } from './AppIcon.vue';
+
+const tilesUrlInput = ref('');
+const tilesNameInput = ref('');
+const tilesLoading = ref(false);
+const customMapUrl = ref('');
+const customMapScheme = ref<'xyz' | 'tms'>('xyz');
+
+const gltfInputRef = ref<HTMLInputElement | null>(null);
+const demInputRef = ref<HTMLInputElement | null>(null);
+const nfzInputRef = ref<HTMLInputElement | null>(null);
+
+const TABS: Array<{ id: LeftTab; icon: IconName }> = [
+  { id: 'missions', icon: 'route' },
+  { id: 'models', icon: 'building' },
+  { id: 'nfz', icon: 'shield' },
+  { id: 'map', icon: 'map' },
+];
+
+async function handleLoad3DTiles(): Promise<void> {
+  const url = tilesUrlInput.value.trim();
+  if (!url) return;
+  tilesLoading.value = true;
+  try {
+    await load3DTilesUrl(url, tilesNameInput.value.trim() || undefined);
+    tilesUrlInput.value = '';
+    tilesNameInput.value = '';
+  } finally {
+    tilesLoading.value = false;
+  }
+}
+
+function handleGltfChange(ev: Event): void {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) {
+    loadLocalGltf(file);
+  }
+  input.value = '';
+}
+
+async function handleDemChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) {
+    await loadGeoTiffFile(file);
+  }
+  input.value = '';
+}
+
+async function handleNfzGeoJsonChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) {
+    await importNfzGeoJsonFile(file);
+  }
+  input.value = '';
+}
+
+function toggleNfzDrawing(): void {
+  if (interactionTool.value === 'drawNfz') {
+    finishDrawing();
+  } else {
+    setTool('drawNfz');
+    if (window.innerWidth <= 900) {
+      leftDrawerOpen.value = false;
+    }
+  }
+}
+
+function selectBasemapProvider(provider: BuiltInBasemapId): void {
+  if (provider === 'custom') {
+    setBasemap({
+      provider: 'custom',
+      url: customMapUrl.value.trim() || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      scheme: customMapScheme.value,
+    });
+    return;
+  }
+  setBasemap({ provider });
+}
+
+function applyCustomBasemap(): void {
+  if (!customMapUrl.value.trim()) return;
+  setBasemap({
+    provider: 'custom',
+    url: customMapUrl.value.trim(),
+    scheme: customMapScheme.value,
+  });
+}
+
+function flyToCampus(): void {
+  getSceneController()?.flyToCampus(0.8);
+}
+</script>
+
+<template>
+  <aside
+    class="left-sidebar"
+    :class="{ open: leftDrawerOpen }"
+    data-testid="left-sidebar"
+    aria-label="Workspace Sidebar"
+  >
+    <div class="sidebar-tabs">
+      <button
+        v-for="tab in TABS"
+        :key="tab.id"
+        type="button"
+        class="tab-btn"
+        :class="{ active: leftTab === tab.id }"
+        :data-testid="`left-tab-${tab.id}`"
+        @click="leftTab = tab.id"
+      >
+        <AppIcon :name="tab.icon" :size="14" />
+        <span>
+          {{
+            tab.id === 'missions'
+              ? messages.left.tabMissions
+              : tab.id === 'models'
+                ? messages.left.tabModels
+                : tab.id === 'nfz'
+                  ? messages.left.tabNfz
+                  : messages.left.tabMap
+          }}
+        </span>
+      </button>
+    </div>
+
+    <div class="sidebar-scroll">
+      <!-- TAB 1: MISSIONS & PRESETS -->
+      <template v-if="leftTab === 'missions'">
+        <div class="section-card">
+          <div class="section-title">
+            <span>{{ messages.left.samplePresets }}</span>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              data-testid="btn-new-mission"
+              @click="createNewMission('waypoint')"
+            >
+              <AppIcon name="plus" :size="12" />
+              {{ messages.left.newMission }}
+            </button>
+          </div>
+          <div class="preset-grid">
+            <button
+              v-for="preset in CAMPUS_SAMPLE_PRESETS"
+              :key="preset.type"
+              type="button"
+              class="preset-chip"
+              :class="{ active: mission.type === preset.type }"
+              :data-testid="`preset-${preset.type}`"
+              @click="loadCampusSample(preset.type)"
+            >
+              <span class="preset-tag mono">{{ preset.tag }}</span>
+              <span class="preset-name">{{ locale === 'zh' ? preset.labelZh : preset.labelEn }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">
+            <span>{{ messages.left.savedMissions }}</span>
+            <span class="badge badge-info mono">{{ savedMissions.length }}</span>
+          </div>
+          <div class="mission-list" data-testid="saved-missions-list">
+            <div
+              v-for="item in savedMissions"
+              :key="item.id"
+              class="mission-row"
+              :class="{ active: item.id === mission.id }"
+              @click="loadMissionIntoEditor(item, true)"
+            >
+              <div class="mission-row-meta">
+                <div class="mission-row-name">{{ item.name }}</div>
+                <div class="mission-row-sub">
+                  {{ messages.modes[item.type] }} · {{ item.droneId.toUpperCase() }}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-ghost btn-icon btn-sm"
+                :title="messages.left.deleteMission"
+                @click.stop="removeSavedMission(item.id)"
+              >
+                <AppIcon name="trash" :size="13" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">
+            <span>{{ messages.left.serverSyncTitle }}</span>
+            <span class="badge" :class="serverConnected ? 'badge-pass' : 'badge-info'">
+              {{ serverConnected ? messages.left.serverConnected : 'Offline' }}
+            </span>
+          </div>
+          <div class="field-group">
+            <label class="field-label">{{ messages.left.serverUrl }}</label>
+            <input v-model="serverUrl" class="input mono" type="url" />
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" @click="pushMissionToLocalServer">
+              <AppIcon name="server" :size="12" />
+              {{ messages.left.syncPush }}
+            </button>
+            <button type="button" class="btn btn-sm" @click="pullMissionsFromLocalServer">
+              <AppIcon name="download" :size="12" />
+              {{ messages.left.syncPull }}
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <!-- TAB 2: 3D MODELS & GEOTIFF DEM -->
+      <template v-else-if="leftTab === 'models'">
+        <div class="section-card">
+          <div class="toggle-row">
+            <div>
+              <div class="card-heading">{{ messages.left.demoCampus }}</div>
+              <div class="card-desc">{{ messages.left.demoCampusDesc }}</div>
+            </div>
+            <button
+              type="button"
+              class="switch"
+              role="switch"
+              :aria-checked="showDemoCampus"
+              data-testid="toggle-demo-campus"
+              @click="toggleDemoCampus()"
+            />
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm full-btn"
+            style="margin-top: 8px"
+            data-testid="btn-fly-campus"
+            @click="flyToCampus"
+          >
+            <AppIcon name="building" :size="13" />
+            {{ messages.left.flyToCampus }}
+          </button>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">{{ messages.left.tiles3dTitle }}</div>
+          <div class="field-group">
+            <input
+              v-model="tilesUrlInput"
+              class="input mono"
+              type="url"
+              :placeholder="messages.left.tiles3dPlaceholder"
+              data-testid="input-3dtiles-url"
+            />
+          </div>
+          <div class="field-group">
+            <input
+              v-model="tilesNameInput"
+              class="input"
+              type="text"
+              placeholder="Optional label (e.g. DJI Terra Mesh)"
+            />
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm full-btn"
+            :disabled="tilesLoading || !tilesUrlInput.trim()"
+            data-testid="btn-load-3dtiles"
+            @click="handleLoad3DTiles"
+          >
+            <AppIcon name="cube" :size="13" />
+            {{ messages.left.load3dTiles }}
+          </button>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">{{ messages.left.gltfTitle }}</div>
+          <input
+            ref="gltfInputRef"
+            type="file"
+            accept=".glb,.gltf"
+            class="sr-only"
+            @change="handleGltfChange"
+          />
+          <button type="button" class="btn btn-sm full-btn" @click="gltfInputRef?.click()">
+            <AppIcon name="upload" :size="13" />
+            {{ messages.left.uploadGltf }}
+          </button>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">
+            <span>{{ messages.left.demTitle }}</span>
+            <span v-if="elevationGrid" class="badge badge-pass">{{ messages.left.demLoaded }}</span>
+          </div>
+          <input
+            ref="demInputRef"
+            type="file"
+            accept=".tif,.tiff"
+            class="sr-only"
+            data-testid="input-geotiff"
+            @change="handleDemChange"
+          />
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" style="flex: 1" @click="demInputRef?.click()">
+              <AppIcon name="mountain" :size="13" />
+              {{ messages.left.uploadDem }}
+            </button>
+            <button
+              v-if="elevationGrid"
+              type="button"
+              class="btn btn-sm btn-danger"
+              @click="clearElevationGrid"
+            >
+              {{ messages.left.demClear }}
+            </button>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm full-btn"
+            style="margin-top: 6px"
+            data-testid="btn-load-sample-dem"
+            @click="loadSampleCampusDem"
+          >
+            <AppIcon name="sparkles" :size="12" />
+            Load Sample Campus Hill DEM
+          </button>
+          <div v-if="elevationGrid" class="dem-meta mono">
+            {{ elevationGrid.sourceName || 'GeoTIFF DEM' }} · {{ elevationGrid.width }}×{{
+              elevationGrid.height
+            }}
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">
+            <span>{{ messages.left.loadedAssets }}</span>
+            <span class="badge badge-info mono">{{ loadedAssets.length }}</span>
+          </div>
+          <div v-if="loadedAssets.length === 0" class="empty-note">
+            {{ messages.left.noAssets }}
+          </div>
+          <div v-else class="asset-list">
+            <div v-for="asset in loadedAssets" :key="asset.id" class="asset-row">
+              <div>
+                <div class="asset-name">{{ asset.name }}</div>
+                <div class="asset-sub mono">{{ asset.kind.toUpperCase() }}</div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-ghost btn-icon btn-sm"
+                @click="removeLoadedAsset(asset)"
+              >
+                <AppIcon name="trash" :size="13" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- TAB 3: NO-FLY ZONES -->
+      <template v-else-if="leftTab === 'nfz'">
+        <div class="section-card">
+          <div class="section-title">
+            <span>{{ messages.left.nfzTitle }}</span>
+            <span class="badge" :class="nfzs.length ? 'badge-error' : 'badge-info'">
+              {{ nfzs.length }}
+            </span>
+          </div>
+
+          <input
+            ref="nfzInputRef"
+            type="file"
+            accept=".geojson,.json"
+            class="sr-only"
+            @change="handleNfzGeoJsonChange"
+          />
+
+          <div class="stack-btns">
+            <button
+              type="button"
+              class="btn btn-sm full-btn"
+              :class="interactionTool === 'drawNfz' ? 'btn-primary' : ''"
+              data-testid="btn-draw-nfz"
+              @click="toggleNfzDrawing"
+            >
+              <AppIcon name="shield" :size="13" />
+              {{
+                interactionTool === 'drawNfz' ? messages.left.stopDraw : messages.left.drawNfz
+              }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-danger full-btn"
+              data-testid="btn-add-demo-nfz"
+              @click="addDemoNfzNearCampus"
+            >
+              <AppIcon name="alert" :size="13" />
+              {{ messages.left.addDemoNfz }}
+            </button>
+            <button type="button" class="btn btn-sm full-btn" @click="nfzInputRef?.click()">
+              <AppIcon name="upload" :size="13" />
+              {{ messages.left.importNfzGeoJson }}
+            </button>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div v-if="nfzs.length === 0" class="empty-note">{{ messages.left.noNfz }}</div>
+          <div v-else class="asset-list">
+            <div v-for="z in nfzs" :key="z.id" class="asset-row">
+              <div>
+                <div class="asset-name">{{ z.name }}</div>
+                <div class="asset-sub mono">
+                  {{ z.polygon.length }} pts · {{ z.minAltM ?? 0 }}–{{ z.maxAltM ?? 150 }}m
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-ghost btn-icon btn-sm"
+                data-testid="btn-remove-nfz"
+                @click="removeNfz(z.id)"
+              >
+                <AppIcon name="trash" :size="13" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- TAB 4: BASEMAP SWITCHER -->
+      <template v-else-if="leftTab === 'map'">
+        <div class="section-card">
+          <div class="section-title">{{ messages.left.basemapTitle }}</div>
+          <div class="basemap-list">
+            <button
+              v-for="opt in BASEMAP_OPTIONS"
+              :key="opt.id"
+              type="button"
+              class="basemap-item"
+              :class="{ active: basemapConfig.provider === opt.id }"
+              :data-testid="`basemap-${opt.id}`"
+              @click="selectBasemapProvider(opt.id)"
+            >
+              <span>{{ messages.left[opt.labelKey] }}</span>
+              <span v-if="opt.offline" class="badge badge-pass">OFFLINE</span>
+            </button>
+          </div>
+
+          <div v-if="basemapConfig.provider === 'custom'" class="custom-map-box">
+            <div class="field-group">
+              <input
+                v-model="customMapUrl"
+                class="input mono"
+                type="url"
+                :placeholder="messages.left.customUrlPlaceholder"
+              />
+            </div>
+            <div class="btn-row">
+              <select v-model="customMapScheme" class="select" style="width: 90px">
+                <option value="xyz">XYZ</option>
+                <option value="tms">TMS</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" style="flex: 1" @click="applyCustomBasemap">
+                {{ messages.left.applyCustom }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+  </aside>
+</template>
+
+<style scoped>
+.left-sidebar {
+  width: var(--left-w);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+  overflow: hidden;
+  transition: width 0.2s ease, transform 0.2s ease;
+}
+
+.left-sidebar:not(.open) {
+  width: 0;
+  border-right: none;
+}
+
+.sidebar-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+  padding: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.tab-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 2px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.tab-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.tab-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--border-accent);
+}
+
+.sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+}
+
+.preset-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.preset-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  text-align: left;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.preset-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.preset-chip.active {
+  border-color: var(--border-accent);
+  background: var(--accent-soft);
+}
+
+.preset-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.preset-name {
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mission-list,
+.asset-list,
+.basemap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mission-row,
+.asset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  cursor: pointer;
+}
+
+.mission-row:hover {
+  border-color: var(--border-strong);
+}
+
+.mission-row.active {
+  border-color: var(--border-accent);
+  background: var(--accent-soft);
+}
+
+.mission-row-meta {
+  min-width: 0;
+}
+
+.mission-row-name,
+.asset-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mission-row-sub,
+.asset-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.card-heading {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.card-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.full-btn {
+  width: 100%;
+}
+
+.btn-row {
+  display: flex;
+  gap: 6px;
+}
+
+.stack-btns {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dem-meta {
+  margin-top: 7px;
+  font-size: 11px;
+  color: var(--success);
+}
+
+.empty-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 6px 2px;
+}
+
+.basemap-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+}
+
+.basemap-item.active {
+  border-color: var(--border-accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.custom-map-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+@media (max-width: 900px) {
+  .left-sidebar {
+    position: fixed;
+    top: var(--header-h);
+    bottom: 0;
+    left: 0;
+    width: min(304px, 88vw);
+    z-index: 38;
+    box-shadow: var(--shadow-lg);
+    transform: translateX(-100%);
+  }
+  .left-sidebar.open {
+    width: min(304px, 88vw);
+    transform: translateX(0);
+  }
+  .left-sidebar:not(.open) {
+    width: min(304px, 88vw);
+    pointer-events: none;
+  }
+}
+</style>

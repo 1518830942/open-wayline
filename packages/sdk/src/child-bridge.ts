@@ -1,0 +1,233 @@
+/**
+ * Child-side (editor iframe) bridge helper for OpenWayline apps (`apps/web`).
+ *
+ * Enforces strict parent origin verification, handles request/response
+ * correlation IDs, and provides typed event emission back to the host.
+ */
+
+import {
+  BRIDGE_PROTOCOL_VERSION,
+  type BridgeMessage,
+  type EditorEventPayloads,
+  type EditorEventType,
+  type HostCommandPayloads,
+  type HostCommandResults,
+  type HostCommandType,
+  createErrorResponse,
+  createEventMessage,
+  createSuccessResponse,
+  isBridgeRequest,
+  isOriginAllowed,
+  normalizeOrigin,
+  toTransferableArrayBuffer,
+  toUint8Array,
+} from './protocol.js';
+
+export type ChildCommandHandlers = {
+  [K in HostCommandType]?: (
+    payload: HostCommandPayloads[K],
+  ) => HostCommandResults[K] | Promise<HostCommandResults[K]>;
+};
+
+export interface AttachChildBridgeOptions {
+  /**
+   * Explicit allowed parent origin(s). Must be http(s) origins (no wildcards).
+   * When omitted, tries to derive the origin from `?parentOrigin=...` or `document.referrer`.
+   */
+  allowedParentOrigins?: string | readonly string[];
+  /** Command handler implementations registered by the embedded editor */
+  handlers: ChildCommandHandlers;
+  /** Optional custom window object (useful for unit testing) */
+  targetWindow?: Window;
+  /** Optional capability strings advertised in the `ready` event */
+  capabilities?: string[];
+}
+
+export interface ChildBridgeHandle {
+  /** The resolved parent origin used as strict targetOrigin for outgoing messages */
+  readonly parentOrigin: string;
+  /** Push a typed event to the verified parent window */
+  emit<E extends EditorEventType>(event: E, payload: EditorEventPayloads[E]): void;
+  /** Announce editor readiness to the host */
+  emitReady(capabilities?: string[]): void;
+  /** Detach the message event listener */
+  destroy(): void;
+}
+
+function resolveAllowedOrigins(
+  explicit?: string | readonly string[],
+  win?: Window,
+): string[] {
+  if (explicit) {
+    const raw = typeof explicit === 'string' ? [explicit] : [...explicit];
+    return raw.map((origin) => normalizeOrigin(origin));
+  }
+
+  const resolved: string[] = [];
+  if (win?.location?.search) {
+    const params = new URLSearchParams(win.location.search);
+    const parentOriginParam = params.get('parentOrigin');
+    if (parentOriginParam) {
+      resolved.push(normalizeOrigin(parentOriginParam));
+    }
+  }
+  if (resolved.length === 0 && typeof document !== 'undefined' && document.referrer) {
+    try {
+      resolved.push(normalizeOrigin(document.referrer));
+    } catch {
+      // Ignore non-http(s) referrer
+    }
+  }
+  if (resolved.length === 0 && win?.location?.origin && win.location.origin !== 'null') {
+    resolved.push(normalizeOrigin(win.location.origin));
+  }
+
+  if (resolved.length === 0) {
+    throw new Error(
+      'Unable to determine an explicit parent origin for the OpenWayline child bridge. Pass allowedParentOrigins or ?parentOrigin=https://host.example.com.',
+    );
+  }
+  return resolved;
+}
+
+export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridgeHandle {
+  const win = options.targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!win) {
+    throw new Error('attachChildBridge requires a browser Window environment.');
+  }
+
+  const allowedOrigins = resolveAllowedOrigins(options.allowedParentOrigins, win);
+  let activeParentOrigin = allowedOrigins[0]!;
+  let destroyed = false;
+
+  const postToParent = (message: BridgeMessage, transfer?: Transferable[]): void => {
+    if (destroyed) return;
+    const parentWin = win.parent;
+    if (!parentWin || parentWin === win) return;
+    if (transfer && transfer.length > 0) {
+      parentWin.postMessage(message, activeParentOrigin, transfer);
+    } else {
+      parentWin.postMessage(message, activeParentOrigin);
+    }
+  };
+
+  const onMessage = async (event: MessageEvent): Promise<void> => {
+    if (destroyed) return;
+    if (!isOriginAllowed(event.origin, allowedOrigins)) {
+      return;
+    }
+    if (event.source !== win.parent) {
+      return;
+    }
+    if (!isBridgeRequest(event.data)) {
+      return;
+    }
+
+    activeParentOrigin = event.origin;
+    const request = event.data;
+
+    if (request.command === 'ping' && !options.handlers.ping) {
+      postToParent(
+        createSuccessResponse(request.id, 'ping', {
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          ready: true,
+        }),
+      );
+      return;
+    }
+
+    const handler = options.handlers[request.command] as
+      | ((payload: HostCommandPayloads[HostCommandType]) => Promise<HostCommandResults[HostCommandType]> | HostCommandResults[HostCommandType])
+      | undefined;
+
+    if (!handler) {
+      postToParent(
+        createErrorResponse(
+          request.id,
+          request.command,
+          'UNSUPPORTED_COMMAND',
+          `Command "${request.command}" is not supported by this editor instance.`,
+        ),
+      );
+      return;
+    }
+
+    try {
+      let normalizedPayload = request.payload;
+      if (request.command === 'importKmz') {
+        const importPayload = request.payload as HostCommandPayloads['importKmz'];
+        normalizedPayload = {
+          ...importPayload,
+          kmzBytes: toUint8Array(importPayload.kmzBytes),
+        };
+      }
+
+      const result = await handler(normalizedPayload);
+      if (destroyed) return;
+
+      if (request.command === 'exportKmz') {
+        const exportResult = result as HostCommandResults['exportKmz'];
+        const bytes = toUint8Array(exportResult.kmzBytes);
+        const transferable = toTransferableArrayBuffer(bytes);
+        const response = createSuccessResponse(request.id, 'exportKmz', {
+          ...exportResult,
+          kmzBytes: new Uint8Array(transferable),
+          sizeBytes: bytes.byteLength,
+        });
+        postToParent(response, [transferable]);
+        return;
+      }
+
+      postToParent(
+        createSuccessResponse<HostCommandType>(
+          request.id,
+          request.command,
+          result as HostCommandResults[HostCommandType],
+        ),
+      );
+    } catch (err) {
+      if (destroyed) return;
+      const message = err instanceof Error ? err.message : String(err);
+      const code =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'COMMAND_FAILED';
+      postToParent(createErrorResponse(request.id, request.command, code, message));
+    }
+  };
+
+  win.addEventListener('message', onMessage);
+
+  const emit = <E extends EditorEventType>(event: E, payload: EditorEventPayloads[E]): void => {
+    if (event === 'saveRequest') {
+      const savePayload = payload as EditorEventPayloads['saveRequest'];
+      if (savePayload.kmzBytes) {
+        const transferable = toTransferableArrayBuffer(savePayload.kmzBytes);
+        const msg = createEventMessage('saveRequest', {
+          ...savePayload,
+          kmzBytes: new Uint8Array(transferable),
+        });
+        postToParent(msg, [transferable]);
+        return;
+      }
+    }
+    postToParent(createEventMessage(event, payload));
+  };
+
+  return {
+    get parentOrigin() {
+      return activeParentOrigin;
+    },
+    emit,
+    emitReady(capabilities?: string[]) {
+      emit('ready', {
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        capabilities: capabilities ?? options.capabilities,
+      });
+    },
+    destroy() {
+      destroyed = true;
+      win.removeEventListener('message', onMessage);
+    },
+  };
+}

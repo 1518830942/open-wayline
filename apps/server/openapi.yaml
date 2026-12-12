@@ -1,0 +1,825 @@
+openapi: 3.1.0
+info:
+  title: OpenWayline Optional Mission & KMZ Validation API
+  version: 0.1.0
+  description: |
+    Clean-room, vendor-neutral REST API contract for persisting drone wayline missions,
+    managing No-Fly Zones (NFZ) and 3D scene/DEM asset catalogs, compiling missions to
+    DJI Open WPML 1.0.6 `.kmz` archives, and performing stateless `.kmz` parsing and
+    6-domain pre-flight safety validation.
+
+    Java (Spring Boot), Go, Python, or Node.js backends can implement this exact OpenAPI
+    3.1 specification to integrate seamlessly with `@open-wayline/web` and `@open-wayline/sdk`.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:3100
+    description: Local OpenWayline development server
+
+tags:
+  - name: Health
+    description: Service health and metadata
+  - name: Missions
+    description: Wayline mission CRUD and on-demand WPML 1.0.6 KMZ compilation
+  - name: KMZ
+    description: Stateless KMZ archive validation and bidirectional parsing
+  - name: NoFlyZones
+    description: Geospatial No-Fly Zone (NFZ) polygon management
+  - name: Models
+    description: 3D Tiles, glTF/GLB, and GeoTIFF DEM/DSM asset catalog
+
+paths:
+  /api/health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Service health check
+      responses:
+        '200':
+          description: Server is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /api/openapi.yaml:
+    get:
+      tags: [Health]
+      operationId: getOpenApiSpec
+      summary: Download this OpenAPI 3.1 YAML specification
+      responses:
+        '200':
+          description: OpenAPI 3.1 YAML document
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+  /api/missions:
+    get:
+      tags: [Missions]
+      operationId: listMissions
+      summary: List all stored wayline missions
+      responses:
+        '200':
+          description: List of mission records ordered by most recently updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MissionRecord'
+                  total:
+                    type: integer
+                    minimum: 0
+    post:
+      tags: [Missions]
+      operationId: createMission
+      summary: Create a new wayline mission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MissionInput'
+      responses:
+        '201':
+          description: Mission created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MissionRecord'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/missions/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    get:
+      tags: [Missions]
+      operationId: getMission
+      summary: Retrieve a single mission by ID
+      responses:
+        '200':
+          description: Mission record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MissionRecord'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Missions]
+      operationId: updateMission
+      summary: Replace/update an existing mission by ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MissionInput'
+      responses:
+        '200':
+          description: Updated mission record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MissionRecord'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Missions]
+      operationId: deleteMission
+      summary: Delete a mission by ID
+      responses:
+        '200':
+          description: Deletion confirmation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/missions/{id}/kmz:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    get:
+      tags: [Missions]
+      operationId: downloadMissionKmz
+      summary: Compile and download a stored mission as a WPML 1.0.6 `.kmz` archive
+      responses:
+        '200':
+          description: Compiled KMZ ZIP archive containing `wpmz/template.kml` and `wpmz/waylines.wpml`
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: Attachment header with sanitized `.kmz` filename
+            X-OpenWayline-Waypoints:
+              schema:
+                type: integer
+              description: Number of compiled executable waypoints
+            X-OpenWayline-Safety-Passed:
+              schema:
+                type: string
+                enum: ['true', 'false']
+              description: Whether 6-domain pre-flight safety validation passed with zero errors
+          content:
+            application/vnd.google-earth.kmz:
+              schema:
+                type: string
+                format: binary
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/kmz/validate:
+    post:
+      tags: [KMZ]
+      operationId: validateKmz
+      summary: Statelessly validate an uploaded `.kmz` archive
+      description: |
+        Accepts a `.kmz` archive as raw binary (`application/vnd.google-earth.kmz`,
+        `application/zip`, or `application/octet-stream`), `multipart/form-data` (file field),
+        or JSON (`{ "kmzBase64": "..." }`). Runs WPML 1.0.6 parsing and 6-domain safety checks
+        without writing anything to disk.
+      parameters:
+        - name: useStoredNfz
+          in: query
+          required: false
+          description: When true, also validates the mission against server-stored No-Fly Zones.
+          schema:
+            type: boolean
+            default: false
+      requestBody:
+        required: true
+        content:
+          application/vnd.google-earth.kmz:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KmzBase64Request'
+      responses:
+        '200':
+          description: Validation report, flight statistics, and parsed mission summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KmzValidateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+
+  /api/kmz/parse:
+    post:
+      tags: [KMZ]
+      operationId: parseKmz
+      summary: Statelessly parse an uploaded `.kmz` archive into OpenWayline Mission JSON and raw XML
+      requestBody:
+        required: true
+        content:
+          application/vnd.google-earth.kmz:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KmzBase64Request'
+      responses:
+        '200':
+          description: Parsed mission JSON, compiled wayline, safety report, and extracted KML/WPML XML
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KmzParseResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+
+  /api/nfz:
+    get:
+      tags: [NoFlyZones]
+      operationId: listNoFlyZones
+      summary: List all registered No-Fly Zones
+      responses:
+        '200':
+          description: List of No-Fly Zone records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NoFlyZoneRecord'
+                  total:
+                    type: integer
+                    minimum: 0
+    post:
+      tags: [NoFlyZones]
+      operationId: createNoFlyZone
+      summary: Register a new No-Fly Zone polygon
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoFlyZoneInput'
+      responses:
+        '201':
+          description: Created No-Fly Zone record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoFlyZoneRecord'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/nfz/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    delete:
+      tags: [NoFlyZones]
+      operationId: deleteNoFlyZone
+      summary: Delete a No-Fly Zone by ID
+      responses:
+        '200':
+          description: Deletion confirmation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/models:
+    get:
+      tags: [Models]
+      operationId: listModels
+      summary: List 3D Tiles, glTF/GLB, and GeoTIFF DEM asset catalog entries
+      parameters:
+        - name: assetType
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/ModelAssetType'
+      responses:
+        '200':
+          description: List of model catalog entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ModelAssetRecord'
+                  total:
+                    type: integer
+                    minimum: 0
+    post:
+      tags: [Models]
+      operationId: createModel
+      summary: Register a 3D Tiles URL, glTF/GLB model, or GeoTIFF DEM metadata record
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelAssetInput'
+      responses:
+        '201':
+          description: Created model asset catalog entry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelAssetRecord'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/models/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ResourceId'
+    delete:
+      tags: [Models]
+      operationId: deleteModel
+      summary: Delete a model catalog entry by ID
+      responses:
+        '200':
+          description: Deletion confirmation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  parameters:
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+
+  responses:
+    BadRequest:
+      description: Invalid request syntax or validation failure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    PayloadTooLarge:
+      description: Request body exceeds configured upload size limit
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, service, version, storage, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        service:
+          type: string
+        version:
+          type: string
+        storage:
+          type: string
+          enum: [file, s3]
+        timestamp:
+          type: string
+          format: date-time
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details: {}
+
+    DeleteResponse:
+      type: object
+      required: [deleted, id]
+      properties:
+        deleted:
+          type: boolean
+          const: true
+        id:
+          type: string
+
+    GeoPoint2D:
+      type: object
+      required: [lng, lat]
+      properties:
+        lng:
+          type: number
+          minimum: -180
+          maximum: 180
+        lat:
+          type: number
+          minimum: -90
+          maximum: 90
+
+    GeoPoint3D:
+      allOf:
+        - $ref: '#/components/schemas/GeoPoint2D'
+        - type: object
+          required: [alt]
+          properties:
+            alt:
+              type: number
+
+    MissionType:
+      type: string
+      enum:
+        - waypoint
+        - mapping2d
+        - mapping3d
+        - mappingStrip
+        - facade
+        - mappingPrism
+        - mappingCylinder
+        - surfaceInspect
+        - targetDetection
+
+    HeightMode:
+      type: string
+      enum:
+        - relativeToStartPoint
+        - EGM96
+        - WGS84
+        - aboveGroundLevel
+        - realTimeFollowSurface
+
+    MissionInput:
+      type: object
+      required: [name, type, droneId, config]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        type:
+          $ref: '#/components/schemas/MissionType'
+        droneId:
+          type: string
+        author:
+          type: string
+        config:
+          type: object
+          required: [takeoffPoint, heightMode, globalAltitudeM, globalSpeedMs]
+          additionalProperties: true
+        waypoints:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        areaParams:
+          type: object
+          additionalProperties: true
+        stripParams:
+          type: object
+          additionalProperties: true
+        facadeParams:
+          type: object
+          additionalProperties: true
+        solidParams:
+          type: object
+          additionalProperties: true
+        surfaceInspectParams:
+          type: object
+          additionalProperties: true
+        patrolParams:
+          type: object
+          additionalProperties: true
+        noFlyZones:
+          type: array
+          items:
+            $ref: '#/components/schemas/NoFlyZoneInput'
+        metadata:
+          type: object
+          additionalProperties: true
+
+    MissionRecord:
+      allOf:
+        - $ref: '#/components/schemas/MissionInput'
+        - type: object
+          required: [id, createdAt, updatedAt, waypoints]
+          properties:
+            id:
+              type: string
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
+            kmzUrl:
+              type: string
+
+    KmzBase64Request:
+      type: object
+      required: [kmzBase64]
+      properties:
+        kmzBase64:
+          type: string
+          description: Base64-encoded `.kmz` archive bytes
+        noFlyZones:
+          type: array
+          items:
+            $ref: '#/components/schemas/NoFlyZoneInput'
+        safetyLimits:
+          type: object
+          properties:
+            maxAltitudeM:
+              type: number
+            minTerrainClearanceM:
+              type: number
+            maxBlurPixels:
+              type: number
+            shutterSpeedSec:
+              type: number
+            batteryReservePct:
+              type: number
+
+    SafetyIssue:
+      type: object
+      required: [id, domain, severity, code, title, message]
+      properties:
+        id:
+          type: string
+        domain:
+          type: string
+          enum:
+            - ALTITUDE_LIMIT
+            - TERRAIN_CLEARANCE
+            - SHUTTER_MOTION_BLUR
+            - GIMBAL_LIMIT
+            - NFZ_CONFLICT
+            - BATTERY_ENDURANCE
+        severity:
+          type: string
+          enum: [error, warning, info]
+        code:
+          type: string
+        title:
+          type: string
+        message:
+          type: string
+        waypointIndex:
+          type: integer
+        position:
+          $ref: '#/components/schemas/GeoPoint3D'
+        actualValue:
+          type: number
+        limitValue:
+          type: number
+        unit:
+          type: string
+        suggestion:
+          type: string
+
+    SafetyReport:
+      type: object
+      required: [passed, errorCount, warningCount, infoCount, issues, domainStatus]
+      properties:
+        passed:
+          type: boolean
+        errorCount:
+          type: integer
+        warningCount:
+          type: integer
+        infoCount:
+          type: integer
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/SafetyIssue'
+        domainStatus:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [pass, warning, error]
+
+    KmzValidateResponse:
+      type: object
+      required: [valid, safety, issues, stats, summary, warnings]
+      properties:
+        valid:
+          type: boolean
+        safety:
+          $ref: '#/components/schemas/SafetyReport'
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/SafetyIssue'
+        stats:
+          type: object
+          additionalProperties: true
+        summary:
+          type: object
+          required: [id, name, type, wpmlTemplateType, droneId, droneName, heightMode, waypointCount, photoCount, totalDistanceM, estimatedDurationSec]
+          properties:
+            id:
+              type: string
+            name:
+              type: string
+            type:
+              $ref: '#/components/schemas/MissionType'
+            wpmlTemplateType:
+              type: string
+            droneId:
+              type: string
+            droneName:
+              type: string
+            heightMode:
+              $ref: '#/components/schemas/HeightMode'
+            waypointCount:
+              type: integer
+            photoCount:
+              type: integer
+            totalDistanceM:
+              type: number
+            estimatedDurationSec:
+              type: number
+        warnings:
+          type: array
+          items:
+            type: string
+
+    KmzParseResponse:
+      type: object
+      required: [mission, compiled, stats, safety, templateKml, waylinesWpml, warnings]
+      properties:
+        mission:
+          $ref: '#/components/schemas/MissionRecord'
+        compiled:
+          type: object
+          additionalProperties: true
+        stats:
+          type: object
+          additionalProperties: true
+        safety:
+          $ref: '#/components/schemas/SafetyReport'
+        templateKml:
+          type: string
+        waylinesWpml:
+          type: string
+        warnings:
+          type: array
+          items:
+            type: string
+
+    NoFlyZoneInput:
+      type: object
+      required: [name, polygon]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          minLength: 1
+        polygon:
+          type: array
+          minItems: 3
+          items:
+            $ref: '#/components/schemas/GeoPoint2D'
+        minAltM:
+          type: number
+        maxAltM:
+          type: number
+        severity:
+          type: string
+          enum: [prohibited, restricted, warning]
+        source:
+          type: string
+
+    NoFlyZoneRecord:
+      allOf:
+        - $ref: '#/components/schemas/NoFlyZoneInput'
+        - type: object
+          required: [id, createdAt, updatedAt]
+          properties:
+            id:
+              type: string
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
+
+    ModelAssetType:
+      type: string
+      enum: [3dtiles, gltf, glb, geotiff-dem]
+
+    ModelAssetInput:
+      type: object
+      required: [name, assetType, url]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          minLength: 1
+        assetType:
+          $ref: '#/components/schemas/ModelAssetType'
+        url:
+          type: string
+          format: uri
+        description:
+          type: string
+        format:
+          type: string
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+        center:
+          $ref: '#/components/schemas/GeoPoint3D'
+        verticalDatum:
+          type: string
+          enum: [EGM96, WGS84]
+        metadata:
+          type: object
+          additionalProperties: true
+
+    ModelAssetRecord:
+      allOf:
+        - $ref: '#/components/schemas/ModelAssetInput'
+        - type: object
+          required: [id, createdAt, updatedAt]
+          properties:
+            id:
+              type: string
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
