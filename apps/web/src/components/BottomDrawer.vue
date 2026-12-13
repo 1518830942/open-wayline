@@ -162,7 +162,7 @@ const chartGeometry = computed(() => {
     class="bottom-drawer"
     :class="{ expanded: bottomDrawerOpen }"
     data-testid="bottom-drawer"
-    aria-label="Safety Diagnostics & Elevation Profile"
+    :aria-label="messages.bottom.regionAria"
   >
     <!-- Always-visible slim diagnostic strip -->
     <div class="drawer-bar">
@@ -202,7 +202,7 @@ const chartGeometry = computed(() => {
             :key="d"
             class="domain-chip mono"
             :class="`st-${safety.domainStatus[d]}`"
-            :title="`${messages.bottom.domains[d]}: ${safety.domainStatus[d]}`"
+            :title="`${messages.bottom.domains[d]}: ${messages.bottom.domainStatusLabel[safety.domainStatus[d]]}`"
           >
             {{ messages.bottom.domainShort[d] }}
           </span>
@@ -244,6 +244,7 @@ const chartGeometry = computed(() => {
           type="button"
           class="btn btn-ghost btn-icon btn-sm"
           :title="messages.bottom.collapse"
+          :aria-label="messages.bottom.collapse"
           data-testid="btn-toggle-bottom"
           @click="bottomDrawerOpen = !bottomDrawerOpen"
         >
@@ -339,7 +340,12 @@ const chartGeometry = computed(() => {
             @click="flyToCompiledWp(m.index)"
           >
             <title>
-              #{{ m.index + 1 }} · {{ m.alt.toFixed(1) }}m MSL (AGL {{ m.agl.toFixed(1) }}m)
+              {{
+                messages.bottom.profilePointTooltip
+                  .replace('{index}', String(m.index + 1))
+                  .replace('{msl}', m.alt.toFixed(1))
+                  .replace('{agl}', m.agl.toFixed(1))
+              }}
             </title>
           </circle>
 

@@ -1,6 +1,6 @@
 {
   "name": "@open-wayline/web",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Clean-room open-source 3D drone wayline editor web application built with Vue 3, TypeScript, and CesiumJS",
   "license": "MIT",
@@ -13,9 +13,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@open-wayline/core": "1.1.0",
-    "@open-wayline/sdk": "1.1.0",
-    "@open-wayline/worker": "1.1.0",
+    "@open-wayline/core": "1.2.0",
+    "@open-wayline/sdk": "1.2.0",
+    "@open-wayline/worker": "1.2.0",
     "cesium": "^1.125.0",
     "vue": "^3.5.13"
   },

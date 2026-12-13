@@ -18,10 +18,14 @@ import {
   commitUndoSnapshot,
   deleteWaypoint,
   droneCatalog,
+  endCoalescedUndo,
+  ensureNonBlankMissionName,
   getSceneController,
   interactionTool,
   loadCampusSample,
   mission,
+  recordCoalescedEdit,
+  recordDiscreteEdit,
   redoMission,
   removeWaypointAction,
   reorderWaypoint,
@@ -125,12 +129,27 @@ function flyToWaypoint(index: number): void {
   );
 }
 
+function onMissionNameBlur(): void {
+  ensureNonBlankMissionName();
+  endCoalescedUndo();
+}
+
 function clearWaypoints(): void {
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
   if (mission.value.waypoints.length === 0) return;
   commitUndoSnapshot();
   mission.value.waypoints = [];
   selectedWaypointIndex.value = null;
   scheduleCompile(true);
+}
+
+function onPatrolModeChange(): void {
+  if (interactionTool.value === 'drawPolygon' || interactionTool.value === 'drawPolyline') {
+    setTool('select');
+  }
+  recordDiscreteEdit(true);
 }
 
 /**
@@ -154,7 +173,7 @@ function onWaypointNumberInput(
 ): void {
   const val = parseValidNumber(ev, min, max);
   if (val === null) return;
-  updateWaypointAt(idx, { [field]: val });
+  updateWaypointAt(idx, { [field]: val }, false, { coalescedKey: `wp:${idx}:${field}` });
 }
 
 function onActionNumberInput(
@@ -167,7 +186,12 @@ function onActionNumberInput(
 ): void {
   const val = parseValidNumber(ev, min, max);
   if (val === null) return;
-  updateWaypointAction(wpIdx, act.id, { [field]: val });
+  updateWaypointAction(
+    wpIdx,
+    act.id,
+    { [field]: val },
+    { coalescedKey: `act:${wpIdx}:${act.id}:${field}` },
+  );
 }
 
 function actionTypeLabel(type: WaypointActionType): string {
@@ -197,7 +221,7 @@ function patrolLabel(target: PatrolTargetType): string {
     class="right-inspector"
     :class="{ open: rightDrawerOpen }"
     data-testid="right-inspector"
-    aria-label="Mission Parameter Inspector"
+    :aria-label="messages.right.regionAria"
   >
     <div class="inspector-scroll">
       <!-- Mission Identity + Undo/Redo -->
@@ -211,6 +235,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 class="btn btn-ghost btn-sm history-btn"
                 :disabled="!canUndo"
                 :title="messages.header.undo"
+                :aria-label="messages.header.undo"
                 data-testid="btn-undo"
                 @click="undoMission"
               >
@@ -221,6 +246,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 class="btn btn-ghost btn-sm history-btn"
                 :disabled="!canRedo"
                 :title="messages.header.redo"
+                :aria-label="messages.header.redo"
                 data-testid="btn-redo"
                 @click="redoMission"
               >
@@ -233,7 +259,8 @@ function patrolLabel(target: PatrolTargetType): string {
             class="input"
             type="text"
             data-testid="input-mission-name"
-            @input="scheduleCompile()"
+            @input="recordCoalescedEdit('mission.name')"
+            @blur="onMissionNameBlur"
           />
         </div>
         <div class="mode-badge-line">
@@ -264,7 +291,7 @@ function patrolLabel(target: PatrolTargetType): string {
             v-model="mission.droneId"
             class="select"
             data-testid="select-drone-model"
-            @change="scheduleCompile(true)"
+            @change="recordDiscreteEdit(true)"
           >
             <option v-for="d in droneCatalog" :key="d.id" :value="d.id">
               {{ d.name }}
@@ -278,7 +305,7 @@ function patrolLabel(target: PatrolTargetType): string {
             v-model="mission.config.heightMode"
             class="select"
             data-testid="select-height-mode"
-            @change="scheduleCompile(true)"
+            @change="recordDiscreteEdit(true)"
           >
             <option v-for="hm in HEIGHT_MODES" :key="hm" :value="hm">
               {{ messages.right.heightModes[hm] }}
@@ -296,7 +323,8 @@ function patrolLabel(target: PatrolTargetType): string {
               min="1"
               max="20"
               step="any"
-              @input="scheduleCompile()"
+              @input="recordCoalescedEdit('config.globalSpeedMs')"
+              @change="endCoalescedUndo"
             />
           </div>
           <div class="field-group" style="margin-bottom: 0">
@@ -308,7 +336,8 @@ function patrolLabel(target: PatrolTargetType): string {
               min="-100"
               max="5000"
               step="any"
-              @input="scheduleCompile()"
+              @input="recordCoalescedEdit('config.takeoffAlt')"
+              @change="endCoalescedUndo"
             />
           </div>
         </div>
@@ -368,13 +397,16 @@ function patrolLabel(target: PatrolTargetType): string {
               @click="selectWaypoint(idx)"
             >
               <span class="wp-num mono">#{{ idx + 1 }}</span>
-              <span class="wp-coords mono">{{ wp.alt.toFixed(1) }}m · {{ wp.actions.length }}a</span>
+              <span class="wp-coords mono">
+                {{ wp.alt.toFixed(1) }}m · {{ wp.actions.length }}{{ messages.right.wpActionShort }}
+              </span>
               <div class="wp-actions-mini" @click.stop>
                 <button
                   type="button"
                   class="btn btn-ghost btn-icon btn-sm"
                   :disabled="idx === 0"
                   :title="messages.right.moveUp"
+                  :aria-label="messages.right.moveUp"
                   @click="reorderWaypoint(idx, -1)"
                 >
                   <AppIcon name="chevronUp" :size="12" />
@@ -384,6 +416,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   class="btn btn-ghost btn-icon btn-sm"
                   :disabled="idx === mission.waypoints.length - 1"
                   :title="messages.right.moveDown"
+                  :aria-label="messages.right.moveDown"
                   @click="reorderWaypoint(idx, 1)"
                 >
                   <AppIcon name="chevronDown" :size="12" />
@@ -392,6 +425,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   type="button"
                   class="btn btn-ghost btn-icon btn-sm"
                   :title="messages.right.focusWp"
+                  :aria-label="messages.right.focusWp"
                   @click="flyToWaypoint(idx)"
                 >
                   <AppIcon name="target" :size="12" />
@@ -400,6 +434,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   type="button"
                   class="btn btn-ghost btn-icon btn-sm"
                   :title="messages.right.deleteWp"
+                  :aria-label="messages.right.deleteWp"
                   @click="deleteWaypoint(idx)"
                 >
                   <AppIcon name="trash" :size="12" />
@@ -432,6 +467,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 data-testid="input-wp-alt"
                 :value="mission.waypoints[selectedWaypointIndex]!.alt"
                 @input="onWaypointNumberInput(selectedWaypointIndex, 'alt', 2, 500, $event)"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -449,6 +485,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   mission.config.globalSpeedMs
                 "
                 @input="onWaypointNumberInput(selectedWaypointIndex, 'speedMs', 1, 20, $event)"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -464,6 +501,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 :value="mission.waypoints[selectedWaypointIndex]!.headingDeg ?? 0"
                 @input="onWaypointNumberInput(selectedWaypointIndex, 'headingDeg', -180, 360, $event)"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -476,6 +514,7 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 :value="mission.waypoints[selectedWaypointIndex]!.gimbalPitchDeg ?? -25"
                 @input="onWaypointNumberInput(selectedWaypointIndex, 'gimbalPitchDeg', -90, 35, $event)"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -487,9 +526,14 @@ function patrolLabel(target: PatrolTargetType): string {
               data-testid="select-turn-mode"
               :value="mission.waypoints[selectedWaypointIndex]!.turnMode ?? TURN_MODES[0]"
               @change="
-                updateWaypointAt(selectedWaypointIndex, {
-                  turnMode: ($event.target as HTMLSelectElement).value as WaypointTurnMode,
-                })
+                updateWaypointAt(
+                  selectedWaypointIndex,
+                  {
+                    turnMode: ($event.target as HTMLSelectElement).value as WaypointTurnMode,
+                  },
+                  true,
+                  { discrete: true },
+                )
               "
             >
               <option v-for="tm in TURN_MODES" :key="tm" :value="tm">
@@ -513,6 +557,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   type="button"
                   class="chip-x"
                   :title="messages.right.deleteWp"
+                  :aria-label="messages.right.deleteWp"
                   @click="removeWaypointAction(selectedWaypointIndex, act.id)"
                 >
                   ×
@@ -530,6 +575,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   step="any"
                   :value="act.gimbalPitchDeg ?? -45"
                   @input="onActionNumberInput(selectedWaypointIndex, act, 'gimbalPitchDeg', -90, 35, $event)"
+                  @change="endCoalescedUndo"
                 />
               </div>
 
@@ -544,6 +590,7 @@ function patrolLabel(target: PatrolTargetType): string {
                     step="any"
                     :value="act.gimbalPitchDeg ?? -20"
                     @input="onActionNumberInput(selectedWaypointIndex, act, 'gimbalPitchDeg', -90, 35, $event)"
+                    @change="endCoalescedUndo"
                   />
                 </label>
                 <label>
@@ -556,6 +603,7 @@ function patrolLabel(target: PatrolTargetType): string {
                     step="any"
                     :value="act.aircraftHeadingDeg ?? 0"
                     @input="onActionNumberInput(selectedWaypointIndex, act, 'aircraftHeadingDeg', -180, 360, $event)"
+                    @change="endCoalescedUndo"
                   />
                 </label>
               </div>
@@ -570,6 +618,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   step="any"
                   :value="act.zoomRatio ?? 2"
                   @input="onActionNumberInput(selectedWaypointIndex, act, 'zoomRatio', 1, 56, $event)"
+                  @change="endCoalescedUndo"
                 />
               </div>
 
@@ -583,6 +632,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   step="any"
                   :value="act.hoverTimeSec ?? 3"
                   @input="onActionNumberInput(selectedWaypointIndex, act, 'hoverTimeSec', 1, 300, $event)"
+                  @change="endCoalescedUndo"
                 />
               </div>
 
@@ -596,6 +646,7 @@ function patrolLabel(target: PatrolTargetType): string {
                   step="any"
                   :value="act.aircraftHeadingDeg ?? 90"
                   @input="onActionNumberInput(selectedWaypointIndex, act, 'aircraftHeadingDeg', -180, 360, $event)"
+                  @change="endCoalescedUndo"
                 />
               </div>
 
@@ -605,12 +656,17 @@ function patrolLabel(target: PatrolTargetType): string {
                   class="select input-mini"
                   :value="act.panoMode ?? 'panoShot_360'"
                   @change="
-                    updateWaypointAction(selectedWaypointIndex, act.id, {
-                      panoMode: ($event.target as HTMLSelectElement).value as
-                        | 'panoShot_360'
-                        | 'panoShot_180'
-                        | 'panoShot_wide',
-                    })
+                    updateWaypointAction(
+                      selectedWaypointIndex,
+                      act.id,
+                      {
+                        panoMode: ($event.target as HTMLSelectElement).value as
+                          | 'panoShot_360'
+                          | 'panoShot_180'
+                          | 'panoShot_wide',
+                      },
+                      { discrete: true },
+                    )
                   "
                 >
                   <option v-for="pm in PANO_MODES" :key="pm" :value="pm">
@@ -626,10 +682,16 @@ function patrolLabel(target: PatrolTargetType): string {
                   type="text"
                   :value="act.fileSuffix ?? ''"
                   @input="
-                    updateWaypointAction(selectedWaypointIndex, act.id, {
-                      fileSuffix: ($event.target as HTMLInputElement).value,
-                    })
+                    updateWaypointAction(
+                      selectedWaypointIndex,
+                      act.id,
+                      {
+                        fileSuffix: ($event.target as HTMLInputElement).value,
+                      },
+                      { coalescedKey: `act:${selectedWaypointIndex}:${act.id}:fileSuffix` },
+                    )
                   "
+                  @blur="endCoalescedUndo"
                 />
               </div>
             </div>
@@ -645,6 +707,8 @@ function patrolLabel(target: PatrolTargetType): string {
               type="button"
               class="btn btn-sm btn-primary"
               style="flex: 0 0 34px"
+              :title="messages.right.addAction"
+              :aria-label="messages.right.addAction"
               data-testid="btn-add-action"
               @click="addWaypointAction(selectedWaypointIndex, newActionType)"
             >
@@ -688,7 +752,8 @@ function patrolLabel(target: PatrolTargetType): string {
               max="280"
               step="1"
               data-testid="slider-area-alt"
-              @input="scheduleCompile()"
+              @input="recordCoalescedEdit('area.altitudeM')"
+              @change="endCoalescedUndo"
             />
           </div>
 
@@ -705,6 +770,7 @@ function patrolLabel(target: PatrolTargetType): string {
               step="0.1"
               :value="mission.areaParams.targetGsdCm ?? 2.7"
               @input="applyGsdToAreaAltitude(Number(($event.target as HTMLInputElement).value))"
+              @change="endCoalescedUndo"
             />
           </div>
 
@@ -718,7 +784,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="30"
                 max="95"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('area.frontOverlapPct')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -730,7 +797,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="30"
                 max="95"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('area.sideOverlapPct')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -745,7 +813,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="0"
                 max="359"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('area.flightAngleDeg')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -757,7 +826,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="0"
                 max="100"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('area.marginM')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -769,7 +839,7 @@ function patrolLabel(target: PatrolTargetType): string {
               v-model="mission.areaParams.shootMode"
               class="select"
               data-testid="select-area-shoot-mode"
-              @change="scheduleCompile(true)"
+              @change="recordDiscreteEdit(true)"
             >
               <option value="distance">{{ messages.right.shootDistance }}</option>
               <option value="time">{{ messages.right.shootTime }}</option>
@@ -785,6 +855,7 @@ function patrolLabel(target: PatrolTargetType): string {
               :aria-checked="Boolean(mission.areaParams.hoverAtWaypoints)"
               data-testid="toggle-area-hover"
               @click="
+                commitUndoSnapshot();
                 mission.areaParams.hoverAtWaypoints = !mission.areaParams.hoverAtWaypoints;
                 scheduleCompile(true);
               "
@@ -812,7 +883,8 @@ function patrolLabel(target: PatrolTargetType): string {
               step="any"
               min="-85"
               max="-20"
-              @input="scheduleCompile()"
+              @input="recordCoalescedEdit('area.obliqueGimbalPitchDeg')"
+              @change="endCoalescedUndo"
             />
           </div>
 
@@ -824,8 +896,9 @@ function patrolLabel(target: PatrolTargetType): string {
               role="switch"
               :aria-checked="mission.areaParams.elevationOptimize"
               @click="
+                commitUndoSnapshot();
                 mission.areaParams.elevationOptimize = !mission.areaParams.elevationOptimize;
-                scheduleCompile();
+                scheduleCompile(true);
               "
             />
           </div>
@@ -864,7 +937,8 @@ function patrolLabel(target: PatrolTargetType): string {
               type="range"
               min="25"
               max="260"
-              @input="scheduleCompile()"
+              @input="recordCoalescedEdit('strip.altitudeM')"
+              @change="endCoalescedUndo"
             />
           </div>
 
@@ -878,7 +952,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="5"
                 max="300"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('strip.leftExtendM')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -890,7 +965,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="5"
                 max="300"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('strip.rightExtendM')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -904,7 +980,8 @@ function patrolLabel(target: PatrolTargetType): string {
               min="0"
               max="2000"
               step="any"
-              @input="scheduleCompile()"
+              @input="recordCoalescedEdit('strip.cuttingDistanceM')"
+              @change="endCoalescedUndo"
             />
           </div>
 
@@ -918,7 +995,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="40"
                 max="95"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('strip.frontOverlapPct')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -930,7 +1008,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="40"
                 max="95"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('strip.sideOverlapPct')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -942,7 +1021,7 @@ function patrolLabel(target: PatrolTargetType): string {
               v-model="mission.stripParams.shootMode"
               class="select"
               data-testid="select-strip-shoot-mode"
-              @change="scheduleCompile(true)"
+              @change="recordDiscreteEdit(true)"
             >
               <option value="distance">{{ messages.right.shootDistance }}</option>
               <option value="time">{{ messages.right.shootTime }}</option>
@@ -958,6 +1037,7 @@ function patrolLabel(target: PatrolTargetType): string {
               :aria-checked="Boolean(mission.stripParams.hoverAtWaypoints)"
               data-testid="toggle-strip-hover"
               @click="
+                commitUndoSnapshot();
                 mission.stripParams.hoverAtWaypoints = !mission.stripParams.hoverAtWaypoints;
                 scheduleCompile(true);
               "
@@ -997,7 +1077,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="3"
                 max="300"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('facade.bottomHeightM')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -1009,7 +1090,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="6"
                 max="400"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('facade.topHeightM')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -1025,7 +1107,8 @@ function patrolLabel(target: PatrolTargetType): string {
               type="range"
               min="5"
               max="60"
-              @input="scheduleCompile()"
+              @input="recordCoalescedEdit('facade.standoffDistanceM')"
+              @change="endCoalescedUndo"
             />
           </div>
 
@@ -1039,7 +1122,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="40"
                 max="90"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('facade.frontOverlapPct')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -1051,7 +1135,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="40"
                 max="90"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('facade.sideOverlapPct')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -1062,7 +1147,7 @@ function patrolLabel(target: PatrolTargetType): string {
               <select
                 v-model="mission.facadeParams.side"
                 class="select"
-                @change="scheduleCompile()"
+                @change="recordDiscreteEdit(true)"
               >
                 <option value="right">{{ messages.right.sideRight }}</option>
                 <option value="left">{{ messages.right.sideLeft }}</option>
@@ -1073,7 +1158,7 @@ function patrolLabel(target: PatrolTargetType): string {
               <select
                 v-model="mission.facadeParams.scanPattern"
                 class="select"
-                @change="scheduleCompile()"
+                @change="recordDiscreteEdit(true)"
               >
                 <option value="horizontal">{{ messages.right.patternHorizontal }}</option>
                 <option value="vertical">{{ messages.right.patternVertical }}</option>
@@ -1116,7 +1201,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="10"
                 max="200"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('solid.radiusM')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -1128,7 +1214,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="5"
                 max="60"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('solid.layerIntervalM')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -1143,7 +1230,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="5"
                 max="300"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('solid.bottomHeightM')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -1155,7 +1243,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="10"
                 max="400"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('solid.topHeightM')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -1170,7 +1259,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="5"
                 max="80"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('solid.standoffDistanceM')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -1181,7 +1271,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 type="number"
                 min="4"
                 max="36"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('solid.sides')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -1194,8 +1285,9 @@ function patrolLabel(target: PatrolTargetType): string {
               role="switch"
               :aria-checked="mission.solidParams.clockwise"
               @click="
+                commitUndoSnapshot();
                 mission.solidParams.clockwise = !mission.solidParams.clockwise;
-                scheduleCompile();
+                scheduleCompile(true);
               "
             />
           </div>
@@ -1208,8 +1300,9 @@ function patrolLabel(target: PatrolTargetType): string {
               role="switch"
               :aria-checked="mission.solidParams.includeTopCap"
               @click="
+                commitUndoSnapshot();
                 mission.solidParams.includeTopCap = !mission.solidParams.includeTopCap;
-                scheduleCompile();
+                scheduleCompile(true);
               "
             />
           </div>
@@ -1241,7 +1334,8 @@ function patrolLabel(target: PatrolTargetType): string {
               type="range"
               min="5"
               max="45"
-              @input="scheduleCompile()"
+              @input="recordCoalescedEdit('surface.standoffDistanceM')"
+              @change="endCoalescedUndo"
             />
           </div>
 
@@ -1255,7 +1349,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="4"
                 max="50"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('surface.horizontalSpacingM')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -1267,7 +1362,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="4"
                 max="50"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('surface.verticalSpacingM')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>
@@ -1281,6 +1377,7 @@ function patrolLabel(target: PatrolTargetType): string {
               :aria-checked="mission.surfaceInspectParams.useOrientedShoot"
               data-testid="toggle-surface-oriented"
               @click="
+                commitUndoSnapshot();
                 mission.surfaceInspectParams.useOrientedShoot =
                   !mission.surfaceInspectParams.useOrientedShoot;
                 scheduleCompile(true);
@@ -1306,7 +1403,7 @@ function patrolLabel(target: PatrolTargetType): string {
             <select
               v-model="mission.patrolParams.mode"
               class="select"
-              @change="scheduleCompile()"
+              @change="onPatrolModeChange"
             >
               <option value="route">{{ messages.right.patrolModeRoute }}</option>
               <option value="area">{{ messages.right.patrolModeArea }}</option>
@@ -1350,7 +1447,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="15"
                 max="200"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('patrol.altitudeM')"
+                @change="endCoalescedUndo"
               />
             </div>
             <div class="field-group" style="margin-bottom: 0">
@@ -1362,7 +1460,8 @@ function patrolLabel(target: PatrolTargetType): string {
                 step="any"
                 min="0"
                 max="30"
-                @input="scheduleCompile()"
+                @input="recordCoalescedEdit('patrol.scanHoverSec')"
+                @change="endCoalescedUndo"
               />
             </div>
           </div>

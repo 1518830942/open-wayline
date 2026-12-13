@@ -30,8 +30,13 @@ npm run build
 # Run TypeScript typechecks across all 5 workspaces
 npm run typecheck
 
-# Run all unit & API integration tests
+# Run all unit & API integration tests (90/90 across 5 workspaces)
 npm test
+
+# Run the full 7-gate deterministic verification harness
+# (Doctor, Build/Typecheck/Artifacts, Tests, 288/288 DJI Matrix & Round-Trips,
+#  250-iter Seeded Fuzzer, 4-package npm pack check, Clean-Room/SPDX/Links audit)
+npm run verify
 
 # Start the 3D Web Workbench locally (http://localhost:5173)
 npm run dev:web
@@ -76,7 +81,7 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 - `test(server): add path traversal regression tests`
 
 Before opening a Pull Request:
-1. Run `npm run typecheck`, `npm run build`, and `npm test` and confirm all checks pass.
+1. Run `npm run verify` (which executes `typecheck`, `build`, `test`, the 288-combo DJI hardware matrix, 250-case seeded fuzzer, `npm pack` exports check, and clean-room/SPDX/link audit) and confirm all 7 gates pass.
 2. Add unit/integration tests covering bug fixes and new behaviors (especially WPML `.kmz` round-trips and safety edge cases).
 3. If modifying `apps/web`, verify both **Dark** and **Light** themes, **EN** and **中文** UI labels, and Desktop (`1440x900`) + Mobile (`390x844`) viewports.
 4. Confirm you have read and adhered to [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) and [`CLEAN_ROOM_STATEMENT.md`](./CLEAN_ROOM_STATEMENT.md).
@@ -89,4 +94,4 @@ Before opening a Pull Request:
 
 1. **严格净室合规**：所有代码、文档与三维交互资产均为原创实现，仅依据公开标准协议（DJI Open WPML 1.0.6、OGC KML 2.2、OGC 3D Tiles、glTF 2.0、WGS84/EGM96、GeoTIFF）编写；严禁提交任何闭源二进制文件、第三方专有模型或非宽松协议（GPL/AGPL/LGPL）依赖。
 2. **遵守模块边界**：所有几何规划、高程换算、WPML 编译与安全校验逻辑必须沉淀在纯 TypeScript 的 `packages/core` 中，供前端 Worker 与后端服务共享。
-3. **验证通过**：提交 PR 前在仓库根目录依次执行 `npm run typecheck`、`npm run build` 与 `npm test`，确保全量通过；如修改界面，请同时检查中英文文案、深浅色主题以及桌面端/移动端布局。
+3. **验证通过**：提交 PR 前在仓库根目录执行 `npm run verify`（一键运行构建、类型检查、单元测试、288 项真机合规矩阵、250 次随机模糊测试、`npm pack` 产物校验与净室/协议审计共 7 道门禁），确保全量通过；如修改界面，请同时检查中英文文案、深浅色主题以及桌面端/平板/移动端布局。

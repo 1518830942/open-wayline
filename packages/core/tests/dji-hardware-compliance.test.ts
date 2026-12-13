@@ -319,7 +319,16 @@ describe('v1.1.0 Upgrade 4 & 5: Kinematic Invariants & Strict DJI Export Mode (d
     const oneWpRes = compileMissionToKmz(oneWp, { djiStrictMode: true });
     expect(oneWpRes.waylinesWpml).not.toContain('gimbalEvenlyRotate');
     expect(oneWpRes.waylinesWpml).toContain('gimbalRotate');
-    expect(oneWpRes.djiCompliance.compliant).toBe(true);
+    expect(
+      oneWpRes.djiCompliance.issues.some(
+        (i) => i.ruleId === 'BETWEEN_POINTS_SPAN' || i.ruleId === 'ACTION_GROUP_INDEX_BOUNDS',
+      ),
+    ).toBe(false);
+    // D2: 1-Placemark route is properly rejected under CONTIGUOUS_WAYPOINT_INDEX (< 2 waypoints)
+    expect(oneWpRes.djiCompliance.compliant).toBe(false);
+    expect(
+      oneWpRes.djiCompliance.issues.some((i) => i.ruleId === 'CONTIGUOUS_WAYPOINT_INDEX'),
+    ).toBe(true);
 
     // V11-04: compound NaN in takeOffRefPoint/coordinates and non-zero damping on stop turn caught
     const cleanWpKmz = compileMissionToKmz(createDefaultMission('waypoint', CENTER, 'm3e'), {

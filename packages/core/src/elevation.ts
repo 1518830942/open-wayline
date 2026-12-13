@@ -746,7 +746,9 @@ export function applyElevationAndTerrainFollowWithMap(
   }
 
   const enriched = densified.map((wp, idx) => {
-    const groundEgm96 = sampleElevationEgm96(elevationGrid, wp.lng, wp.lat);
+    const groundEgm96 =
+      sampleElevationEgm96(elevationGrid, wp.lng, wp.lat) ??
+      (Number.isFinite(wp.groundAlt) ? wp.groundAlt : undefined);
     const resolved = resolveAltitude(wp.alt, config.heightMode, {
       lat: wp.lat,
       lng: wp.lng,

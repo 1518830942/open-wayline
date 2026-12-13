@@ -40,9 +40,11 @@
 
       .app-shell {
         display: grid;
-        grid-template-rows: 52px 1fr;
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr);
         height: 100vh;
-        width: 100vw;
+        width: 100%;
+        max-width: 100vw;
         overflow: hidden;
       }
 
@@ -50,8 +52,11 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
-        padding: 0 16px;
+        flex-wrap: wrap;
+        gap: 8px 12px;
+        min-height: 52px;
+        min-width: 0;
+        padding: 6px 16px;
         background: var(--panel);
         border-bottom: 1px solid var(--panel-border);
       }
@@ -60,6 +65,7 @@
         display: flex;
         align-items: center;
         gap: 10px;
+        min-width: 0;
         font-weight: 600;
         font-size: 14px;
         letter-spacing: 0.2px;
@@ -99,7 +105,8 @@
 
       .workspace {
         display: grid;
-        grid-template-columns: 320px 1fr;
+        grid-template-columns: 320px minmax(0, 1fr);
+        min-width: 0;
         min-height: 0;
       }
 
@@ -107,6 +114,7 @@
         display: flex;
         flex-direction: column;
         gap: 12px;
+        min-width: 0;
         padding: 12px;
         background: var(--panel);
         border-right: 1px solid var(--panel-border);
@@ -197,7 +205,8 @@
 
       .stage {
         display: grid;
-        grid-template-rows: 1fr 168px;
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr) 168px;
         min-width: 0;
         min-height: 0;
       }
@@ -206,6 +215,9 @@
         position: relative;
         width: 100%;
         height: 100%;
+        min-width: 0;
+        min-height: 0;
+        overflow: hidden;
         background: #060a10;
       }
 
@@ -226,13 +238,17 @@
         background: #090e17;
         display: flex;
         flex-direction: column;
+        min-width: 0;
         min-height: 0;
+        overflow: hidden;
       }
 
       .log-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
+        min-width: 0;
         padding: 6px 12px;
         border-bottom: 1px solid var(--panel-border);
         font-size: 11px;
@@ -243,31 +259,40 @@
 
       #event-log {
         flex: 1;
+        min-width: 0;
+        max-width: 100%;
         margin: 0;
         padding: 8px 12px;
         overflow-y: auto;
+        overflow-x: hidden;
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-size: 11.5px;
         line-height: 1.45;
         color: #cbd5e1;
         white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        word-break: break-word;
       }
 
       .summary-box {
         font-size: 12px;
         color: var(--muted);
         margin-top: 4px;
+        overflow-wrap: anywhere;
         word-break: break-word;
       }
 
       @media (max-width: 840px) {
         .workspace {
-          grid-template-columns: 1fr;
-          grid-template-rows: 260px 1fr;
+          grid-template-columns: minmax(0, 1fr);
+          grid-template-rows: 260px minmax(0, 1fr);
         }
         aside {
           border-right: 0;
           border-bottom: 1px solid var(--panel-border);
+        }
+        .brand-sub {
+          display: none;
         }
       }
     </style>
@@ -277,7 +302,7 @@
       <header>
         <div class="brand">
           <span>OpenWayline Host Portal Example</span>
-          <span style="color: var(--muted); font-weight: 400">(@open-wayline/sdk UMD Bridge)</span>
+          <span class="brand-sub" style="color: var(--muted); font-weight: 400">(@open-wayline/sdk UMD Bridge)</span>
         </div>
         <div style="display: flex; align-items: center; gap: 10px">
           <span id="validation-badge" class="badge" data-testid="validation-badge">Safety: --</span>

@@ -288,6 +288,7 @@ export function sanitizeDownloadFilename(name: string, fallback: string = 'missi
     .replace(/[^\w\-. ]+/g, '_')
     .trim()
     .replace(/\s+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
     .slice(0, 80);
   const base = cleaned || fallback;
   return base.toLowerCase().endsWith('.kmz') ? base : `${base}.kmz`;

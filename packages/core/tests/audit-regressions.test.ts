@@ -1,22 +1,32 @@
 import { strToU8, zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_DEMO_CENTER,
   MAX_PLANNED_WAYPOINTS,
+  bufferPolygonEnu,
   compileMissionToKmz,
+  computeFlightStats,
   createDefaultMission,
   createSyntheticDemGrid,
   encodeRawGeoTiffDem,
   enuToWgs84,
+  getDroneProfile,
   getEgm96UndulationM,
+  haversineDistanceM,
   isClockwise,
   parseGeoTiffDem,
   parseKmzToMission,
   parseRawGeoTiffFallback,
   planMission,
   pointInPolygon,
+  polygonSignedAreaEnu,
   sampleElevation,
+  segmentIntersectsPolygon,
+  segmentsIntersect,
+  validateDjiWpmlCompliance,
   wgs84ToEnu,
   type ElevationGrid,
+  type MissionType,
   type NoFlyZone,
 } from '../src/index.js';
 
@@ -568,5 +578,544 @@ describe('Pre-Release Security & Protocol Hardening Regressions (C-01..C-14 + UX
     const elapsed = performance.now() - t0;
     expect(bigRes.waypoints).toHaveLength(2000);
     expect(elapsed).toBeLessThan(150);
+  });
+
+  it('R1-C01, R1-C02, R1-C03: strict/external AGL+DEM mountain round-trip, survey/facade strict round-trip, and pitch-only gimbalRotate', () => {
+    const hillDem = createSyntheticDemGrid(DEFAULT_DEMO_CENTER, {
+      spanDeg: 0.02,
+      resolution: 64,
+      baseElevationM: 300,
+      hillHeightM: 120,
+    });
+
+    // R1-C01a: mapping2d & multi-Folder mapping3d at 60m AGL over 300..420m mountain DEM survive strict round-trip without collapsing underground
+    for (const mType of ['mapping2d', 'mapping3d'] as const) {
+      const mAglArea = createDefaultMission(mType, DEFAULT_DEMO_CENTER, 'm4e');
+      mAglArea.config.heightMode = 'aboveGroundLevel';
+      mAglArea.config.globalAltitudeM = 60;
+      mAglArea.areaParams!.altitudeM = 60;
+      const expArea = compileMissionToKmz(mAglArea, {
+        elevationGrid: hillDem,
+        djiStrictMode: true,
+      });
+      const parsedArea = parseKmzToMission(expArea.kmzBytes);
+      expect(parsedArea.mission.config.heightMode).toBe('WGS84');
+      expect(parsedArea.compiled.waypoints.length).toBe(
+        expArea.compiled.waypoints.length,
+      );
+      expect(parsedArea.compiled.segments.length).toBe(
+        expArea.compiled.segments.length,
+      );
+      expect(parsedArea.compiled.waypoints[0].ellipsoidAlt).toBeCloseTo(
+        expArea.compiled.waypoints[0].ellipsoidAlt!,
+        1,
+      );
+      const recompArea = compileMissionToKmz(parsedArea.mission, {
+        djiStrictMode: true,
+      });
+      expect(recompArea.djiCompliance.compliant).toBe(true);
+    }
+
+    // R1-C01b: waypoint at 60m AGL over 300..420m mountain DEM preserves exact 3D WGS84 executeHeight on re-compile without DEM
+    const mAglWp = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm4e');
+    mAglWp.config.heightMode = 'aboveGroundLevel';
+    const expWp = compileMissionToKmz(mAglWp, {
+      elevationGrid: hillDem,
+      djiStrictMode: true,
+    });
+    const origExecH0 = Number(
+      expWp.waylinesWpml.match(
+        /<wpml:executeHeight>([^<]+)<\/wpml:executeHeight>/,
+      )?.[1],
+    );
+    expect(origExecH0).toBeGreaterThan(350);
+    const parsedWp = parseKmzToMission(expWp.kmzBytes);
+    const recompWp = compileMissionToKmz(parsedWp.mission, {
+      djiStrictMode: true,
+    });
+    const newExecH0 = Number(
+      recompWp.waylinesWpml.match(
+        /<wpml:executeHeight>([^<]+)<\/wpml:executeHeight>/,
+      )?.[1],
+    );
+    expect(newExecH0).toBeCloseTo(origExecH0, 2);
+
+    // R1-C02: Strict DJI export -> parseKmzToMission round-trip preserves exact altitude, waypoint count, photo count, and custom left/inclined/vertical facade
+    const allModes: MissionType[] = [
+      'waypoint',
+      'mapping2d',
+      'mapping3d',
+      'mappingStrip',
+      'facade',
+      'mappingPrism',
+      'mappingCylinder',
+      'surfaceInspect',
+      'targetDetection',
+    ];
+    for (const mode of allModes) {
+      const m = createDefaultMission(mode, DEFAULT_DEMO_CENTER, 'm4e');
+      if (mode === 'mappingStrip') m.stripParams!.cuttingDistanceM = 120;
+      if (mode === 'facade') {
+        m.facadeParams!.side = 'left';
+        m.facadeParams!.standoffDistanceM = 28;
+        m.facadeParams!.bottomHeightM = 22;
+        m.facadeParams!.topHeightM = 78;
+        m.facadeParams!.inclinationDeg = 12;
+        m.facadeParams!.scanPattern = 'vertical';
+      }
+      const exported = compileMissionToKmz(m, { djiStrictMode: true });
+      const parsed = parseKmzToMission(exported.kmzBytes);
+      const recompiled = compileMissionToKmz(parsed.mission, {
+        djiStrictMode: true,
+      });
+      expect(parsed.compiled.waypoints.length).toBe(
+        exported.compiled.waypoints.length,
+      );
+      expect(parsed.compiled.stats.photoCount).toBe(exported.stats.photoCount);
+      expect(
+        haversineDistanceM(
+          exported.compiled.waypoints[0],
+          parsed.compiled.waypoints[0],
+        ),
+      ).toBeLessThan(0.05);
+      expect(
+        Math.abs(
+          exported.compiled.waypoints[0].alt - parsed.compiled.waypoints[0].alt,
+        ),
+      ).toBeLessThan(0.05);
+      expect(recompiled.djiCompliance.compliant).toBe(true);
+      if (mode === 'facade') {
+        expect(parsed.mission.type).toBe('facade');
+        expect(parsed.mission.facadeParams?.side).toBe('left');
+        expect(parsed.mission.facadeParams?.scanPattern).toBe('vertical');
+        expect(parsed.mission.facadeParams?.standoffDistanceM).toBeCloseTo(28, 1);
+        expect(parsed.mission.facadeParams?.inclinationDeg).toBeCloseTo(12, 1);
+      }
+    }
+
+    // R1-C03: Pitch-only gimbalRotate does NOT mutate yaw/roll enable flags to 1 on import + re-compile
+    const mGimbal = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm4e');
+    mGimbal.waypoints[0].actions = [
+      { id: 'pitch_only', type: 'gimbalRotate', gimbalPitchDeg: -65 },
+    ];
+    const expGimbal = compileMissionToKmz(mGimbal, { djiStrictMode: true });
+    const parsedGimbal = parseKmzToMission(expGimbal.kmzBytes);
+    expect(parsedGimbal.mission.waypoints[0].actions[0].gimbalPitchDeg).toBe(-65);
+    expect(
+      parsedGimbal.mission.waypoints[0].actions[0].gimbalYawDeg,
+    ).toBeUndefined();
+    expect(
+      parsedGimbal.mission.waypoints[0].actions[0].gimbalRollDeg,
+    ).toBeUndefined();
+    const recompGimbal = compileMissionToKmz(parsedGimbal.mission, {
+      djiStrictMode: true,
+    });
+    expect(recompGimbal.waylinesWpml).toContain(
+      '<wpml:gimbalYawRotateEnable>0</wpml:gimbalYawRotateEnable>',
+    );
+    expect(recompGimbal.waylinesWpml).toContain(
+      '<wpml:gimbalRollRotateEnable>0</wpml:gimbalRollRotateEnable>',
+    );
+  });
+
+  it('R1-C04, R1-C05, R1-C06, R1-C07, R1-C08: antimeridian NFZ, duplicate/inverted bufferPolygonEnu, 3D NFZ datum, NaN stats guard, and free-text compliance', () => {
+    // R1-C04: Antimeridian ±180° polygon & segment intersection
+    const antiNfz = [
+      { lng: 179.99, lat: -0.01 },
+      { lng: -179.99, lat: -0.01 },
+      { lng: -179.99, lat: 0.01 },
+      { lng: 179.99, lat: 0.01 },
+    ];
+    expect(pointInPolygon({ lng: 179.995, lat: 0 }, antiNfz)).toBe(true);
+    expect(pointInPolygon({ lng: -179.995, lat: 0 }, antiNfz)).toBe(true);
+    expect(pointInPolygon({ lng: 113.94, lat: 0 }, antiNfz)).toBe(false);
+
+    const shenzhenNfz = [
+      { lng: 113.93, lat: 22.53 },
+      { lng: 113.95, lat: 22.53 },
+      { lng: 113.95, lat: 22.55 },
+      { lng: 113.93, lat: 22.55 },
+    ];
+    expect(
+      segmentIntersectsPolygon(
+        { lng: 179.995, lat: 22.54 },
+        { lng: -179.995, lat: 22.54 },
+        shenzhenNfz,
+      ),
+    ).toBe(false);
+    expect(
+      segmentIntersectsPolygon(
+        { lng: 179.98, lat: 0 },
+        { lng: -179.98, lat: 0 },
+        antiNfz,
+      ),
+    ).toBe(true);
+    expect(
+      segmentsIntersect(
+        { lng: 179.99, lat: -0.01 },
+        { lng: -179.99, lat: 0.01 },
+        { lng: 179.99, lat: 0.01 },
+        { lng: -179.99, lat: -0.01 },
+      ),
+    ).toBe(true);
+
+    // R1-C05: Duplicate vertices & double-axis negative offset inversion in bufferPolygonEnu
+    const rectDup = [
+      { east: 0, north: 0 },
+      { east: 100, north: 0 },
+      { east: 100, north: 0 },
+      { east: 100, north: 0 },
+      { east: 100, north: 100 },
+      { east: 0, north: 100 },
+      { east: 0, north: 0 },
+    ];
+    const bufDup = bufferPolygonEnu(rectDup, 10);
+    expect(bufDup).toHaveLength(4);
+    expect(Math.min(...bufDup.map((p) => p.north))).toBeCloseTo(-10, 4);
+    expect(Math.max(...bufDup.map((p) => p.east))).toBeCloseTo(110, 4);
+
+    const smallSq = [
+      { east: 0, north: 0 },
+      { east: 10, north: 0 },
+      { east: 10, north: 10 },
+      { east: 0, north: 10 },
+    ];
+    for (const negOffset of [-6, -20]) {
+      const clamped = bufferPolygonEnu(smallSq, negOffset);
+      expect(Math.abs(polygonSignedAreaEnu(clamped))).toBeLessThanOrEqual(100);
+      expect(Math.abs(polygonSignedAreaEnu(clamped))).toBeGreaterThan(0);
+    }
+
+    // R1-C06: Normalized 3D NFZ altitude check across relativeToStartPoint, EGM96, and WGS84
+    const highTakeoffNfz: NoFlyZone = {
+      id: 'nfz_high_site',
+      name: 'Helipad 0-120m AGL',
+      minAltM: 0,
+      maxAltM: 120,
+      severity: 'prohibited',
+      polygon: [
+        { lng: 113.94, lat: 22.54 },
+        { lng: 113.95, lat: 22.54 },
+        { lng: 113.95, lat: 22.55 },
+        { lng: 113.94, lat: 22.55 },
+      ],
+    };
+    const mRel = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm4e');
+    mRel.config.takeoffPoint.alt = 500;
+    mRel.config.heightMode = 'relativeToStartPoint';
+    mRel.waypoints.forEach((w) => (w.alt = 60));
+    expect(
+      planMission(mRel, { noFlyZones: [highTakeoffNfz] }).safety.domainStatus
+        .NFZ_CONFLICT,
+    ).toBe('error');
+
+    const mEgm = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm4e');
+    mEgm.config.takeoffPoint.alt = 500;
+    mEgm.config.heightMode = 'EGM96';
+    mEgm.waypoints.forEach((w) => (w.alt = 560)); // Same physical 60m AGL above 500m takeoff
+    expect(
+      planMission(mEgm, { noFlyZones: [highTakeoffNfz] }).safety.domainStatus
+        .NFZ_CONFLICT,
+    ).toBe('error');
+
+    mEgm.waypoints.forEach((w) => (w.alt = 650)); // 150m AGL > 120m NFZ ceiling
+    expect(
+      planMission(mEgm, { noFlyZones: [highTakeoffNfz] }).safety.domainStatus
+        .NFZ_CONFLICT,
+    ).toBe('pass');
+
+    // R1-C07: computeFlightStats never produces NaN photoCount when globalSpeedMs / triggerParam is NaN
+    const mNan = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm4e');
+    mNan.config.globalSpeedMs = NaN;
+    mNan.waypoints.forEach((w) => {
+      w.speedMs = undefined;
+    });
+    const drone = getDroneProfile('m4e');
+    const nanStats = computeFlightStats(mNan, mNan.waypoints, drone, undefined, [
+      {
+        startIndex: 0,
+        endIndex: 1,
+        triggerType: 'multipleTiming',
+        triggerParam: NaN,
+        action: { id: 't_nan', type: 'takePhoto' },
+      },
+    ]);
+    expect(Number.isFinite(nanStats.photoCount)).toBe(true);
+    expect(nanStats.photoCount).toBeGreaterThan(0);
+
+    // R1-C08: Free-text "Infinity" / "NaN" in mission name/author/suffix passes FINITE_NUMERIC_VALUES, while numeric NaN still fails
+    const mInf = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm4e');
+    mInf.name = 'Bridge to Infinity';
+    mInf.author = 'NaN Robotics';
+    mInf.waypoints[0].actions = [
+      { id: 'p_inf', type: 'takePhoto', fileSuffix: 'Infinity_Span_NaN' },
+    ];
+    const infKmz = compileMissionToKmz(mInf, { djiStrictMode: true });
+    expect(infKmz.djiCompliance.compliant).toBe(true);
+    expect(infKmz.djiCompliance.score).toBe(100);
+
+    const badNumKmz = zipSync({
+      'wpmz/template.kml': strToU8(infKmz.templateKml),
+      'wpmz/waylines.wpml': strToU8(
+        infKmz.waylinesWpml.replace(
+          /<wpml:executeHeight>[^<]+<\/wpml:executeHeight>/,
+          '<wpml:executeHeight>NaN</wpml:executeHeight>',
+        ),
+      ),
+    });
+    const badLint = validateDjiWpmlCompliance(badNumKmz, {
+      strictTemplate: true,
+    });
+    expect(badLint.compliant).toBe(false);
+    expect(badLint.issues.some((i) => i.ruleId === 'FINITE_NUMERIC_VALUES')).toBe(
+      true,
+    );
+  });
+
+  it('R3-01: flags 0-waypoint and empty-geometry missions as blocking EMPTY_WAYLINE safety errors while reporting non-compliant 0-Placemark KMZ', () => {
+    const emptyCases: Array<{ type: MissionType; clear: (m: ReturnType<typeof createDefaultMission>) => void }> = [
+      { type: 'waypoint', clear: (m) => { m.waypoints = []; } },
+      { type: 'mapping2d', clear: (m) => { m.areaParams!.polygon = []; } },
+      { type: 'mapping3d', clear: (m) => { m.areaParams!.polygon = []; } },
+      { type: 'mappingStrip', clear: (m) => { m.stripParams!.polyline = []; } },
+      { type: 'facade', clear: (m) => { m.facadeParams!.baseline = []; } },
+      { type: 'surfaceInspect', clear: (m) => { m.surfaceInspectParams!.volumes = []; m.surfaceInspectParams!.samplePoints = []; } },
+      { type: 'targetDetection', clear: (m) => { m.patrolParams!.route = []; m.patrolParams!.polygon = []; } },
+    ];
+
+    for (const tc of emptyCases) {
+      const m = createDefaultMission(tc.type, DEFAULT_DEMO_CENTER, 'm4e');
+      tc.clear(m);
+      const planned = planMission(m);
+      expect(planned.waypoints).toHaveLength(0);
+      expect(planned.safety.passed).toBe(false);
+      expect(planned.safety.errorCount).toBeGreaterThanOrEqual(1);
+      expect(planned.safety.domainStatus.BATTERY_ENDURANCE).toBe('error');
+      expect(planned.safety.issues.some((i) => i.code === 'EMPTY_WAYLINE')).toBe(true);
+
+      const kmz = compileMissionToKmz(m, { djiStrictMode: true });
+      expect(kmz.safety.passed).toBe(false);
+      expect(kmz.djiCompliance.compliant).toBe(false);
+      expect(
+        kmz.djiCompliance.issues.some(
+          (i) => i.ruleId === 'CONTIGUOUS_WAYPOINT_INDEX',
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('R4-C01 & R4-C02: rejects poisoned/malformed ExtendedData with prototype-safe XML fallback and enforces W3C XML 1.0 C0/non-char safety', () => {
+    const base = compileMissionToKmz(
+      createDefaultMission('mapping2d', DEFAULT_DEMO_CENTER, 'm4e'),
+    );
+    const origWpCount = base.compiled.waypoints.length;
+
+    // R4-C01a: Incomplete ExtendedData JSON falls back to WPML XML reconstruction without losing waypoints or crashing re-compile
+    const incompleteTpl = base.templateKml.replace(
+      /<!\[CDATA\[[\s\S]*?\]\]>/,
+      '<![CDATA[{"type":"waypoint","config":{"takeoffPoint":{}}}]]>',
+    );
+    const incompleteKmz = zipSync({
+      'wpmz/template.kml': strToU8(incompleteTpl),
+      'wpmz/waylines.wpml': strToU8(base.waylinesWpml),
+    });
+    const parsedIncomplete = parseKmzToMission(incompleteKmz);
+    expect(parsedIncomplete.warnings.length).toBeGreaterThanOrEqual(1);
+    expect(parsedIncomplete.mission.id).toBeTruthy();
+    expect(parsedIncomplete.mission.name).toBeTruthy();
+    expect(parsedIncomplete.mission.droneId).toBe('m4e');
+    expect(parsedIncomplete.compiled.waypoints).toHaveLength(origWpCount);
+    expect(() => compileMissionToKmz(parsedIncomplete.mission)).not.toThrow();
+
+    // R4-C01b: Prototype-pollution & bogus enums in ExtendedData are rejected cleanly
+    const protoPayload =
+      '{"id":"proto","name":"Proto","type":"bogus","droneId":"__proto__","__proto__":{"polluted":true},"config":{"takeoffPoint":{"lng":113.94,"lat":22.54,"alt":0},"heightMode":"bogus"}}';
+    const protoTpl = base.templateKml.replace(
+      /<!\[CDATA\[[\s\S]*?\]\]>/,
+      `<![CDATA[${protoPayload}]]>`,
+    );
+    const protoKmz = zipSync({
+      'wpmz/template.kml': strToU8(protoTpl),
+      'wpmz/waylines.wpml': strToU8(base.waylinesWpml),
+    });
+    const parsedProto = parseKmzToMission(protoKmz);
+    expect(
+      Object.prototype.hasOwnProperty.call(parsedProto.mission, '__proto__'),
+    ).toBe(false);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(parsedProto.mission.type).toBe('mapping2d');
+    expect(parsedProto.mission.config.heightMode).toBe('relativeToStartPoint');
+    expect(compileMissionToKmz(parsedProto.mission).djiCompliance.compliant).toBe(
+      true,
+    );
+
+    // R4-C02: Illegal W3C XML 1.0 C0 controls & U+FFFE/U+FFFF stripped by compiler and flagged by compliance linter
+    const c0Mission = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm4e');
+    c0Mission.name = 'Tower\x07Survey\uFFFF';
+    c0Mission.waypoints[0].actions = [
+      { id: 'c0_shot', type: 'takePhoto', fileSuffix: 'shot\x0b1\x00' },
+    ];
+    for (const strict of [false, true]) {
+      const compiledC0 = compileMissionToKmz(c0Mission, { djiStrictMode: strict });
+      // eslint-disable-next-line no-control-regex
+      const illegalXml10Re = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/;
+      expect(illegalXml10Re.test(compiledC0.templateKml)).toBe(false);
+      expect(illegalXml10Re.test(compiledC0.waylinesWpml)).toBe(false);
+      expect(compiledC0.djiCompliance.compliant).toBe(true);
+      expect(compiledC0.djiCompliance.score).toBe(100);
+    }
+
+    // Raw external KMZ containing illegal C0 byte \x07 in XML MUST fail ARCHIVE_XML_NAMESPACE compliance
+    const rawIllegalKmz = zipSync({
+      'wpmz/template.kml': strToU8(
+        base.templateKml.replace('<name>', '<name>Bad\x07'),
+      ),
+      'wpmz/waylines.wpml': strToU8(base.waylinesWpml),
+    });
+    const illegalLint = validateDjiWpmlCompliance(rawIllegalKmz, {
+      strictTemplate: true,
+    });
+    expect(illegalLint.compliant).toBe(false);
+    expect(
+      illegalLint.issues.some((i) => i.ruleId === 'ARCHIVE_XML_NAMESPACE'),
+    ).toBe(true);
+  });
+
+  it('D1 & D2: losslessly reconstructs legacy v1.1.0 strict-mode survey KMZs (globalHeight=60 vs executeHeight=80/75) and rejects <2 distinct waypoints across compliance & safety', () => {
+    // ---- D1: Emulate exact v1.1.0 strict-mode template.kml (globalShootHeight/globalHeight=60.00, no ExtendedData) ----
+    const legacySurveyModes: MissionType[] = ['mapping2d', 'mapping3d', 'mappingStrip'];
+    for (const datum of ['relativeToStartPoint', 'EGM96'] as const) {
+      for (const mode of legacySurveyModes) {
+        const m = createDefaultMission(mode, DEFAULT_DEMO_CENTER, 'm30');
+        m.config.heightMode = datum;
+        if (mode === 'mappingStrip') {
+          m.stripParams!.cuttingDistanceM = 120;
+        }
+        const currentStrict = compileMissionToKmz(m, { djiStrictMode: true });
+        // Rewrite template.kml globalShootHeight / surfaceRelativeHeight / globalHeight back to v1.1.0's 60.00
+        const v110StrictTemplate = currentStrict.templateKml
+          .replace(
+            /<wpml:globalShootHeight>[^<]+<\/wpml:globalShootHeight>/,
+            '<wpml:globalShootHeight>60.00</wpml:globalShootHeight>',
+          )
+          .replace(
+            /<wpml:surfaceRelativeHeight>[^<]+<\/wpml:surfaceRelativeHeight>/,
+            '<wpml:surfaceRelativeHeight>60.00</wpml:surfaceRelativeHeight>',
+          )
+          .replace(
+            /<wpml:globalHeight>[^<]+<\/wpml:globalHeight>/,
+            '<wpml:globalHeight>60.00</wpml:globalHeight>',
+          );
+        const v110Kmz = zipSync({
+          'wpmz/template.kml': strToU8(v110StrictTemplate),
+          'wpmz/waylines.wpml': strToU8(currentStrict.waylinesWpml),
+        });
+
+        const parsed = parseKmzToMission(v110Kmz);
+        expect(parsed.mission.type).toBe(mode);
+        expect(parsed.compiled.waypoints.length).toBe(
+          currentStrict.compiled.waypoints.length,
+        );
+        expect(parsed.compiled.stats.photoCount).toBe(currentStrict.stats.photoCount);
+
+        let maxShiftM = 0;
+        let maxAltDiffM = 0;
+        for (let i = 0; i < currentStrict.compiled.waypoints.length; i++) {
+          const a = currentStrict.compiled.waypoints[i]!;
+          const b = parsed.compiled.waypoints[i]!;
+          maxShiftM = Math.max(maxShiftM, haversineDistanceM(a, b));
+          maxAltDiffM = Math.max(maxAltDiffM, Math.abs(a.alt - b.alt));
+        }
+        expect(maxShiftM).toBeLessThan(0.02);
+        expect(maxAltDiffM).toBeLessThan(0.02);
+
+        const recompiled = compileMissionToKmz(parsed.mission, { djiStrictMode: true });
+        expect(recompiled.djiCompliance.compliant).toBe(true);
+        expect(recompiled.djiCompliance.score).toBe(100);
+      }
+    }
+
+    // Also verify stripped-ExtendedData mappingPrism / mappingCylinder with top-cap preserves layer count & top-cap
+    for (const solidMode of ['mappingPrism', 'mappingCylinder'] as const) {
+      const mSolid = createDefaultMission(solidMode, DEFAULT_DEMO_CENTER, 'm30');
+      const expSolid = compileMissionToKmz(mSolid);
+      const strippedSolidKmz = zipSync({
+        'wpmz/template.kml': strToU8(
+          expSolid.templateKml
+            .replace(/<ExtendedData>[\s\S]*?<\/ExtendedData>/, '')
+            .replace(
+              /<wpml:globalHeight>[^<]+<\/wpml:globalHeight>/,
+              '<wpml:globalHeight>60.00</wpml:globalHeight>',
+            ),
+        ),
+        'wpmz/waylines.wpml': strToU8(expSolid.waylinesWpml),
+      });
+      const parsedSolid = parseKmzToMission(strippedSolidKmz);
+      expect(parsedSolid.mission.solidParams?.includeTopCap).toBe(true);
+      expect(parsedSolid.compiled.waypoints.length).toBe(
+        expSolid.compiled.waypoints.length,
+      );
+    }
+
+    // ---- D2a: Single-waypoint mission MUST fail both DJI compliance & pre-flight safety ----
+    const singleWp = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm30');
+    singleWp.waypoints = [singleWp.waypoints[0]!];
+    const singleRes = compileMissionToKmz(singleWp, { djiStrictMode: true });
+    expect(singleRes.djiCompliance.compliant).toBe(false);
+    expect(singleRes.djiCompliance.score).toBeLessThan(100);
+    expect(
+      singleRes.djiCompliance.issues.some(
+        (i) => i.ruleId === 'CONTIGUOUS_WAYPOINT_INDEX' && i.actualValue === 1,
+      ),
+    ).toBe(true);
+    expect(singleRes.safety.passed).toBe(false);
+    expect(
+      singleRes.safety.issues.some(
+        (i) => i.code === 'INSUFFICIENT_WAYPOINTS' && i.severity === 'error',
+      ),
+    ).toBe(true);
+
+    // ---- D2b: 2 coincident waypoints 1.5 mm (< 0.6 m) apart collapse to 1 Placemark and MUST ALSO fail ----
+    const dupWp = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm30');
+    const p0 = dupWp.waypoints[0]!;
+    const p1Near = enuToWgs84({ east: 0.0015, north: 0, up: 0 }, p0);
+    dupWp.waypoints = [
+      { ...p0, index: 0 },
+      { ...p0, id: 'wp_dup_15mm', index: 1, lng: p1Near.lng, lat: p1Near.lat },
+    ];
+    const dupRes = compileMissionToKmz(dupWp, { djiStrictMode: true });
+    expect((dupRes.waylinesWpml.match(/<Placemark>/g) ?? []).length).toBe(1);
+    expect(dupRes.djiCompliance.compliant).toBe(false);
+    expect(
+      dupRes.djiCompliance.issues.some(
+        (i) => i.ruleId === 'CONTIGUOUS_WAYPOINT_INDEX' && i.actualValue === 1,
+      ),
+    ).toBe(true);
+    expect(dupRes.safety.passed).toBe(false);
+    expect(
+      dupRes.safety.issues.some((i) => i.code === 'INSUFFICIENT_WAYPOINTS'),
+    ).toBe(true);
+
+    // ---- D2c: 2 waypoints separated by >= 0.6 m pass 100/100 cleanly ----
+    const twoValid = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm30');
+    const p1Far = enuToWgs84({ east: 5, north: 0, up: 0 }, p0);
+    twoValid.waypoints = [
+      { ...p0, index: 0 },
+      { ...p0, id: 'wp_valid_5m', index: 1, lng: p1Far.lng, lat: p1Far.lat },
+    ];
+    const twoValidRes = compileMissionToKmz(twoValid, { djiStrictMode: true });
+    expect(twoValidRes.djiCompliance.compliant).toBe(true);
+    expect(twoValidRes.djiCompliance.score).toBe(100);
+    expect(twoValidRes.safety.passed).toBe(true);
+
+    // ---- D2d: Multi-pass mission with a 1-WP trailing pass merges into adjacent Folder instead of emitting 1-Placemark Folder ----
+    const multiPassStub = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm30');
+    multiPassStub.waypoints[0]!.passIndex = 0;
+    multiPassStub.waypoints[1]!.passIndex = 0;
+    multiPassStub.waypoints[2]!.passIndex = 0;
+    multiPassStub.waypoints[3]!.passIndex = 1; // 1-WP trailing pass
+    const multiPassRes = compileMissionToKmz(multiPassStub, { djiStrictMode: true });
+    expect(multiPassRes.djiCompliance.compliant).toBe(true);
+    expect(multiPassRes.djiCompliance.score).toBe(100);
   });
 });

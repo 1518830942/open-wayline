@@ -24,6 +24,7 @@ export type IconName =
   | 'axis'
   | 'camera'
   | 'eye'
+  | 'eyeOff'
   | 'play'
   | 'pause'
   | 'stop'
@@ -163,6 +164,10 @@ withDefaults(
     <template v-else-if="name === 'eye'">
       <path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6-10-6-10-6z" />
       <circle cx="12" cy="12" r="2.5" />
+    </template>
+    <template v-else-if="name === 'eyeOff'">
+      <path d="M17.9 17.9A10.6 10.6 0 0 1 12 18c-6.2 0-10-6-10-6a18.4 18.4 0 0 1 5.1-4.9M9.9 6.2A9.8 9.8 0 0 1 12 6c6.2 0 10 6 10 6a18.5 18.5 0 0 1-2.2 3.2" />
+      <path d="M3 3l18 18" />
     </template>
     <template v-else-if="name === 'play'">
       <polygon points="7 5 19 12 7 19" fill="currentColor" stroke="none" />

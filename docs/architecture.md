@@ -21,6 +21,8 @@ open-wayline/
 │   └── server/        # @open-wayline/server — Optional lightweight Node.js REST & stateless KMZ validation/storage server + OpenAPI 3.1
 ├── examples/
 │   └── embed-host.html # Standalone vanilla HTML host demonstrating SDK embedding
+├── scripts/
+│   └── verify-all.mjs  # 7-gate deterministic verification harness (npm run verify)
 └── docs/
     ├── architecture.md
     ├── wpml-spec-coverage.md
@@ -124,7 +126,7 @@ A declarative registry of 17 public hardware profiles (including 4 Dock 2 / Dock
 
 ### 4.2 Geodesy, 15-Arcminute NGA EGM96 & GeoTIFF Elevation Engine
 - **Local ENU Tangent Projection**: Converts `(lon, lat, alt)` geodesics to local East-North-Up Cartesian meters centered at a mission reference origin so polygon offsetting, sweep-line clipping, facade planes, and 3D orbits operate in exact Euclidean geometry before projecting back to WGS84.
-- **Distance, Area & Polygon Math**: Great-circle Haversine/Vincenty distances, forward/reverse bearings, signed shoelace area, winding normalization, centroid extraction, and miter-clamped polygon inset/outset buffering.
+- **Distance, Area, Antimeridian & Polygon Math**: Great-circle Haversine/Vincenty distances, forward/reverse bearings, shortest-arc antimeridian (`±180°`) longitude unwrapping across point-in-polygon and segment-intersection queries, signed shoelace area, winding normalization, centroid extraction, and duplicate-safe miter-clamped polygon inset/outset buffering (with negative-offset double-axis inversion protection).
 - **Embedded 15-Arcminute NGA EGM96 Geoid Undulation**: Embedded `0.25° × 0.25°` (`721 × 1440`) public-domain U.S. NGA / NASA EGM96 grid (`us_nga_egm96_15.tif`, 17 U.S.C. § 105, quantized to `0.02 m` and DEFLATE-compressed ~468 KB, lazy-decoded on first query) with Catmull-Rom bicubic interpolation delivering **`0.0058 m` global RMS** geoid separation (`N`, where `h_WGS84 = H_EGM96 + N`) with zero external data files required.
 - **Client-Side GeoTIFF DEM/DSM Parser**: Uses `geotiff` (MIT) with a direct Float32/Int16 raw TIFF fallback to build an in-memory `ElevationGrid` supporting bilinear ground sampling at any `(lon, lat)`.
 - **5-Mode Altitude Datum Conversion**: Cleanly maps between `relativeToStartPoint`, `EGM96`, `WGS84`, `aboveGroundLevel`, and `realTimeFollowSurface`, plus terrain-following waypoint densification when DEM data is supplied.
@@ -165,8 +167,8 @@ Every plan update runs deterministic safety checks across 6 domains:
 2. **`TERRAIN_CLEARANCE`**: Samples loaded GeoTIFF DEM/DSM along dense route segments to flag terrain collision risks or insufficient AGL buffer.
 3. **`SHUTTER_MOTION_BLUR`**: Verifies that cruise speed does not exceed maximum speed dictated by overlap distance and camera `minShootInterval`.
 4. **`GIMBAL_LIMIT`**: Validates every waypoint's gimbal pitch/yaw command against the selected payload's mechanical limits.
-5. **`NFZ_CONFLICT`**: Performs 2D segment-polygon intersection and 3D altitude envelope checks against user-defined or GeoJSON-imported No-Fly Zones.
-6. **`BATTERY_ENDURANCE`**: Estimates total flight time (including climb/descent, hover actions, and turn deceleration) against the aircraft's usable battery endurance, recommending battery swap split points when exceeded.
+5. **`NFZ_CONFLICT`**: Performs antimeridian-aware 2D segment-polygon intersection and normalized AGL 3D altitude envelope checks against user-defined or GeoJSON-imported No-Fly Zones.
+6. **`BATTERY_ENDURANCE`**: Blocks unflyable 0-waypoint routes (`EMPTY_WAYLINE`) and estimates total flight time (including climb/descent, hover actions, and turn deceleration) against the aircraft's usable battery endurance, recommending battery swap split points when exceeded.
 
 ---
 
@@ -188,17 +190,18 @@ Built with **Vue 3 + TypeScript + Vite + CesiumJS (Apache-2.0)**:
   - External **OGC 3D Tiles (`tileset.json`)** streaming and local **`.glb`/`.gltf`** model upload.
   - Local **GeoTIFF DEM/DSM (`.tif`)** drag-and-drop import wired directly into terrain-following compilation and ground clearance checks.
 - **Procedural 3D Interaction Tools**:
-  - **ENU 3D Gizmo**: Red (East), Green (North), and Blue (Up) procedural Cesium axes with `scene.drillPick` prioritized drag handles attached to the active waypoint's local tangent frame (`Cesium.Transforms.eastNorthUpToFixedFrame`) so handle drags remain reliable even when waylines or 3D buildings cross behind them.
+  - **ENU 3D & 2D Gizmo**: Red (East), Green (North), and Blue (Up) procedural Cesium axes with `scene.drillPick` prioritized drag handles attached to the active waypoint's local tangent frame (`Cesium.Transforms.eastNorthUpToFixedFrame`), supporting orthographic `E`/`N` dragging in `2D` (`SCENE2D`) mode and safe mid-drag `Escape`/`Delete`/`Cmd+Z` cancellation with waypoint-ID locking.
   - **Live Optical FOV Frustum**: Real-time camera pyramid and footprint rendered from `@open-wayline/core`.
-  - **FPV Virtual Drone View**: Positions Cesium's camera at the selected waypoint's exact position, heading, gimbal pitch, and matching optical FOV to preview framing before takeoff.
-  - **Flight Playback Simulator**: Smoothly interpolates an animated procedural drone marker along the mission with a live telemetry HUD.
-- **Diagnostics, Persistence & Responsive UX**:
-  - Interactive SVG Elevation Profile chart (ground vs. flight altitude), clickable Safety Diagnostics strip, NFZ 3D extruded volume editor, and live KMZ Dual-File Inspector modal (`template.kml` + `waylines.wpml`).
-  - Browser **IndexedDB** multi-mission auto-save + sample mission presets, optional server sync, **Dark Tactical** & **Light Clean** themes, **中文 / English** localization, and responsive desktop (`1440x900`) & mobile (`390x844`) layouts.
+  - **FPV Virtual Drone View & Live-Sim FPV**: Positions Cesium's camera at the selected waypoint's exact position, heading, gimbal pitch, and matching optical FOV—or locks first-person camera tracking onto the live animated simulation drone during **Flight Playback** (`LIVE SIM`).
+  - **Flight Playback Simulator**: Smoothly interpolates an animated procedural drone marker along the mission (`1x`/`2x`/`4x`/`5x` speeds) with a live telemetry HUD.
+- **Diagnostics, Undo/Redo, Persistence & Responsive UX**:
+  - Field-coalesced **Undo/Redo (`Cmd/Ctrl+Z`)** across rapid unblurred form/slider edits, plus mid-draw `Cmd+Z` single-vertex pop without exiting polygon/polyline drawing.
+  - Interactive SVG Elevation Profile chart (ground vs. flight altitude), clickable Safety Diagnostics strip (including zero-waypoint `EMPTY_WAYLINE` export blocking), NFZ 3D extruded volume editor, and live KMZ Dual-File Inspector modal (`template.kml` + `waylines.wpml` + Strict DJI Compliance panel).
+  - Immediate-flush Browser **IndexedDB** (`openwayline_db`) multi-mission auto-save + deduplicated sample presets, optional dual-stack server sync (`http://localhost:3100/api`) with an interactive **Server Mission Picker** (and `404` stale-row eviction), **Dark Tactical** & **Light Clean** themes, **中文 / English** localization, and responsive desktop (`1440×900`), tablet (`768×1024`) & mobile (`390×844`) layouts.
 
 ---
 
 ## 7. Embeddable SDK & Optional Backend (`packages/sdk` & `apps/server`)
 
 - **`@open-wayline/sdk`**: Publishes both ESM and UMD (`window.OpenWayline`) bundles so any web app (Vue, React, Angular, or server-rendered Java Spring Boot / Go portals) can embed the full 3D workbench inside an origin-verified `iframe` with typed methods and event callbacks. See [`docs/sdk-embedding.md`](./sdk-embedding.md).
-- **`@open-wayline/server`**: A zero-external-database Node.js TypeScript service using `@open-wayline/core` for authoritative server-side `.kmz` safety + DJI hardware compliance validation (`POST /api/kmz/validate?strictTemplate=true`), strict DJI `.kmz` compilation (`GET /api/missions/:id/kmz?djiStrict=true` with `X-OpenWayline-Dji-Compliant` & `X-OpenWayline-Dji-Score` headers), mission CRUD, NFZ storage, and 3D model catalog metadata. Ships with a local JSON/file `StorageAdapter` (`.openwayline-data/`) for instant local startup, a keyed per-ID write/delete concurrency mutex, an AWS SigV4 S3-compatible presigned URL adapter, and an **OpenAPI 3.1** specification (`apps/server/openapi.yaml`) so enterprise Java/Go teams can implement the identical HTTP contract on their existing infrastructure.
+- **`@open-wayline/server`**: A zero-external-database, dual-stack (`[::1]` + `127.0.0.1`) Node.js TypeScript service using `@open-wayline/core` for authoritative server-side `.kmz` safety + DJI hardware compliance validation (`POST /api/kmz/validate?strictTemplate=true`), strict DJI `.kmz` compilation (`GET /api/missions/:id/kmz?djiStrict=true` with `X-OpenWayline-Dji-Compliant` & `X-OpenWayline-Dji-Score` headers and `400 EMPTY_WAYLINE` rejection on 0-waypoint drafts), corrupt-JSON-resilient mission CRUD, NFZ storage, and 3D model catalog metadata. Ships with a local JSON/file `StorageAdapter` (`.openwayline-data/`), a keyed per-ID write/delete concurrency mutex, an RFC 3986 AWS SigV4 S3-compatible presigned URL adapter, publishable `npm pack` metadata (`dist/` + `openapi.yaml`), and an **OpenAPI 3.1** specification (`apps/server/openapi.yaml`).

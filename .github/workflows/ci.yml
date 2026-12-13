@@ -56,6 +56,11 @@ jobs:
       - name: Run unit & integration tests
         run: npm test
 
+      - name: Run 7-gate deterministic verification harness
+        env:
+          CLEAN_ROOM_DENY_REGEX: ${{ vars.CLEAN_ROOM_DENY_REGEX }}
+        run: npm run verify
+
   clean-room-and-license-audit:
     name: Clean-Room Hygiene & License Compliance
     runs-on: ubuntu-latest

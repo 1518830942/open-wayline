@@ -77,35 +77,44 @@ function splitPolylineEnu(
 }
 
 function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
-  if (pts.length < 2 || Math.abs(offsetM) < 1e-6) {
+  if (pts.length < 2 || !Number.isFinite(offsetM) || Math.abs(offsetM) < 1e-6) {
+    return pts.map((p) => ({ ...p }));
+  }
+
+  // Strip consecutive coincident vertices before computing segment normals (R1-C05)
+  const deduped: Point2D[] = [];
+  for (const p of pts) {
+    if (!Number.isFinite(p.east) || !Number.isFinite(p.north)) continue;
+    const prev = deduped[deduped.length - 1];
+    if (!prev || Math.hypot(p.east - prev.east, p.north - prev.north) >= 1e-6) {
+      deduped.push({ east: p.east, north: p.north });
+    }
+  }
+  if (deduped.length < 2) {
     return pts.map((p) => ({ ...p }));
   }
 
   const segNormals: Point2D[] = [];
-  for (let i = 0; i < pts.length - 1; i++) {
-    const dx = pts[i + 1].east - pts[i].east;
-    const dy = pts[i + 1].north - pts[i].north;
+  for (let i = 0; i < deduped.length - 1; i++) {
+    const dx = deduped[i + 1].east - deduped[i].east;
+    const dy = deduped[i + 1].north - deduped[i].north;
     const len = Math.hypot(dx, dy);
-    if (len < 1e-9) {
-      segNormals.push({ east: 0, north: 0 });
-    } else {
-      segNormals.push({ east: dy / len, north: -dx / len });
-    }
+    segNormals.push({ east: dy / len, north: -dx / len });
   }
 
   const out: Point2D[] = [];
-  for (let i = 0; i < pts.length; i++) {
+  for (let i = 0; i < deduped.length; i++) {
     if (i === 0) {
       const n = segNormals[0];
       out.push({
-        east: pts[0].east + n.east * offsetM,
-        north: pts[0].north + n.north * offsetM,
+        east: deduped[0].east + n.east * offsetM,
+        north: deduped[0].north + n.north * offsetM,
       });
-    } else if (i === pts.length - 1) {
+    } else if (i === deduped.length - 1) {
       const n = segNormals[segNormals.length - 1];
       out.push({
-        east: pts[i].east + n.east * offsetM,
-        north: pts[i].north + n.north * offsetM,
+        east: deduped[i].east + n.east * offsetM,
+        north: deduped[i].north + n.north * offsetM,
       });
     } else {
       const n1 = segNormals[i - 1];
@@ -115,8 +124,8 @@ function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
       const bLen = Math.hypot(bx, by);
       if (bLen < 1e-6) {
         out.push({
-          east: pts[i].east + n2.east * offsetM,
-          north: pts[i].north + n2.north * offsetM,
+          east: deduped[i].east + n2.east * offsetM,
+          north: deduped[i].north + n2.north * offsetM,
         });
       } else {
         const ux = bx / bLen;
@@ -124,8 +133,8 @@ function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
         const cosHalf = ux * n2.east + uy * n2.north;
         const scale = Math.min(2.5, 1 / Math.max(0.4, cosHalf));
         out.push({
-          east: pts[i].east + ux * offsetM * scale,
-          north: pts[i].north + uy * offsetM * scale,
+          east: deduped[i].east + ux * offsetM * scale,
+          north: deduped[i].north + uy * offsetM * scale,
         });
       }
     }

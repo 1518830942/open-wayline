@@ -21,13 +21,45 @@ import {
   resolveBridgeExportStrictMode,
 } from '../bridge/sdkBridge';
 import {
+  addWaypointAction,
+  addWaypointAt,
+  applyDemoGeometryForActiveMode,
+  canExportKmz,
+  canUndo,
+  cancelActiveGizmoDrag,
+  clearUndoHistory,
   compileCurrentMission,
   compileKmzSnapshot,
+  compiled,
+  createNewMission,
+  deleteWaypoint,
   djiCompliance,
   djiStrictMode,
+  draftVertices,
+  endCoalescedUndo,
+  ensureNonBlankMissionName,
+  exportCurrentKmz,
+  handleMapClick,
+  handleWaypointEnuDrag,
   importKmzBytes,
+  interactionTool,
+  loadCampusSample,
+  loadMissionIntoEditor,
+  mission,
+  recordCoalescedEdit,
+  redoMission,
+  sanitizeKmzFileName,
+  savedMissions,
+  setTool,
+  switchMissionMode,
+  targetAllCampusVolumes,
+  triggerUiKmzExport,
+  undoMission,
+  updateWaypointAction,
+  updateWaypointAt,
 } from '../store/studioStore';
 import { localizeDjiComplianceIssue, localizeSafetyIssue } from '../i18n/safetyI18n';
+import { zh } from '../i18n/zh';
 import {
   getAllowedGizmoAxesForMission,
   getWaypointVisualAlt,
@@ -232,5 +264,253 @@ describe('OpenWayline Web Studio helpers & hardening', () => {
     const snap = await compileKmzSnapshot();
     expect(snap.djiCompliance.compliant).toBe(false);
     djiStrictMode.value = false;
+  });
+
+  it('coalesces continuous slider/input/action edits into single undo steps without wiping prior mode switches (R1-UX-02)', () => {
+    loadMissionIntoEditor(createCampusPresetMission('waypoint'), false, false);
+    clearUndoHistory();
+    expect(canUndo.value).toBe(false);
+
+    // 1. Waypoint number input typing coalesces into 1 undo step
+    const origAlt = mission.value.waypoints[0]!.alt;
+    updateWaypointAt(0, { alt: 8 }, false, { coalescedKey: 'wp:0:alt' });
+    updateWaypointAt(0, { alt: 88 }, false, { coalescedKey: 'wp:0:alt' });
+    endCoalescedUndo();
+    expect(canUndo.value).toBe(true);
+    expect(mission.value.waypoints[0]!.alt).toBe(88);
+    expect(undoMission()).toBe(true);
+    expect(mission.value.waypoints[0]!.alt).toBe(origAlt);
+    expect(canUndo.value).toBe(false);
+
+    // 2. Add Hover action (3s), edit 3s -> 25s: 1st Undo restores 3s (keeps Hover), 2nd Undo removes Hover
+    const baseActionCount = mission.value.waypoints[0]!.actions.length;
+    addWaypointAction(0, 'hover');
+    const addedHover = mission.value.waypoints[0]!.actions[baseActionCount]!;
+    expect(addedHover.type).toBe('hover');
+    expect(addedHover.hoverTimeSec).toBe(3);
+
+    updateWaypointAction(
+      0,
+      addedHover.id,
+      { hoverTimeSec: 2 },
+      { coalescedKey: `act:0:${addedHover.id}:hoverTimeSec` },
+    );
+    updateWaypointAction(
+      0,
+      addedHover.id,
+      { hoverTimeSec: 25 },
+      { coalescedKey: `act:0:${addedHover.id}:hoverTimeSec` },
+    );
+    endCoalescedUndo();
+    expect(mission.value.waypoints[0]!.actions[baseActionCount]!.hoverTimeSec).toBe(25);
+
+    expect(undoMission()).toBe(true);
+    expect(mission.value.waypoints[0]!.actions).toHaveLength(baseActionCount + 1);
+    expect(mission.value.waypoints[0]!.actions[baseActionCount]!.hoverTimeSec).toBe(3);
+
+    expect(undoMission()).toBe(true);
+    expect(mission.value.waypoints[0]!.actions).toHaveLength(baseActionCount);
+
+    // 3. Switch to Area 2D (98m), drag slider 15 steps to 170m: 1st Undo reverts 170m -> 98m in Area 2D!
+    switchMissionMode('mapping2d');
+    expect(mission.value.type).toBe('mapping2d');
+    const initialAreaAlt = mission.value.areaParams!.altitudeM;
+    expect(initialAreaAlt).toBe(98);
+
+    for (let step = 1; step <= 15; step += 1) {
+      // Simulate Vue v-model.number mutating before @input handler runs
+      mission.value.areaParams!.altitudeM = 98 + Math.round((72 * step) / 15);
+      recordCoalescedEdit('area.altitudeM');
+    }
+    expect(mission.value.areaParams!.altitudeM).toBe(170);
+
+    expect(undoMission()).toBe(true);
+    expect(mission.value.type).toBe('mapping2d');
+    expect(mission.value.areaParams!.altitudeM).toBe(98);
+
+    expect(redoMission()).toBe(true);
+    expect(mission.value.type).toBe('mapping2d');
+    expect(mission.value.areaParams!.altitudeM).toBe(170);
+
+    // Undo slider (170 -> 98), then Undo mode switch (mapping2d -> waypoint)
+    expect(undoMission()).toBe(true);
+    expect(undoMission()).toBe(true);
+    expect(mission.value.type).toBe('waypoint');
+
+    // 4. addWaypointAt from non-waypoint mode commits 1 single undo snapshot (no double-snapshot)
+    switchMissionMode('mapping2d');
+    clearUndoHistory();
+    addWaypointAt({ lng: 113.9435, lat: 22.5328, alt: 0 });
+    expect(mission.value.type).toBe('waypoint');
+    expect(undoMission()).toBe(true);
+    expect(mission.value.type).toBe('mapping2d');
+    expect(canUndo.value).toBe(false);
+  });
+
+  it('clears active drawing tool & draft vertices on interrupted demo geometry or KMZ import (R1-UX-03)', async () => {
+    switchMissionMode('mapping2d');
+    setTool('drawPolygon');
+    handleMapClick({ lng: 113.943, lat: 22.532, alt: 0 });
+    handleMapClick({ lng: 113.944, lat: 22.533, alt: 0 });
+    expect(interactionTool.value).toBe('drawPolygon');
+    expect(draftVertices.value).toHaveLength(2);
+
+    applyDemoGeometryForActiveMode();
+    expect(interactionTool.value).toBe('select');
+    expect(draftVertices.value).toHaveLength(0);
+
+    switchMissionMode('surfaceInspect');
+    setTool('drawPolygon');
+    handleMapClick({ lng: 113.943, lat: 22.532, alt: 0 });
+    targetAllCampusVolumes();
+    expect(interactionTool.value).toBe('select');
+    expect(draftVertices.value).toHaveLength(0);
+
+    // Strict facade KMZ export -> importKmzBytes cancels drawing AND preserves all 26 facade waypoints (U-03 / R1-C02)
+    const facadePreset = createCampusPresetMission('facade');
+    const strictFacade = compileMissionToKmz(facadePreset, { djiStrictMode: true });
+    djiStrictMode.value = true;
+    setTool('drawPolyline');
+    handleMapClick({ lng: 113.943, lat: 22.532, alt: 0 });
+    await importKmzBytes(strictFacade.kmzBytes);
+    expect(interactionTool.value).toBe('select');
+    expect(draftVertices.value).toHaveLength(0);
+    expect(mission.value.facadeParams?.topHeightM).toBeCloseTo(70, 1);
+    expect(djiCompliance.value?.compliant).toBe(true);
+    expect(djiCompliance.value?.score).toBe(100);
+    djiStrictMode.value = false;
+  });
+
+  it('flushes <450ms pending auto-save on fast mission switch and deduplicates deterministic demo presets (R1-UX-04, R1-UX-07, R1-UX-11)', () => {
+    createNewMission('waypoint');
+    const editedId = mission.value.id;
+    mission.value.name = 'CRITICAL UNSAVED EDIT 999';
+    recordCoalescedEdit('mission.name');
+
+    // Immediately switch within 0ms (<450ms debounce) by creating a new mission
+    createNewMission('waypoint');
+    expect(mission.value.id).not.toBe(editedId);
+    const preserved = savedMissions.value.find((m) => m.id === editedId);
+    expect(preserved?.name).toBe('CRITICAL UNSAVED EDIT 999');
+
+    // Clicking demo presets repeatedly reuses deterministic slot IDs without duplicating rows
+    for (let i = 0; i < 5; i += 1) {
+      loadCampusSample('facade');
+      loadCampusSample('mappingPrism');
+    }
+    expect(savedMissions.value.filter((m) => m.id === 'preset_campus_facade')).toHaveLength(1);
+    expect(savedMissions.value.filter((m) => m.id === 'preset_campus_mappingPrism')).toHaveLength(1);
+
+    // Chinese locale completeness (no raw pass/warning/error or English preset tags)
+    expect(zh.bottom.domainStatusLabel).toEqual({
+      pass: '通过',
+      warning: '警告',
+      error: '错误',
+    });
+    for (const preset of CAMPUS_SAMPLE_PRESETS) {
+      expect(preset.tagZh.length).toBeGreaterThan(0);
+    }
+    expect(/[\u4e00-\u9fa5]/.test(zh.left.regionAria)).toBe(true);
+    expect(/[\u4e00-\u9fa5]/.test(zh.right.regionAria)).toBe(true);
+    expect(/[\u4e00-\u9fa5]/.test(zh.bottom.regionAria)).toBe(true);
+    expect(/[\u4e00-\u9fa5]/.test(zh.viewport.simScrubberAria)).toBe(true);
+  });
+
+  it('guards 0-waypoint EMPTY_WAYLINE exports, sanitizes blank KMZ filenames, cancels mid-drag ENU state, and pops draft vertices on mid-draw Undo (R3-01..R3-05)', async () => {
+    // R3-03: KMZ filename sanitization & blank mission name normalization
+    expect(sanitizeKmzFileName('')).toBe('openwayline-mission.kmz');
+    expect(sanitizeKmzFileName('   ')).toBe('openwayline-mission.kmz');
+    expect(sanitizeKmzFileName('___')).toBe('openwayline-mission.kmz');
+    expect(sanitizeKmzFileName('🚁✨')).toBe('openwayline-mission.kmz');
+    expect(sanitizeKmzFileName('  Campus 3D!  ')).toBe('Campus_3D.kmz');
+    expect(sanitizeKmzFileName('园区三维航点')).toBe('园区三维航点.kmz');
+
+    loadMissionIntoEditor(createCampusPresetMission('waypoint'), false, false);
+    mission.value.name = '   ';
+    expect(ensureNonBlankMissionName().length).toBeGreaterThan(0);
+    expect(mission.value.name.trim().length).toBeGreaterThan(0);
+
+    // R3-01: 0-waypoint mission flags EMPTY_WAYLINE safety error & rejects KMZ download cleanly
+    mission.value.waypoints = [];
+    await compileCurrentMission();
+    expect(canExportKmz.value).toBe(false);
+    expect(compiled.value?.safety.passed).toBe(false);
+    const emptyIssue = compiled.value?.safety.issues.find((i) => i.code === 'EMPTY_WAYLINE');
+    expect(emptyIssue).toBeDefined();
+    const zhEmpty = localizeSafetyIssue(emptyIssue!, 'zh');
+    expect(zhEmpty.title).toContain('0 个航点');
+    await expect(exportCurrentKmz()).rejects.toThrow(/EMPTY_WAYLINE/);
+    expect(await triggerUiKmzExport()).toBe(false);
+
+    // D2: 1-waypoint and 2-coincident-waypoint (<0.6m) missions flag INSUFFICIENT_WAYPOINTS & block KMZ export
+    const preset2 = createCampusPresetMission('waypoint');
+    const firstWp = preset2.waypoints[0]!;
+    for (const wps of [
+      [firstWp],
+      [firstWp, { ...firstWp, id: 'wp_coincident', index: 1, lng: firstWp.lng + 1e-8 }],
+    ]) {
+      mission.value.waypoints = wps;
+      await compileCurrentMission();
+      expect(canExportKmz.value).toBe(false);
+      expect(compiled.value?.safety.passed).toBe(false);
+      expect(djiCompliance.value?.compliant).toBe(false);
+      const insIssue = compiled.value?.safety.issues.find(
+        (i) => i.code === 'INSUFFICIENT_WAYPOINTS',
+      );
+      expect(insIssue).toBeDefined();
+      expect(localizeSafetyIssue(insIssue!, 'zh').title).toContain('至少需 2 个');
+      const djiOneIssue = djiCompliance.value?.issues.find(
+        (i) => i.ruleId === 'CONTIGUOUS_WAYPOINT_INDEX',
+      );
+      expect(djiOneIssue).toBeDefined();
+      expect(localizeDjiComplianceIssue(djiOneIssue!, 'zh').message).toContain('1 个有效航点');
+      await expect(exportCurrentKmz()).rejects.toThrow(/INSUFFICIENT_WAYPOINTS/);
+      expect(await triggerUiKmzExport()).toBe(false);
+    }
+
+    // R3-02: Mid-drag Escape reverts pre-drag altitude; mid-drag Delete cancels drag without touching WP #2
+    loadMissionIntoEditor(createCampusPresetMission('waypoint'), false, false);
+    clearUndoHistory();
+    const wp0StartAlt = mission.value.waypoints[0]!.alt; // 36
+    const wp1StartAlt = mission.value.waypoints[1]!.alt; // 48
+    handleWaypointEnuDrag(
+      0,
+      { lng: mission.value.waypoints[0]!.lng, lat: mission.value.waypoints[0]!.lat, alt: 49.9 },
+      'up',
+      false,
+    );
+    expect(mission.value.waypoints[0]!.alt).toBeCloseTo(49.9, 1);
+    expect(cancelActiveGizmoDrag(true)).toBe(true);
+    expect(mission.value.waypoints[0]!.alt).toBe(wp0StartAlt);
+
+    handleWaypointEnuDrag(
+      0,
+      { lng: mission.value.waypoints[0]!.lng, lat: mission.value.waypoints[0]!.lat, alt: 52.0 },
+      'up',
+      false,
+    );
+    deleteWaypoint(0);
+    expect(mission.value.waypoints[0]!.alt).toBe(wp1StartAlt);
+
+    // R3-05: Mid-draw Undo pops last draft vertex without reverting Area 2D -> Waypoint
+    loadMissionIntoEditor(createCampusPresetMission('waypoint'), false, false);
+    clearUndoHistory();
+    switchMissionMode('mapping2d');
+    setTool('drawPolygon');
+    handleMapClick({ lng: 113.943, lat: 22.532, alt: 0 });
+    handleMapClick({ lng: 113.944, lat: 22.533, alt: 0 });
+    expect(draftVertices.value).toHaveLength(2);
+    expect(canUndo.value).toBe(true);
+
+    expect(undoMission()).toBe(true);
+    expect(draftVertices.value).toHaveLength(1);
+    expect(interactionTool.value).toBe('drawPolygon');
+    expect(mission.value.type).toBe('mapping2d');
+
+    expect(undoMission()).toBe(true);
+    expect(draftVertices.value).toHaveLength(0);
+    expect(interactionTool.value).toBe('drawPolygon');
+    expect(mission.value.type).toBe('mapping2d');
+    setTool('select');
   });
 });

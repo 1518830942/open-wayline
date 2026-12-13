@@ -3,16 +3,20 @@ import { ref } from 'vue';
 import type { MissionType } from '@open-wayline/core';
 import { locale, messages, toggleLocale } from '../i18n';
 import {
-  exportCurrentKmz,
+  activeWaypoints,
+  canExportKmz,
   importKmzFile,
+  interactionTool,
   isCompiling,
   kmzModalOpen,
   leftDrawerOpen,
   mission,
   rightDrawerOpen,
+  setTool,
   switchMissionMode,
   theme,
   toggleTheme,
+  triggerUiKmzExport,
 } from '../store/studioStore';
 import AppIcon, { type IconName } from './AppIcon.vue';
 
@@ -57,7 +61,17 @@ function onModeSelectChange(ev: Event): void {
 }
 
 function triggerKmzImport(): void {
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
   kmzInputRef.value?.click();
+}
+
+function openKmzModal(): void {
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
+  kmzModalOpen.value = true;
 }
 
 async function onKmzFilePicked(ev: Event): Promise<void> {
@@ -81,6 +95,7 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
         class="btn btn-icon"
         :class="{ 'btn-active': leftDrawerOpen }"
         :title="messages.header.toggleLeft"
+        :aria-label="messages.header.toggleLeft"
         data-testid="btn-toggle-left"
         @click="toggleLeft"
       >
@@ -111,7 +126,7 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
     </div>
 
     <!-- Center: Mode Switcher (Desktop pill strip / Narrow select) -->
-    <nav class="mode-strip" aria-label="Mission Modes" data-testid="mode-switcher">
+    <nav class="mode-strip" :aria-label="messages.header.modeNavAria" data-testid="mode-switcher">
       <button
         v-for="item in MODE_ITEMS"
         :key="item.type"
@@ -131,7 +146,7 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
       <select
         class="select mode-select"
         :value="mission.type"
-        aria-label="Mission Mode"
+        :aria-label="messages.header.modeSelectAria"
         data-testid="mode-select-mobile"
         @change="onModeSelectChange"
       >
@@ -167,8 +182,9 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
         type="button"
         class="btn"
         :title="messages.header.inspectKmz"
+        :aria-label="messages.header.inspectKmz"
         data-testid="btn-open-kmz-modal"
-        @click="kmzModalOpen = true"
+        @click="openKmzModal"
       >
         <AppIcon name="code" :size="14" />
         <span class="label-desktop">{{ messages.header.inspectKmz }}</span>
@@ -177,9 +193,17 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
       <button
         type="button"
         class="btn btn-primary"
-        :title="messages.header.exportKmz"
+        :disabled="!canExportKmz"
+        :title="
+          activeWaypoints.length === 0
+            ? messages.toast.kmzEmptyError
+            : !canExportKmz
+              ? messages.toast.kmzInsufficientWaypointsError
+              : messages.header.exportKmz
+        "
+        :aria-label="messages.header.exportKmz"
         data-testid="btn-export-kmz"
-        @click="exportCurrentKmz()"
+        @click="triggerUiKmzExport"
       >
         <AppIcon name="download" :size="14" />
         <span class="label-desktop">{{ messages.header.exportKmz }}</span>
@@ -189,6 +213,7 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
         type="button"
         class="btn btn-lang"
         :title="locale === 'en' ? '切换到中文' : 'Switch to English'"
+        :aria-label="locale === 'en' ? '切换到中文' : 'Switch to English'"
         data-testid="btn-toggle-locale"
         @click="toggleLocale"
       >
@@ -199,6 +224,7 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
         type="button"
         class="btn btn-icon"
         :title="theme === 'dark' ? messages.header.themeLight : messages.header.themeDark"
+        :aria-label="theme === 'dark' ? messages.header.themeLight : messages.header.themeDark"
         data-testid="btn-toggle-theme"
         @click="toggleTheme"
       >
@@ -210,6 +236,7 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
         class="btn btn-icon"
         :class="{ 'btn-active': rightDrawerOpen }"
         :title="messages.header.toggleRight"
+        :aria-label="messages.header.toggleRight"
         data-testid="btn-toggle-right"
         @click="toggleRight"
       >

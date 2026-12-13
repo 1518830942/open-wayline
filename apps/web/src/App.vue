@@ -8,8 +8,10 @@ import BottomDrawer from './components/BottomDrawer.vue';
 import KmzInspectorModal from './components/KmzInspectorModal.vue';
 import ToastOverlay from './components/ToastOverlay.vue';
 import {
+  cancelActiveGizmoDrag,
   deleteSelectedWaypoint,
   exitFpvIfActive,
+  flushPendingAutoSave,
   initStudio,
   interactionTool,
   kmzModalOpen,
@@ -28,7 +30,7 @@ function closeMobileDrawers(): void {
   rightDrawerOpen.value = false;
 }
 
-function isEditableElement(target: EventTarget | null): boolean {
+function isFormControlElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
   return (
@@ -39,9 +41,32 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
+/**
+ * Only free-text inputs (`text`, `url`, `search`, `textarea`, `contenteditable`)
+ * use native browser text Undo; range sliders, number inputs, selects, and switches
+ * route `Cmd/Ctrl+Z` directly to `undoMission()` / `redoMission()`.
+ */
+function usesNativeTextUndo(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.tagName === 'TEXTAREA' || target.isContentEditable) return true;
+  if (target.tagName === 'INPUT') {
+    const type = ((target as HTMLInputElement).type || 'text').toLowerCase();
+    return type === 'text' || type === 'url' || type === 'search' || type === 'email';
+  }
+  return false;
+}
+
+function handlePageHide(): void {
+  void flushPendingAutoSave();
+}
+
 function handleGlobalKeyDown(ev: KeyboardEvent): void {
-  // Escape always works to close modal, cancel active draw/pick tool, or exit FPV
+  // Escape always works to cancel active 3D ENU gizmo drag, close modal, cancel draw/pick tool, or exit FPV
   if (ev.key === 'Escape') {
+    if (cancelActiveGizmoDrag(true)) {
+      ev.preventDefault();
+      return;
+    }
     if (kmzModalOpen.value) {
       kmzModalOpen.value = false;
       ev.preventDefault();
@@ -59,13 +84,9 @@ function handleGlobalKeyDown(ev: KeyboardEvent): void {
     return;
   }
 
-  // Never intercept typing shortcuts inside text inputs/selects
-  if (isEditableElement(ev.target)) {
-    return;
-  }
-
   const mod = ev.metaKey || ev.ctrlKey;
   if (mod && ev.key.toLowerCase() === 'z') {
+    if (usesNativeTextUndo(ev.target)) return;
     ev.preventDefault();
     if (ev.shiftKey) {
       redoMission();
@@ -76,8 +97,14 @@ function handleGlobalKeyDown(ev: KeyboardEvent): void {
   }
 
   if (mod && ev.key.toLowerCase() === 'y') {
+    if (usesNativeTextUndo(ev.target)) return;
     ev.preventDefault();
     redoMission();
+    return;
+  }
+
+  // Never intercept Delete/Backspace inside any form control (including number inputs)
+  if (isFormControlElement(ev.target)) {
     return;
   }
 
@@ -91,14 +118,17 @@ function handleGlobalKeyDown(ev: KeyboardEvent): void {
 onMounted(async () => {
   window.addEventListener('resize', syncDrawersToViewport);
   window.addEventListener('keydown', handleGlobalKeyDown);
+  window.addEventListener('pagehide', handlePageHide);
   syncDrawersToViewport();
   initSdkBridge();
   await initStudio();
 });
 
 onUnmounted(() => {
+  void flushPendingAutoSave();
   window.removeEventListener('resize', syncDrawersToViewport);
   window.removeEventListener('keydown', handleGlobalKeyDown);
+  window.removeEventListener('pagehide', handlePageHide);
   destroySdkBridge();
   workerClient.dispose();
 });

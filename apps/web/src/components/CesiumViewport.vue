@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { messages } from '../i18n';
-import { WaylineSceneController } from '../cesium/sceneController';
+import { WaylineSceneController, type SceneViewMode } from '../cesium/sceneController';
 import {
   activeWaypoints,
   compiled,
@@ -17,8 +17,10 @@ import {
   loadGeoTiffFile,
   mission,
   registerSceneController,
+  sceneViewMode,
   selectWaypoint,
   selectedWaypointIndex,
+  setSceneViewMode,
   setSimulationProgress,
   setTool,
   showFov,
@@ -38,7 +40,6 @@ import {
 import AppIcon from './AppIcon.vue';
 
 const containerRef = ref<HTMLDivElement | null>(null);
-const sceneMode = ref<'3d' | '2d' | 'top'>('3d');
 const dragOver = ref(false);
 
 const stats = computed(() => compiled.value?.stats ?? null);
@@ -54,9 +55,8 @@ function formatDistance(m: number): string {
   return m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
 }
 
-function setMode(mode: '3d' | '2d' | 'top'): void {
-  sceneMode.value = mode;
-  getSceneController()?.setSceneMode(mode);
+function setMode(mode: SceneViewMode): void {
+  setSceneViewMode(mode);
 }
 
 function resetNorth(): void {
@@ -72,12 +72,16 @@ function flyCampus(): void {
 }
 
 function cycleSimSpeed(): void {
-  const speeds = [1, 2, 4];
+  const speeds = [1, 2, 4, 5];
   const idx = speeds.indexOf(simSpeedMultiplier.value);
   simSpeedMultiplier.value = speeds[(idx + 1) % speeds.length]!;
 }
 
 function onScrub(ev: Event): void {
+  if (activeWaypoints.value.length < 2) {
+    (ev.target as HTMLInputElement).value = '0';
+    return;
+  }
   const val = Number((ev.target as HTMLInputElement).value);
   setSimulationProgress(val / 1000);
 }
@@ -110,6 +114,9 @@ onMounted(() => {
         cursorReadout.value = pos;
       },
       onWaypointDrag: (idx, pos, axis, isFinal) => handleWaypointEnuDrag(idx, pos, axis, isFinal),
+      onViewModeChange: (next) => {
+        sceneViewMode.value = next;
+      },
     },
     theme.value,
   );
@@ -174,7 +181,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="hud-btn"
-          :class="{ active: sceneMode === '3d' }"
+          :class="{ active: sceneViewMode === '3d' }"
           data-testid="btn-view-3d"
           @click="setMode('3d')"
         >
@@ -183,7 +190,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="hud-btn"
-          :class="{ active: sceneMode === '2d' }"
+          :class="{ active: sceneViewMode === '2d' }"
           data-testid="btn-view-2d"
           @click="setMode('2d')"
         >
@@ -192,7 +199,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="hud-btn"
-          :class="{ active: sceneMode === 'top' }"
+          :class="{ active: sceneViewMode === 'top' }"
           data-testid="btn-view-top"
           @click="setMode('top')"
         >
@@ -205,6 +212,7 @@ onUnmounted(() => {
           type="button"
           class="hud-btn"
           :title="messages.viewport.home"
+          :aria-label="messages.viewport.home"
           data-testid="btn-fly-home"
           @click="flyHome"
         >
@@ -214,6 +222,7 @@ onUnmounted(() => {
           type="button"
           class="hud-btn"
           :title="messages.viewport.resetNorth"
+          :aria-label="messages.viewport.resetNorth"
           @click="resetNorth"
         >
           <AppIcon name="compass" :size="14" />
@@ -222,6 +231,7 @@ onUnmounted(() => {
           type="button"
           class="hud-btn"
           :title="messages.viewport.campus"
+          :aria-label="messages.viewport.campus"
           @click="flyCampus"
         >
           <AppIcon name="building" :size="14" />
@@ -277,18 +287,24 @@ onUnmounted(() => {
           type="button"
           class="btn btn-sm"
           :title="messages.viewport.prevWp"
+          :aria-label="messages.viewport.prevWp"
           data-testid="btn-fpv-prev"
           @click="stepFpvWaypoint(-1)"
         >
           ‹
         </button>
         <span class="mono">
-          FPV · #{{ (selectedWaypointIndex ?? 0) + 1 }} / {{ activeWaypoints.length }}
+          FPV · #{{
+            ((simTelemetry ? simTelemetry.currentWaypointIdx : selectedWaypointIndex) ?? 0) + 1
+          }}
+          / {{ activeWaypoints.length }}
         </span>
+        <span v-if="simPlaying" class="badge badge-pass mono">{{ messages.viewport.fpvSimLive }}</span>
         <button
           type="button"
           class="btn btn-sm"
           :title="messages.viewport.nextWp"
+          :aria-label="messages.viewport.nextWp"
           data-testid="btn-fpv-next"
           @click="stepFpvWaypoint(1)"
         >
@@ -348,7 +364,9 @@ onUnmounted(() => {
         <button
           type="button"
           class="btn btn-sm btn-icon"
+          :disabled="activeWaypoints.length < 2"
           :title="messages.viewport.stopSim"
+          :aria-label="messages.viewport.stopSim"
           data-testid="btn-sim-stop"
           @click="stopSimulation"
         >
@@ -359,12 +377,20 @@ onUnmounted(() => {
           type="range"
           min="0"
           max="1000"
+          :disabled="activeWaypoints.length < 2"
           :value="Math.round(simProgress * 1000)"
-          aria-label="Flight Simulation Scrubber"
+          :aria-label="messages.viewport.simScrubberAria"
           data-testid="slider-sim-progress"
           @input="onScrub"
         />
-        <button type="button" class="btn btn-sm mono" @click="cycleSimSpeed">
+        <button
+          type="button"
+          class="btn btn-sm mono"
+          :title="messages.viewport.simSpeedTitle"
+          :aria-label="messages.viewport.simSpeedTitle"
+          data-testid="btn-sim-speed"
+          @click="cycleSimSpeed"
+        >
           {{ simSpeedMultiplier }}x
         </button>
       </div>
@@ -564,6 +590,11 @@ onUnmounted(() => {
   width: 115px;
   accent-color: var(--accent);
   cursor: pointer;
+}
+
+.sim-slider:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .sim-telemetry {

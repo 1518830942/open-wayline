@@ -141,6 +141,19 @@ export function localizeDjiComplianceIssue(
         locationLabel,
         message: '首尾航点必须使用定点停顿转弯且转弯半径为 0。',
       };
+    case 'CONTIGUOUS_WAYPOINT_INDEX':
+      return {
+        ruleLabel,
+        locationLabel,
+        message:
+          actual === '0' ||
+          actual.toLowerCase().includes('empty') ||
+          issue.message.toLowerCase().includes('zero waypoint')
+            ? '航线目录包含 0 个有效航点（<Placemark>），无法生成可执行航线。'
+            : actual === '1' || issue.message.toLowerCase().includes('only 1 waypoint')
+              ? '航线目录仅包含 1 个有效航点（<Placemark>），大疆飞控要求每条可执行航线至少包含 2 个间距 ≥ 0.6m 的航点。'
+              : `航点序号 wpml:index 必须从 0 开始连续递增${actual ? `（当前值：${actual}）` : ''}。`,
+      };
     default:
       return {
         ruleLabel,
@@ -195,6 +208,27 @@ export function localizeSafetyIssue(
   const actual = fmtNum(issue.actualValue);
   const limit = fmtNum(issue.limitValue);
   const unit = issue.unit ?? '';
+
+  if (
+    issue.code === 'EMPTY_WAYLINE' ||
+    issue.code.toUpperCase().includes('EMPTY') ||
+    issue.code.toUpperCase().includes('ZERO_WAYPOINT')
+  ) {
+    return {
+      domainLabel,
+      title: '空航线（0 个航点，禁止导出/起飞）',
+      message: '当前任务包含 0 个有效航点，请先在三维场景中添加航点或绘制有效作业区域。',
+    };
+  }
+
+  if (issue.code === 'INSUFFICIENT_WAYPOINTS') {
+    return {
+      domainLabel,
+      title: '有效航点不足（至少需 2 个间距 ≥ 0.6m 的航点）',
+      message:
+        '大疆飞控与机场要求航线至少包含 2 个间距不小于 0.6 米的有效航点，请补充或拉开航点距离后再导出。',
+    };
+  }
 
   switch (issue.domain) {
     case 'ALTITUDE_LIMIT':

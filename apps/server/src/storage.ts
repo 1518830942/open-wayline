@@ -71,15 +71,34 @@ async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void
   await rename(tempPath, filePath);
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 async function readJsonFile<T>(filePath: string): Promise<T | null> {
+  let raw: string;
   try {
-    const raw = await readFile(filePath, 'utf8');
-    return JSON.parse(raw) as T;
+    raw = await readFile(filePath, 'utf8');
   } catch (err) {
     if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT') {
       return null;
     }
     throw err;
+  }
+
+  if (!raw.trim()) {
+    return null;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainRecord(parsed) || typeof parsed.id !== 'string' || !parsed.id) {
+      return null;
+    }
+    return parsed as T;
+  } catch {
+    // Isolate truncated or corrupted JSON files so a single bad file cannot take down listings or KMZ compilation
+    return null;
   }
 }
 

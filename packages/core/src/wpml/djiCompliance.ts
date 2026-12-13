@@ -79,14 +79,43 @@ const STOP_TURN_MODES = new Set([
   'toPointAndStopWithContinuityCurvature',
 ]);
 
+/**
+ * Matches characters illegal in W3C XML 1.0 §2.2 `Char`, which C `libexpat`
+ * (Android ExpatPullParser on DJI RC Plus / RC Pro) rejects as malformed XML (R4-C02).
+ */
+const ILLEGAL_XML10_CHAR_TEST_RE =
+  // eslint-disable-next-line no-control-regex
+  /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+const FREE_TEXT_STRING_TAGS = new Set([
+  'name',
+  'description',
+  'wpml:author',
+  'wpml:fileSuffix',
+  'wpml:directoryName',
+  'wpml:actionUUID',
+  'wpml:orientedFilePath',
+  'wpml:orientedFileMD5',
+  'wpml:payloadLensIndex',
+  'wpml:imageFormat',
+  'wpml:targetDetectionTypes',
+  'value',
+]);
+
 function hasNonFiniteTagToken(xml: string): boolean {
-  // Strip CDATA payloads before inspecting XML tag text (V11-04)
-  const withoutCdata = xml.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '');
-  const tagTextRe = />([^<]+)</g;
+  // Strip CDATA payloads and XML comments before inspecting XML leaf tag text (V11-04, R1-C08)
+  const withoutCdata = xml
+    .replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const leafTagRe =
+    /<([A-Za-z_][\w:.-]*)(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>([^<]+)<\/\1>/g;
   const nonFiniteTokenRe = /(?:^|[\s,])(?:NaN|[+-]?Infinity)(?=$|[\s,])/i;
   let match: RegExpExecArray | null;
-  while ((match = tagTextRe.exec(withoutCdata)) !== null) {
-    if (nonFiniteTokenRe.test(match[1])) {
+  while ((match = leafTagRe.exec(withoutCdata)) !== null) {
+    if (FREE_TEXT_STRING_TAGS.has(match[1])) {
+      continue;
+    }
+    if (nonFiniteTokenRe.test(match[2])) {
       return true;
     }
   }
@@ -169,7 +198,26 @@ export function validateDjiWpmlCompliance(
   const tplXml = strFromU8(tplBytes);
   const wlXml = strFromU8(wlBytes);
 
-  // Rule 1: Valid XML & WPML 1.0.6 namespaces
+  // Rule 1: Valid W3C XML 1.0 & WPML 1.0.6 namespaces (including C0 control / U+FFFE-FFFF check for C libexpat, R4-C02)
+  if (ILLEGAL_XML10_CHAR_TEST_RE.test(tplXml)) {
+    fail({
+      ruleId: 'ARCHIVE_XML_NAMESPACE',
+      severity: 'error',
+      file: 'template.kml',
+      message:
+        'template.kml contains illegal W3C XML 1.0 control or non-character code points rejected by DJI Expat XML parsers.',
+    });
+  }
+  if (ILLEGAL_XML10_CHAR_TEST_RE.test(wlXml)) {
+    fail({
+      ruleId: 'ARCHIVE_XML_NAMESPACE',
+      severity: 'error',
+      file: 'waylines.wpml',
+      message:
+        'waylines.wpml contains illegal W3C XML 1.0 control or non-character code points rejected by DJI Expat XML parsers.',
+    });
+  }
+
   const tplValid = XMLValidator.validate(tplXml);
   if (tplValid !== true) {
     fail({
@@ -497,15 +545,22 @@ export function validateDjiWpmlCompliance(
     const placemarks = asArray<Record<string, unknown>>(
       folder.Placemark as Record<string, unknown>[],
     );
-    if (placemarks.length === 0) {
+    if (placemarks.length < 2) {
       fail({
         ruleId: 'CONTIGUOUS_WAYPOINT_INDEX',
         severity: 'error',
         file: 'waylines.wpml',
         folderIndex: fIdx,
-        message: `Folder #${fIdx} contains zero waypoint <Placemark> elements.`,
+        actualValue: placemarks.length,
+        expected: '>= 2',
+        message:
+          placemarks.length === 0
+            ? `Folder #${fIdx} contains zero waypoint <Placemark> elements (DJI WPML 1.0.6 requires at least 2 waypoints per executable wayline).`
+            : `Folder #${fIdx} contains only 1 waypoint <Placemark>; DJI flight controllers require at least 2 distinct waypoints per executable wayline.`,
       });
-      continue;
+      if (placemarks.length === 0) {
+        continue;
+      }
     }
 
     interface ParsedWp {

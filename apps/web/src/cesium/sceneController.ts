@@ -45,12 +45,15 @@ export interface LoadedAssetItem {
   visible: boolean;
 }
 
+export type SceneViewMode = '3d' | '2d' | 'top';
+
 export interface SceneCallbacks {
   onSelectWaypoint: (index: number | null) => void;
   onMapClick: (pos: GeoPoint3D) => void;
   onFinishDraw: () => void;
   onCursorMove: (pos: CursorReadout | null) => void;
   onWaypointDrag: (index: number, pos: GeoPoint3D, axis: EnuAxis, final: boolean) => void;
+  onViewModeChange?: (mode: SceneViewMode) => void;
 }
 
 interface SavedCameraPose {
@@ -113,10 +116,16 @@ export class WaylineSceneController {
 
   private tilesets = new Map<string, Cesium.Cesium3DTileset>();
   private gltfObjectUrls = new Map<string, string>();
+  private gltfCenters = new Map<string, GeoPoint3D>();
   private clickHandler: Cesium.ScreenSpaceEventHandler | null = null;
+  private removeCameraSyncListener: (() => void) | null = null;
+  private removeMorphSyncListener: (() => void) | null = null;
 
+  private currentViewMode: SceneViewMode = '3d';
   private interactionTool: MapInteractionTool = 'select';
   private selectedWaypointIndex: number | null = null;
+  private dragLockedIndex: number | null = null;
+  private dragLockedWpId: string | null = null;
   private fpvSavedCamera: SavedCameraPose | null = null;
   private fpvActive = false;
   private userGizmoVisible = true;
@@ -204,20 +213,111 @@ export class WaylineSceneController {
 
     this.fovRenderer = new FovFrustumRenderer(this.viewer, initialTheme);
     this.gizmo = new EnuGizmoController(this.viewer, {
+      onDragStart: () => {
+        const idx = this.selectedWaypointIndex;
+        this.dragLockedIndex = idx;
+        this.dragLockedWpId =
+          idx !== null && idx >= 0 && idx < this.lastRenderedWaypoints.length
+            ? (this.lastRenderedWaypoints[idx]?.id ?? null)
+            : null;
+      },
       onDrag: (pos, axis) => {
-        if (this.selectedWaypointIndex !== null) {
-          this.callbacks.onWaypointDrag(this.selectedWaypointIndex, pos, axis, false);
+        const idx = this.selectedWaypointIndex;
+        if (
+          idx === null ||
+          idx !== this.dragLockedIndex ||
+          (this.dragLockedWpId !== null &&
+            (this.lastRenderedWaypoints[idx]?.id ?? null) !== this.dragLockedWpId)
+        ) {
+          this.cancelGizmoDrag();
+          return;
         }
+        this.callbacks.onWaypointDrag(idx, pos, axis, false);
       },
       onDragEnd: (pos, axis) => {
-        if (this.selectedWaypointIndex !== null) {
-          this.callbacks.onWaypointDrag(this.selectedWaypointIndex, pos, axis, true);
+        const idx = this.selectedWaypointIndex;
+        const lockedIdx = this.dragLockedIndex;
+        const lockedId = this.dragLockedWpId;
+        this.dragLockedIndex = null;
+        this.dragLockedWpId = null;
+        if (
+          idx === null ||
+          idx !== lockedIdx ||
+          (lockedId !== null && (this.lastRenderedWaypoints[idx]?.id ?? null) !== lockedId)
+        ) {
+          return;
         }
+        this.callbacks.onWaypointDrag(idx, pos, axis, true);
       },
     });
 
     this.bindInteractionHandlers();
+    this.removeCameraSyncListener = this.viewer.camera.moveEnd.addEventListener(() => {
+      this.syncViewModeFromCamera();
+    });
+    this.removeMorphSyncListener = this.viewer.scene.morphComplete.addEventListener(() => {
+      this.syncViewModeFromCamera();
+    });
     this.flyToCampus(0);
+  }
+
+  private emitViewMode(next: SceneViewMode): void {
+    if (this.currentViewMode !== next) {
+      this.currentViewMode = next;
+      this.callbacks.onViewModeChange?.(next);
+    }
+  }
+
+  private syncViewModeFromCamera(): void {
+    const mode = this.viewer.scene.mode;
+    if (mode === Cesium.SceneMode.SCENE2D) {
+      this.emitViewMode('2d');
+      return;
+    }
+    if (mode === Cesium.SceneMode.SCENE3D) {
+      if (this.fpvActive) {
+        this.emitViewMode('3d');
+        return;
+      }
+      if (this.currentViewMode === 'top') {
+        if (this.viewer.camera.pitch > Cesium.Math.toRadians(-80)) {
+          this.emitViewMode('3d');
+        }
+      } else if (this.currentViewMode === '2d') {
+        this.emitViewMode('3d');
+      }
+    }
+  }
+
+  getViewMode(): SceneViewMode {
+    return this.currentViewMode;
+  }
+
+  private getActiveFramingTarget(): { lng: number; lat: number; radiusM: number } {
+    const wps = this.lastRenderedWaypoints;
+    if (wps.length > 0) {
+      const pts = wps.map((wp) =>
+        Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, getWaypointVisualAlt(wp, this.lastHeightMode)),
+      );
+      const sphere = Cesium.BoundingSphere.fromPoints(pts);
+      const carto = Cesium.Cartographic.fromCartesian(sphere.center);
+      if (
+        carto &&
+        Number.isFinite(carto.longitude) &&
+        Number.isFinite(carto.latitude)
+      ) {
+        return {
+          lng: Cesium.Math.toDegrees(carto.longitude),
+          lat: Cesium.Math.toDegrees(carto.latitude),
+          radiusM: Math.max(85, sphere.radius),
+        };
+      }
+    }
+    return {
+      lng: DEMO_CAMPUS_CENTER.lng,
+      lat: DEMO_CAMPUS_CENTER.lat,
+      radiusM: 95,
+    };
   }
 
   private installOfflineBaseLayer(theme: EditorTheme): void {
@@ -290,6 +390,16 @@ export class WaylineSceneController {
     this.gizmo.setVisible(visible && !this.fpvActive);
   }
 
+  isGizmoDragging(): boolean {
+    return this.gizmo.isDragging();
+  }
+
+  cancelGizmoDrag(): boolean {
+    this.dragLockedIndex = null;
+    this.dragLockedWpId = null;
+    return this.gizmo.cancelDrag();
+  }
+
   setFovVisible(visible: boolean): void {
     this.userFovVisible = visible;
     this.fovRenderer.setVisible(visible && !this.fpvActive);
@@ -299,18 +409,54 @@ export class WaylineSceneController {
     this.fovRenderer.render(frustum);
   }
 
-  setSceneMode(mode: '3d' | '2d' | 'top'): void {
+  setSceneMode(mode: SceneViewMode): void {
     this.viewer.camera.cancelFlight();
+    this.viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    if (this.viewer.scene.mode === Cesium.SceneMode.MORPHING) {
+      this.viewer.scene.completeMorph();
+    }
+
+    const frame = this.getActiveFramingTarget();
+
     if (mode === '2d') {
-      this.viewer.scene.morphTo2D(0.4);
+      if (this.viewer.scene.mode !== Cesium.SceneMode.SCENE2D) {
+        // Synchronous morph (duration = 0) prevents SceneMode.MORPHING race & 31,000km space zoom
+        this.viewer.scene.morphTo2D(0);
+      }
+      this.emitViewMode('2d');
+      // Re-center 2D orthographic camera directly on active mission / campus (fixes off-center 3D-camera-position drift)
+      this.viewer.camera.setView({
+        destination: Cesium.Cartesian3.fromDegrees(
+          frame.lng,
+          frame.lat,
+          Math.max(360, frame.radiusM * 3.2),
+        ),
+        orientation: {
+          heading: 0,
+          pitch: -Cesium.Math.PI_OVER_TWO,
+          roll: 0,
+        },
+      });
     } else if (mode === '3d') {
-      this.viewer.scene.morphTo3D(0.4);
+      if (this.viewer.scene.mode !== Cesium.SceneMode.SCENE3D) {
+        this.viewer.scene.morphTo3D(0);
+      }
+      this.emitViewMode('3d');
+      if (this.lastRenderedWaypoints.length > 0) {
+        this.flyToMission(this.lastRenderedWaypoints, this.lastHeightMode);
+      } else {
+        this.flyToCampus(0.55);
+      }
     } else {
-      this.viewer.scene.morphTo3D(0.25);
+      if (this.viewer.scene.mode !== Cesium.SceneMode.SCENE3D) {
+        // Must complete morph synchronously BEFORE camera.flyTo so 2D -> Top never aborts the 3D morph
+        this.viewer.scene.morphTo3D(0);
+      }
+      this.emitViewMode('top');
       const center = Cesium.Cartesian3.fromDegrees(
-        DEMO_CAMPUS_CENTER.lng,
-        DEMO_CAMPUS_CENTER.lat,
-        320,
+        frame.lng,
+        frame.lat,
+        Math.max(320, frame.radiusM * 3.0),
       );
       this.viewer.camera.flyTo({
         destination: center,
@@ -319,7 +465,7 @@ export class WaylineSceneController {
           pitch: Cesium.Math.toRadians(-89.5),
           roll: 0,
         },
-        duration: 0.6,
+        duration: 0.5,
       });
     }
   }
@@ -339,6 +485,22 @@ export class WaylineSceneController {
 
   flyToCampus(duration = 0.8): void {
     this.viewer.camera.cancelFlight();
+    if (this.viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+      this.viewer.camera.setView({
+        destination: Cesium.Cartesian3.fromDegrees(
+          DEMO_CAMPUS_CENTER.lng,
+          DEMO_CAMPUS_CENTER.lat,
+          380,
+        ),
+        orientation: {
+          heading: 0,
+          pitch: -Cesium.Math.PI_OVER_TWO,
+          roll: 0,
+        },
+      });
+      return;
+    }
+    this.emitViewMode('3d');
     const target = Cesium.Cartesian3.fromDegrees(
       DEMO_CAMPUS_CENTER.lng,
       DEMO_CAMPUS_CENTER.lat,
@@ -362,6 +524,18 @@ export class WaylineSceneController {
 
   flyToPoint(pos: GeoPoint3D, rangeM = 110): void {
     this.viewer.camera.cancelFlight();
+    if (this.viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+      this.viewer.camera.setView({
+        destination: Cesium.Cartesian3.fromDegrees(pos.lng, pos.lat, Math.max(180, rangeM * 2.2)),
+        orientation: {
+          heading: 0,
+          pitch: -Cesium.Math.PI_OVER_TWO,
+          roll: 0,
+        },
+      });
+      return;
+    }
+    this.emitViewMode('3d');
     const target = Cesium.Cartesian3.fromDegrees(pos.lng, pos.lat, pos.alt);
     this.viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(target, 18), {
       offset: new Cesium.HeadingPitchRange(
@@ -384,6 +558,25 @@ export class WaylineSceneController {
       Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, getWaypointVisualAlt(wp, heightMode)),
     );
     const sphere = Cesium.BoundingSphere.fromPoints(pts);
+    if (this.viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+      const carto = Cesium.Cartographic.fromCartesian(sphere.center);
+      if (carto) {
+        this.viewer.camera.setView({
+          destination: Cesium.Cartesian3.fromDegrees(
+            Cesium.Math.toDegrees(carto.longitude),
+            Cesium.Math.toDegrees(carto.latitude),
+            Math.max(360, sphere.radius * 3.2),
+          ),
+          orientation: {
+            heading: 0,
+            pitch: -Cesium.Math.PI_OVER_TWO,
+            roll: 0,
+          },
+        });
+      }
+      return;
+    }
+    this.emitViewMode('3d');
     this.viewer.camera.flyToBoundingSphere(sphere, {
       offset: new Cesium.HeadingPitchRange(
         Cesium.Math.toRadians(24),
@@ -394,17 +587,68 @@ export class WaylineSceneController {
     });
   }
 
+  private applyFpvCameraPose(
+    pos: GeoPoint3D,
+    headingDeg: number,
+    gimbalPitchDeg: number,
+    vfovDeg = 48,
+  ): void {
+    const headingRad = Cesium.Math.toRadians(headingDeg);
+    const pitchRad = Cesium.Math.toRadians(Math.max(-89, Math.min(30, gimbalPitchDeg)));
+    if (this.viewer.camera.frustum instanceof Cesium.PerspectiveFrustum) {
+      this.viewer.camera.frustum.fov = Cesium.Math.toRadians(Math.max(20, Math.min(110, vfovDeg)));
+    }
+    this.viewer.camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(pos.lng, pos.lat, pos.alt),
+      orientation: {
+        heading: headingRad,
+        pitch: pitchRad,
+        roll: 0,
+      },
+    });
+  }
+
   /**
-   * First-Person Camera Simulator (FPV / Virtual Drone View):
-   * Cancels any active camera flight first, hides ENU gizmo/FOV so handles never
-   * obstruct the lens, and moves Cesium's camera to the exact waypoint 3D pose.
+   * Enters First-Person Camera Simulator (FPV / Virtual Drone View) at an explicit 3D pose.
+   * Automatically morphs out of SCENE2D into SCENE3D PerspectiveFrustum so FPV never renders
+   * an un-pitchable flat 2D orthographic circle, and hides gizmo, FOV, and 2D drone billboard.
    */
-  enterFpvView(wp: Waypoint, vfovDeg = 48, heightMode: HeightMode = 'relativeToStartPoint'): void {
-    // Cancel any in-flight flyToBoundingSphere animation so it cannot overwrite FPV setView
+  enterFpvPose(
+    pos: GeoPoint3D,
+    headingDeg: number,
+    gimbalPitchDeg: number,
+    vfovDeg = 48,
+  ): void {
     this.viewer.camera.cancelFlight();
     this.viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    if (this.viewer.scene.mode === Cesium.SceneMode.MORPHING) {
+      this.viewer.scene.completeMorph();
+    }
 
-    if (!this.fpvSavedCamera) {
+    if (this.viewer.scene.mode !== Cesium.SceneMode.SCENE3D) {
+      const preMorphCarto = this.viewer.camera.positionCartographic
+        ? this.viewer.camera.positionCartographic.clone()
+        : null;
+      this.viewer.scene.morphTo3D(0);
+      if (!this.fpvSavedCamera) {
+        const frame = this.getActiveFramingTarget();
+        const lng =
+          preMorphCarto && Number.isFinite(preMorphCarto.longitude)
+            ? Cesium.Math.toDegrees(preMorphCarto.longitude)
+            : frame.lng;
+        const lat =
+          preMorphCarto && Number.isFinite(preMorphCarto.latitude)
+            ? Cesium.Math.toDegrees(preMorphCarto.latitude)
+            : frame.lat;
+        this.fpvSavedCamera = {
+          destination: Cesium.Cartesian3.fromDegrees(lng, lat, Math.max(260, frame.radiusM * 2.6)),
+          heading: 0,
+          pitch: Cesium.Math.toRadians(-42),
+          roll: 0,
+          fov: Math.PI / 3,
+        };
+      }
+    } else if (!this.fpvSavedCamera) {
       const frustum = this.viewer.camera.frustum;
       this.fpvSavedCamera = {
         destination: this.viewer.camera.positionWC.clone(),
@@ -416,34 +660,54 @@ export class WaylineSceneController {
     }
 
     this.fpvActive = true;
+    this.emitViewMode('3d');
     this.gizmo.setVisible(false);
     this.fovRenderer.setVisible(false);
+    this.simDataSource.show = false;
 
-    const visualAlt = getWaypointVisualAlt(wp, heightMode);
-    const headingRad = Cesium.Math.toRadians(wp.headingDeg ?? 0);
-    const pitchRad = Cesium.Math.toRadians(Math.max(-89, Math.min(30, wp.gimbalPitchDeg ?? -20)));
-    if (this.viewer.camera.frustum instanceof Cesium.PerspectiveFrustum) {
-      this.viewer.camera.frustum.fov = Cesium.Math.toRadians(Math.max(20, Math.min(110, vfovDeg)));
+    this.applyFpvCameraPose(pos, headingDeg, gimbalPitchDeg, vfovDeg);
+  }
+
+  /**
+   * Updates live 60 FPS FPV camera pose during active Flight Simulation or scrubbing.
+   */
+  updateFpvPose(
+    pos: GeoPoint3D,
+    headingDeg: number,
+    gimbalPitchDeg: number,
+    vfovDeg = 48,
+  ): void {
+    if (!this.fpvActive || this.viewer.scene.mode !== Cesium.SceneMode.SCENE3D) {
+      this.enterFpvPose(pos, headingDeg, gimbalPitchDeg, vfovDeg);
+      return;
     }
-    this.viewer.camera.setView({
-      destination: Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, visualAlt),
-      orientation: {
-        heading: headingRad,
-        pitch: pitchRad,
-        roll: 0,
-      },
-    });
+    this.applyFpvCameraPose(pos, headingDeg, gimbalPitchDeg, vfovDeg);
+  }
+
+  enterFpvView(wp: Waypoint, vfovDeg = 48, heightMode: HeightMode = 'relativeToStartPoint'): void {
+    const visualAlt = getWaypointVisualAlt(wp, heightMode);
+    this.enterFpvPose(
+      { lng: wp.lng, lat: wp.lat, alt: visualAlt },
+      wp.headingDeg ?? 0,
+      wp.gimbalPitchDeg ?? -20,
+      vfovDeg,
+    );
   }
 
   exitFpvView(): void {
     this.fpvActive = false;
     this.gizmo.setVisible(this.userGizmoVisible);
     this.fovRenderer.setVisible(this.userFovVisible);
+    this.simDataSource.show = true;
 
     if (!this.fpvSavedCamera) return;
     const saved = this.fpvSavedCamera;
     this.fpvSavedCamera = null;
     this.viewer.camera.cancelFlight();
+    if (this.viewer.scene.mode !== Cesium.SceneMode.SCENE3D) {
+      this.viewer.scene.morphTo3D(0);
+    }
+    this.emitViewMode('3d');
     if (this.viewer.camera.frustum instanceof Cesium.PerspectiveFrustum) {
       this.viewer.camera.frustum.fov = saved.fov;
     }
@@ -661,7 +925,13 @@ export class WaylineSceneController {
           });
         }
 
-        if (mission.type === 'waypoint' || isSelected || idx === 0 || idx === waypoints.length - 1) {
+        const showDropLine =
+          isSelected ||
+          idx === 0 ||
+          idx === waypoints.length - 1 ||
+          (mission.type === 'waypoint' && (!dense || idx % step === 0));
+
+        if (showDropLine) {
           this.missionDataSource.entities.add({
             id: `wp-drop:${idx}`,
             polyline: {
@@ -1026,6 +1296,7 @@ export class WaylineSceneController {
     const objectUrl = URL.createObjectURL(file);
     const id = `gltf_${Date.now().toString(36)}`;
     this.gltfObjectUrls.set(id, objectUrl);
+    this.gltfCenters.set(id, { ...center });
 
     const position = Cesium.Cartesian3.fromDegrees(center.lng, center.lat, center.alt);
     const orientation = Cesium.Transforms.headingPitchRollQuaternion(
@@ -1053,6 +1324,35 @@ export class WaylineSceneController {
     };
   }
 
+  flyToAsset(asset: LoadedAssetItem): void {
+    if (asset.kind === '3dtiles') {
+      const ts = this.tilesets.get(asset.id);
+      if (ts) {
+        if (this.viewer.scene.mode === Cesium.SceneMode.SCENE3D) {
+          this.emitViewMode('3d');
+        }
+        void this.viewer.flyTo(ts, { duration: 0.75 });
+      }
+      return;
+    }
+    const center = this.gltfCenters.get(asset.id) ?? DEMO_CAMPUS_CENTER;
+    this.flyToPoint({ lng: center.lng, lat: center.lat, alt: center.alt + 20 }, 160);
+  }
+
+  setAssetVisible(asset: LoadedAssetItem, visible: boolean): void {
+    if (asset.kind === '3dtiles') {
+      const ts = this.tilesets.get(asset.id);
+      if (ts) {
+        ts.show = visible;
+      }
+      return;
+    }
+    const ent = this.gltfDataSource.entities.getById(asset.id);
+    if (ent) {
+      ent.show = visible;
+    }
+  }
+
   removeAsset(asset: LoadedAssetItem): void {
     if (asset.kind === '3dtiles') {
       const ts = this.tilesets.get(asset.id);
@@ -1062,6 +1362,7 @@ export class WaylineSceneController {
       }
     } else {
       this.gltfDataSource.entities.removeById(asset.id);
+      this.gltfCenters.delete(asset.id);
       const url = this.gltfObjectUrls.get(asset.id);
       if (url) {
         URL.revokeObjectURL(url);
@@ -1070,13 +1371,40 @@ export class WaylineSceneController {
     }
   }
 
+  /**
+   * Returns true ONLY when `pickedObj` is genuine 3D building / tileset / glTF geometry —
+   * never 2D/3D translucent overlays (`fov-*`, `nfz:*`, `guide-*`, `wayline-*`, `draft-*`, `enu-*`)
+   * or flat 0m ground plaza decals.
+   */
+  private isPickable3DSurfaceObject(pickedObj: unknown): boolean {
+    if (!pickedObj || typeof pickedObj !== 'object') return false;
+    if (pickedObj instanceof Cesium.Cesium3DTileFeature) return true;
+    const primitive = (pickedObj as { primitive?: unknown }).primitive;
+    if (primitive instanceof Cesium.Cesium3DTileset) return true;
+
+    const entity = (pickedObj as { id?: unknown }).id;
+    if (entity instanceof Cesium.Entity) {
+      if (this.gltfDataSource.entities.contains(entity)) return true;
+      if (this.campusDataSource.entities.contains(entity)) {
+        return (
+          entity.id !== 'campus-plaza' &&
+          entity.id !== 'campus-courtyard' &&
+          entity.id !== 'campus-takeoff-pad'
+        );
+      }
+    }
+    return false;
+  }
+
   private pickGeoPosition(windowPosition: Cesium.Cartesian2): GeoPoint3D | null {
     const scene = this.viewer.scene;
     let cartesian: Cesium.Cartesian3 | undefined;
 
-    if (scene.pickPositionSupported) {
+    // ONLY sample depth-buffer 3D surface height in SCENE3D on genuine 3D building/tileset/glTF geometry.
+    // In SCENE2D (OrthographicOffCenterFrustum) or over FOV/NFZ/guide overlays, pickEllipsoid gives clean 0m ground!
+    if (scene.mode === Cesium.SceneMode.SCENE3D && scene.pickPositionSupported) {
       const pickedObj = scene.pick(windowPosition);
-      if (pickedObj) {
+      if (this.isPickable3DSurfaceObject(pickedObj)) {
         const picked3d = scene.pickPosition(windowPosition);
         if (picked3d && Cesium.defined(picked3d)) {
           cartesian = picked3d;
@@ -1090,10 +1418,19 @@ export class WaylineSceneController {
     if (!cartesian) return null;
 
     const carto = Cesium.Cartographic.fromCartesian(cartesian);
+    if (
+      !carto ||
+      !Number.isFinite(carto.longitude) ||
+      !Number.isFinite(carto.latitude) ||
+      !Number.isFinite(carto.height)
+    ) {
+      return null;
+    }
+    const groundHeight = scene.mode === Cesium.SceneMode.SCENE3D ? carto.height : 0;
     return {
       lng: Number(Cesium.Math.toDegrees(carto.longitude).toFixed(7)),
       lat: Number(Cesium.Math.toDegrees(carto.latitude).toFixed(7)),
-      alt: Math.max(0, Number(carto.height.toFixed(2))),
+      alt: Math.max(0, Number(groundHeight.toFixed(2))),
     };
   }
 
@@ -1178,6 +1515,14 @@ export class WaylineSceneController {
   }
 
   destroy(): void {
+    if (this.removeCameraSyncListener) {
+      this.removeCameraSyncListener();
+      this.removeCameraSyncListener = null;
+    }
+    if (this.removeMorphSyncListener) {
+      this.removeMorphSyncListener();
+      this.removeMorphSyncListener = null;
+    }
     if (this.clickHandler) {
       this.clickHandler.destroy();
       this.clickHandler = null;
@@ -1188,6 +1533,7 @@ export class WaylineSceneController {
       URL.revokeObjectURL(url);
     }
     this.gltfObjectUrls.clear();
+    this.gltfCenters.clear();
     if (!this.viewer.isDestroyed()) {
       this.viewer.destroy();
     }

@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * CLI entrypoint for `@open-wayline/server` (`npm run dev:server` / `npm start`).
  */
@@ -42,7 +43,7 @@ function buildStorageFromEnv(): StorageAdapter {
 
 async function main(): Promise<void> {
   const port = Number(process.env.PORT ?? 3100);
-  const host = process.env.HOST ?? '127.0.0.1';
+  const host = process.env.HOST?.trim() || undefined;
   const corsOrigin = process.env.OPENWAYLINE_CORS_ORIGIN ?? '*';
   const storage = buildStorageFromEnv();
 

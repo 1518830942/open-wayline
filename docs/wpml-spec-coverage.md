@@ -190,7 +190,7 @@ Each `<wpml:actionGroup>` declares contiguous `<wpml:actionGroupId>`, inclusive 
 
 | # | `DjiComplianceRuleId` | What It Audits |
 | :---: | :--- | :--- |
-| 1 | `ARCHIVE_XML_NAMESPACE` | Valid ZIP with `wpmz/template.kml` & `wpmz/waylines.wpml`, well-formed XML, and exact KML 2.2 + WPML 1.0.6 namespaces |
+| 1 | `ARCHIVE_XML_NAMESPACE` | Valid ZIP with `wpmz/template.kml` & `wpmz/waylines.wpml`, strict W3C XML 1.0 well-formedness (zero illegal C0 control bytes / `U+FFFE` / `U+FFFF` so native C `libexpat` parsers never fail), and exact KML 2.2 + WPML 1.0.6 namespaces |
 | 2 | `DRONE_PAYLOAD_PAIRING` | Valid `(droneEnumValue, droneSubEnumValue, payloadEnumValue)` pairing (and non-generic DJI hardware pairing under strict mode) |
 | 3 | `MISSION_CONFIG_BOUNDS` | Valid `flyToWaylineMode`, `finishAction`, `exitOnRCLost`, `executeRCLostAction`, `takeOffSecurityHeight` (`1.2..1500 m`), `globalTransitionalSpeed` (`1..15 m/s`), `globalRTHHeight` (`20..1500 m`) |
 | 4 | `CONTIGUOUS_WAYPOINT_INDEX` | Every `<Folder>` in `waylines.wpml` has sequential zero-based `<wpml:index>` (`0..N-1`) and valid WGS84 coordinates |
@@ -207,7 +207,7 @@ Each `<wpml:actionGroup>` declares contiguous `<wpml:actionGroupId>`, inclusive 
 | 15 | `GIMBAL_ANGLE_BOUNDS` | Waypoint and `gimbalRotate` pitch/yaw commands stay within the target payload's mechanical limits |
 | 16 | `ZOOM_FOCAL_LENGTH_BOUNDS` | `zoom` `focalLength` stays within the payload's optical/hybrid focal range |
 | 17 | `ORIENTED_SHOOT_MD5` | `orientedShoot` actions include valid RFC 4122 `actionUUID` and valid 32-hex MD5 when reference media is declared |
-| 18 | `FINITE_NUMERIC_VALUES` | Zero `NaN` or `±Infinity` tokens anywhere in XML element text (outside CDATA) |
+| 18 | `FINITE_NUMERIC_VALUES` | Zero `NaN` or `±Infinity` tokens in numeric/coordinate XML leaf tags (exempting free-text string tags such as `<name>`, `<wpml:author>`, `<wpml:fileSuffix>`, and `<wpml:directoryName>` so mission names like `"Bridge to Infinity"` pass `100/100`) |
 | 19* | `STRICT_TEMPLATE_SCHEMA` *(strictTemplate)* | `template.kml` uses only official `<wpml:templateType>` values (`waypoint`, `mapping2d`, `mapping3d`, `mappingStrip`) and contains zero `<ExtendedData>` |
 
 ---
@@ -217,6 +217,9 @@ Each `<wpml:actionGroup>` declares contiguous `<wpml:actionGroupId>`, inclusive 
 Every mission type supported by `@open-wayline/core` is verified against the following contract tests:
 
 1. **288-Combo Hardware Matrix**: All 16 DJI aircraft/payload profiles × all 9 mission modes × default & `djiStrictMode` compile with `validateDjiWpmlCompliance(..., { strictTemplate: true })` scoring **100/100 (19/19 rules)**.
-2. **Valid ZIP & Security Guards**: `.kmz` extraction uses streaming `fflate.Unzip` enforcing compressed (`25 MiB`), uncompressed (`32 MiB`), entry-count (`<= 256`), zip-bomb ratio, path-traversal, and XML validation checks.
-3. **Lossless Round-Trip**: `parseKmzToMission(compileMissionToKmz(mission).kmzBytes)` reconstructs mission type, aircraft/payload profile, height mode, coordinates, template parameters, continuous triggers, and waypoint action sequences without data loss.
-4. **External KMZ Tolerance**: `parseKmzToMission` cleanly parses third-party WPML 1.0.6 `.kmz` files without `<ExtendedData>`, preserving `heightMode` alignment without double-geoid or double-ground altitude shifts.
+2. **Valid ZIP & Security Guards**: `.kmz` extraction uses streaming `fflate.Unzip` enforcing compressed (`25 MiB`), uncompressed (`32 MiB`), entry-count (`<= 256`), zip-bomb ratio, path-traversal, W3C XML 1.0 C0 character sanitization, and recursive `__proto__`/`constructor`/`prototype` stripping + structural schema validation on `<ExtendedData>` JSON (falling back gracefully to WPML 1.0.6 XML reconstruction if malformed).
+3. **Lossless Normal & Strict Round-Trip**:
+   - Default `.kmz` round-trip (`parseKmzToMission(compileMissionToKmz(mission).kmzBytes)`) reconstructs mission type, aircraft/payload profile, height mode, coordinates, template parameters, continuous triggers, and waypoint action sequences without data loss.
+   - Strict `.kmz` round-trip (`djiStrictMode: true`, zero `<ExtendedData>`) preserves active `<wpml:globalShootHeight>` / `<wpml:surfaceRelativeHeight>` / `<wpml:globalHeight>` survey altitudes, multi-Folder `waylines.wpml` `passIndex` segments and continuous `multipleDistance`/`multipleTiming` triggers, `wpml:gimbal{Pitch,Yaw,Roll}RotateEnable` flags, and reconstructs `facade` ENU scan parameters (`side`, `scanPattern`, `bottomHeightM`, `topHeightM`, `inclinationDeg`, `standoffDistanceM`, `extendEndsM`, `hoverAtWaypoints`) directly from compiled waypoint geometry.
+4. **External & Mountain-AGL KMZ Tolerance**: `parseKmzToMission` cleanly parses third-party WPML 1.0.6 `.kmz` files without `<ExtendedData>`, preserving baked 3D `WGS84` trajectories on `aboveGroundLevel` mountain missions when no DEM raster is attached—avoiding double-geoid, double-ground, or sea-level flattening errors.
+5. **Zero-Waypoint Blocking Guard (`EMPTY_WAYLINE`)**: Unflyable `0`-waypoint missions fail `validateMissionSafety` (`EMPTY_WAYLINE` under `BATTERY_ENDURANCE`), fail `validateDjiWpmlCompliance` (`CONTIGUOUS_WAYPOINT_INDEX`), disable UI `.kmz` export buttons, reject SDK `exportKmz` RPCs, and return `400 EMPTY_WAYLINE` on `GET /api/missions/:id/kmz`.

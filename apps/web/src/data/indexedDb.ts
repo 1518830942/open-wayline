@@ -144,6 +144,26 @@ export async function deleteMissionFromDb(id: string): Promise<void> {
   });
 }
 
+export async function clearAllMissionsFromDb(): Promise<void> {
+  const db = await openDb();
+  try {
+    localStorage.removeItem(LS_MISSIONS_KEY);
+  } catch {
+    // ignore
+  }
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_MISSIONS, 'readwrite');
+      tx.objectStore(STORE_MISSIONS).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export async function loadNfzsFromDb(): Promise<NoFlyZone[]> {
   const db = await openDb();
   if (!db) {

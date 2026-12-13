@@ -4,6 +4,7 @@ import type { GeoPoint3D } from '@open-wayline/core';
 export type EnuAxis = 'east' | 'north' | 'up';
 
 export interface EnuGizmoCallbacks {
+  onDragStart?: (axis: EnuAxis) => void;
   onDrag: (nextPos: GeoPoint3D, axis: EnuAxis) => void;
   onDragEnd: (nextPos: GeoPoint3D, axis: EnuAxis) => void;
 }
@@ -35,6 +36,7 @@ export class EnuGizmoController {
   private readonly callbacks: EnuGizmoCallbacks;
   private handler: Cesium.ScreenSpaceEventHandler | null = null;
   private removeCameraListener: (() => void) | null = null;
+  private removeMorphListener: (() => void) | null = null;
 
   private anchor: GeoPoint3D | null = null;
   private visible = true;
@@ -58,14 +60,30 @@ export class EnuGizmoController {
         this.renderGizmo(this.anchor);
       }
     });
+    this.removeMorphListener = this.viewer.scene.morphComplete.addEventListener(() => {
+      if (this.visible && this.anchor && this.allowedAxes.length > 0 && !this.activeAxis) {
+        this.renderGizmo(this.anchor);
+      }
+    });
+  }
+
+  private getEffectiveAxes(): EnuAxis[] {
+    if (this.viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+      return this.allowedAxes.filter((axis) => axis !== 'up');
+    }
+    return this.allowedAxes;
   }
 
   setAllowedAxes(axes: EnuAxis[]): void {
     this.allowedAxes = [...axes];
     if (this.allowedAxes.length === 0) {
+      this.cancelDrag();
       this.dataSource.entities.removeAll();
       this.dataSource.show = false;
       return;
+    }
+    if (this.activeAxis && !this.allowedAxes.includes(this.activeAxis)) {
+      this.cancelDrag();
     }
     this.dataSource.show = this.visible && this.anchor !== null;
     if (this.visible && this.anchor) {
@@ -75,6 +93,9 @@ export class EnuGizmoController {
 
   setVisible(visible: boolean): void {
     this.visible = visible;
+    if (!visible) {
+      this.cancelDrag();
+    }
     this.dataSource.show = visible && this.anchor !== null && this.allowedAxes.length > 0;
     if (this.dataSource.show && this.anchor) {
       this.renderGizmo(this.anchor);
@@ -84,6 +105,7 @@ export class EnuGizmoController {
   setAnchor(pos: GeoPoint3D | null): void {
     this.anchor = pos ? { ...pos } : null;
     if (!this.anchor || !this.visible || this.allowedAxes.length === 0) {
+      this.cancelDrag();
       this.dataSource.entities.removeAll();
       this.dataSource.show = false;
       return;
@@ -96,7 +118,40 @@ export class EnuGizmoController {
     return this.activeAxis !== null;
   }
 
+  /**
+   * Aborts an in-flight ENU axis drag cleanly (on Escape, Delete, Undo/Redo, or target change),
+   * re-enabling Cesium camera controller inputs immediately so subsequent mousemove/mouseup are no-ops.
+   */
+  cancelDrag(): boolean {
+    if (!this.activeAxis) return false;
+    this.activeAxis = null;
+    this.dragStartAnchor = null;
+    this.dragStartMouse = null;
+    this.dragAxisScreenUnit = null;
+    this.lastDragPos = null;
+    this.viewer.scene.screenSpaceCameraController.enableInputs = true;
+    if (this.anchor && this.visible && this.allowedAxes.length > 0) {
+      this.renderGizmo(this.anchor);
+    }
+    return true;
+  }
+
   private getArmLengthMeters(originCartesian: Cesium.Cartesian3): number {
+    if (this.viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+      const frustum = this.viewer.camera.frustum;
+      if (
+        frustum instanceof Cesium.OrthographicOffCenterFrustum &&
+        typeof frustum.right === 'number' &&
+        typeof frustum.left === 'number'
+      ) {
+        const widthM = Math.abs(frustum.right - frustum.left);
+        if (Number.isFinite(widthM) && widthM > 0) {
+          return Math.max(6, Math.min(120, widthM * 0.085));
+        }
+      } else if (frustum instanceof Cesium.OrthographicFrustum && typeof frustum.width === 'number') {
+        return Math.max(6, Math.min(120, frustum.width * 0.085));
+      }
+    }
     const camDist = Cesium.Cartesian3.distance(this.viewer.camera.positionWC, originCartesian);
     return Math.max(8, Math.min(48, camDist * 0.13));
   }
@@ -114,26 +169,30 @@ export class EnuGizmoController {
 
   private renderGizmo(origin: GeoPoint3D): void {
     this.dataSource.entities.removeAll();
-    if (this.allowedAxes.length === 0) return;
+    const axes = this.getEffectiveAxes();
+    if (axes.length === 0) return;
 
+    const is2D = this.viewer.scene.mode === Cesium.SceneMode.SCENE2D;
     const originCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, origin.alt);
     const groundCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, 0);
     const armLen = this.getArmLengthMeters(originCar);
 
-    // Vertical reference drop line to ground
-    this.dataSource.entities.add({
-      id: 'enu-drop-line',
-      polyline: {
-        positions: [groundCar, originCar],
-        width: 1.5,
-        material: new Cesium.PolylineDashMaterialProperty({
-          color: Cesium.Color.fromCssColorString('#64748b').withAlpha(0.8),
-          dashLength: 8,
-        }),
-      },
-    });
+    // Vertical reference drop line to ground (3D only; collapses to 0px in 2D orthographic view)
+    if (!is2D) {
+      this.dataSource.entities.add({
+        id: 'enu-drop-line',
+        polyline: {
+          positions: [groundCar, originCar],
+          width: 1.5,
+          material: new Cesium.PolylineDashMaterialProperty({
+            color: Cesium.Color.fromCssColorString('#64748b').withAlpha(0.8),
+            dashLength: 8,
+          }),
+        },
+      });
+    }
 
-    for (const axis of this.allowedAxes) {
+    for (const axis of axes) {
       const tipCar = this.enuEndpoint(origin, axis, armLen);
       const color = Cesium.Color.fromCssColorString(AXIS_COLORS[axis]);
       const isActive = this.activeAxis === axis;
@@ -176,6 +235,7 @@ export class EnuGizmoController {
   }
 
   private extractAxisFromPickList(picks: unknown[]): EnuAxis | null {
+    const effectiveAxes = this.getEffectiveAxes();
     let shaftFallback: EnuAxis | null = null;
     for (const picked of picks) {
       if (!picked || typeof picked !== 'object') continue;
@@ -185,7 +245,7 @@ export class EnuGizmoController {
         const axis = id.split(':')[1];
         if (
           (axis === 'east' || axis === 'north' || axis === 'up') &&
-          this.allowedAxes.includes(axis)
+          effectiveAxes.includes(axis)
         ) {
           return axis;
         }
@@ -193,7 +253,7 @@ export class EnuGizmoController {
         const axis = id.split(':')[1];
         if (
           (axis === 'east' || axis === 'north' || axis === 'up') &&
-          this.allowedAxes.includes(axis)
+          effectiveAxes.includes(axis)
         ) {
           shaftFallback = axis;
         }
@@ -244,6 +304,7 @@ export class EnuGizmoController {
       this.lastDragPos = { ...this.anchor };
 
       this.viewer.scene.screenSpaceCameraController.enableInputs = false;
+      this.callbacks.onDragStart?.(axis);
       this.renderGizmo(this.anchor);
     }, Cesium.ScreenSpaceEventType.LEFT_DOWN);
 
@@ -297,9 +358,14 @@ export class EnuGizmoController {
   }
 
   destroy(): void {
+    this.cancelDrag();
     if (this.removeCameraListener) {
       this.removeCameraListener();
       this.removeCameraListener = null;
+    }
+    if (this.removeMorphListener) {
+      this.removeMorphListener();
+      this.removeMorphListener = null;
     }
     if (this.handler) {
       this.handler.destroy();

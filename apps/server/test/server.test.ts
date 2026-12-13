@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -61,7 +61,7 @@ describe('@open-wayline/server REST API integration', () => {
     const health = (await healthRes.json()) as Record<string, unknown>;
     expect(health.status).toBe('ok');
     expect(health.service).toBe('open-wayline-server');
-    expect(health.version).toBe('1.1.0');
+    expect(health.version).toBe('1.2.0');
     expect(health.storage).toBe('file');
 
     const preflight = await fetch(`${baseUrl}/api/missions`, { method: 'OPTIONS' });
@@ -793,6 +793,129 @@ describe('@open-wayline/server REST API integration', () => {
     const zeroSpanBody = (await zeroSpanRes.json()) as { error: { code: string } };
     expect(zeroSpanBody.error.code).toBe('INVALID_ACTION_TRIGGER');
   });
+
+  it('R1-S01: isolates corrupted or 0-byte JSON files on disk without bricking healthy listings or KMZ compilation', async () => {
+    const { baseUrl, dataDir } = await startTestServer();
+    const healthy = makeSampleMission({ id: 'healthy-1', name: 'Healthy Mission' });
+
+    const createRes = await fetch(`${baseUrl}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(healthy),
+    });
+    expect(createRes.status).toBe(201);
+
+    // Inject truncated/0-byte/non-record .json files directly on disk
+    await mkdir(join(dataDir, 'missions'), { recursive: true });
+    await mkdir(join(dataDir, 'nfz'), { recursive: true });
+    await mkdir(join(dataDir, 'models'), { recursive: true });
+    await writeFile(join(dataDir, 'missions', 'corrupt-disk.json'), '{"id":"corrupt-disk","name":', 'utf8');
+    await writeFile(join(dataDir, 'nfz', 'corrupt-nfz.json'), '', 'utf8');
+    await writeFile(join(dataDir, 'models', 'corrupt-model.json'), 'null', 'utf8');
+
+    // Healthy mission listing still returns 200 with healthy-1
+    const listRes = await fetch(`${baseUrl}/api/missions`);
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as { items: Mission[]; total: number };
+    expect(listed.total).toBe(1);
+    expect(listed.items[0]?.id).toBe('healthy-1');
+
+    // Healthy KMZ export (which lists NFZs) still succeeds with 200
+    const kmzRes = await fetch(`${baseUrl}/api/missions/healthy-1/kmz`);
+    expect(kmzRes.status).toBe(200);
+    expect((await kmzRes.arrayBuffer()).byteLength).toBeGreaterThan(100);
+
+    // NFZ & Model listings also return 200 instead of 500
+    expect((await fetch(`${baseUrl}/api/nfz`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/models`)).status).toBe(200);
+
+    // Corrupt individual record returns 404 on GET and can be cleaned up via DELETE (200)
+    expect((await fetch(`${baseUrl}/api/missions/corrupt-disk`)).status).toBe(404);
+    expect((await fetch(`${baseUrl}/api/missions/corrupt-disk`, { method: 'DELETE' })).status).toBe(
+      200,
+    );
+  });
+
+  it('R3-01 & R3-06: rejects 0-waypoint KMZ downloads with 400 EMPTY_WAYLINE, avoids _.kmz filenames, and binds dual-stack localhost by default', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'open-wayline-server-r3-'));
+    const handle = createOpenWaylineServer({ dataDir });
+    // Omit host argument (matching default CLI startup) -> dual-stack bind
+    const info = await handle.listen(0);
+    cleanupTasks.push(async () => {
+      await handle.close();
+      await rm(dataDir, { recursive: true, force: true });
+    });
+
+    // R3-06: Both localhost, IPv4 127.0.0.1, and IPv6 [::1] connect cleanly with 200 OK
+    expect((await fetch(`http://localhost:${info.port}/api/health`)).status).toBe(200);
+    expect((await fetch(`http://127.0.0.1:${info.port}/api/health`)).status).toBe(200);
+    expect((await fetch(`http://[::1]:${info.port}/api/health`)).status).toBe(200);
+
+    // R3-01: Draft 0-waypoint mission can be saved (201), but /kmz rejects unflyable 0-WP export with 400 EMPTY_WAYLINE
+    const emptyDraft = makeSampleMission({
+      id: 'empty-draft-01',
+      name: 'Empty Draft Mission',
+      waypoints: [],
+    });
+    const saveEmpty = await fetch(`${info.url}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(emptyDraft),
+    });
+    expect(saveEmpty.status).toBe(201);
+
+    for (const suffix of ['', '?djiStrict=true']) {
+      const kmzEmpty = await fetch(`${info.url}/api/missions/empty-draft-01/kmz${suffix}`);
+      expect(kmzEmpty.status).toBe(400);
+      const errBody = (await kmzEmpty.json()) as { error: { code: string } };
+      expect(errBody.error.code).toBe('EMPTY_WAYLINE');
+    }
+
+    // D2: 1-waypoint and 2-coincident-waypoint (<0.6m) drafts can be saved (201),
+    // but /kmz rejects unflyable <2-distinct-WP export with 400 INSUFFICIENT_WAYPOINTS
+    const baseSample = makeSampleMission();
+    const wp0 = baseSample.waypoints[0]!;
+    const singleWpDraft = makeSampleMission({
+      id: 'single-wp-draft-01',
+      name: 'Single WP Draft',
+      waypoints: [wp0],
+    });
+    const dupWpDraft = makeSampleMission({
+      id: 'dup-wp-draft-01',
+      name: 'Coincident 2-WP Draft',
+      waypoints: [
+        wp0,
+        { ...wp0, id: 'wp_dup', index: 1, lng: wp0.lng + 1e-8 },
+      ],
+    });
+    for (const draft of [singleWpDraft, dupWpDraft]) {
+      const saveRes = await fetch(`${info.url}/api/missions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(draft),
+      });
+      expect(saveRes.status).toBe(201);
+
+      for (const suffix of ['', '?djiStrict=true']) {
+        const kmzRes = await fetch(`${info.url}/api/missions/${draft.id}/kmz${suffix}`);
+        expect(kmzRes.status).toBe(400);
+        const errBody = (await kmzRes.json()) as { error: { code: string } };
+        expect(errBody.error.code).toBe('INSUFFICIENT_WAYPOINTS');
+      }
+    }
+
+    // Emoji/symbol-only mission names fall back cleanly to <id>.kmz instead of _.kmz
+    const emojiMission = makeSampleMission({ id: 'emoji-route-01', name: '🚁✨' });
+    await fetch(`${info.url}/api/missions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(emojiMission),
+    });
+    const emojiKmz = await fetch(`${info.url}/api/missions/emoji-route-01/kmz`);
+    expect(emojiKmz.status).toBe(200);
+    expect(emojiKmz.headers.get('content-disposition')).toContain('emoji-route-01.kmz');
+    expect(emojiKmz.headers.get('content-disposition')).not.toContain('"_.kmz"');
+  });
 });
 
 describe('S3PresignedStorageAdapter', () => {
@@ -890,6 +1013,38 @@ describe('S3PresignedStorageAdapter', () => {
     });
     const listed = await pagedAdapter.listMissions();
     expect(listed.map((m) => m.id).sort()).toEqual(['m1', 'm2']);
+  });
+
+  it('R1-S03: sorts query parameters after RFC 3986 encoding and avoids double-encoding escaped endpoint base paths', () => {
+    const adapter = new S3PresignedStorageAdapter({
+      endpoint: 'https://proxy.example.com/gateway%20v1',
+      bucket: 'waylines',
+      region: 'us-east-1',
+      accessKeyId: 'test-key-id',
+      secretAccessKey: 'test-secret',
+      forcePathStyle: true,
+    });
+
+    const signed = adapter.createPresignedUrl({
+      method: 'GET',
+      key: 'missions/test.kmz',
+      expiresInSec: 300,
+      now: new Date('2026-12-13T00:00:00Z'),
+      extraQuery: {
+        a_key: '1',
+        'a`key': '2',
+      },
+    });
+
+    // Endpoint base path must NOT be double-encoded to /gateway%2520v1
+    expect(signed).toContain('https://proxy.example.com/gateway%20v1/waylines/missions/test.kmz?');
+    expect(signed).not.toContain('gateway%2520v1');
+
+    // RFC 3986 encoded 'a%60key' ('%' = 0x25) sorts BEFORE 'a_key' ('_' = 0x5f) per AWS SigV4
+    const queryPart = signed.split('?')[1]!;
+    expect(queryPart.indexOf('a%60key=2')).toBeGreaterThan(-1);
+    expect(queryPart.indexOf('a_key=1')).toBeGreaterThan(-1);
+    expect(queryPart.indexOf('a%60key=2')).toBeLessThan(queryPart.indexOf('a_key=1'));
   });
 
   it('supports virtual-hosted-style URLs with STS session tokens', () => {

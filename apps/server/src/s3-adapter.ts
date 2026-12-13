@@ -124,6 +124,23 @@ function encodeRfc3986(value: string): string {
   );
 }
 
+function normalizeEndpointBasePath(pathname: string): string {
+  const trimmed = pathname.replace(/^\/+|\/+$/g, '');
+  if (!trimmed) return '';
+  const encodedSegments = trimmed.split('/').map((rawSegment) => {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      throw new Error(`Invalid percent-encoding in S3 endpoint path: "${pathname}".`);
+    }
+    if (decoded === '..' || decoded === '.' || /[\0\r\n\\]/.test(decoded)) {
+      throw new Error(`Invalid S3 endpoint base path "${pathname}".`);
+    }
+    return encodeRfc3986(decoded);
+  });
+  return `/${encodedSegments.join('/')}`;
+}
 function encodeS3Path(pathStr: string): string {
   return pathStr
     .split('/')
@@ -160,6 +177,7 @@ export class S3PresignedStorageAdapter implements StorageAdapter {
     if (endpointUrl.protocol !== 'http:' && endpointUrl.protocol !== 'https:') {
       throw new Error(`Unsupported S3 endpoint protocol "${endpointUrl.protocol}". Expected http: or https:.`);
     }
+    normalizeEndpointBasePath(endpointUrl.pathname);
 
     const bucket = assertValidBucket(config.bucket);
     const region = assertValidRegion(config.region);
@@ -192,10 +210,7 @@ export class S3PresignedStorageAdapter implements StorageAdapter {
     const credentialScope = `${dateStamp}/${this.config.region}/s3/aws4_request`;
 
     const endpointUrl = new URL(this.config.endpoint);
-    const basePathRaw = endpointUrl.pathname.replace(/\/+$/, '');
-    const basePath = basePathRaw
-      ? `/${encodeS3Path(basePathRaw.replace(/^\/+/, ''))}`
-      : '';
+    const basePath = normalizeEndpointBasePath(endpointUrl.pathname);
     const cleanKey = assertSafeObjectKey(options.key);
 
     let host: string;
@@ -229,10 +244,15 @@ export class S3PresignedStorageAdapter implements StorageAdapter {
       }
     }
 
-    queryEntries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    // AWS SigV4 requires sorting query parameters AFTER RFC 3986 percent-encoding
+    const encodedQueryEntries = queryEntries
+      .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
+      .sort(([ak, av], [bk, bv]) =>
+        ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0,
+      );
 
-    const canonicalQueryString = queryEntries
-      .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
+    const canonicalQueryString = encodedQueryEntries
+      .map(([ek, ev]) => `${ek}=${ev}`)
       .join('&');
 
     const canonicalHeaders = `host:${host}\n`;

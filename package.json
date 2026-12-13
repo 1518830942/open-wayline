@@ -1,6 +1,6 @@
 {
   "name": "open-wayline",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Clean-room, MIT-licensed open-source 3D drone wayline editor & WPML 1.0.6 compiler",
   "license": "MIT",
@@ -13,6 +13,7 @@
     "build": "npm run build --workspace=@open-wayline/core && npm run build --workspace=@open-wayline/worker && npm run build --workspace=@open-wayline/sdk && npm run build --workspace=@open-wayline/server && npm run build --workspace=@open-wayline/web",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
+    "verify": "node scripts/verify-all.mjs",
     "dev": "npm run dev:web",
     "dev:web": "npm run dev --workspace=@open-wayline/web",
     "dev:server": "npm run dev --workspace=@open-wayline/server"

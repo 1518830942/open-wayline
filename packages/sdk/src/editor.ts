@@ -117,6 +117,7 @@ export class OpenWaylineEditor {
   private destroyed = false;
   private ready = false;
   private readyInfo: EditorEventPayloads['ready'] | null = null;
+  private readinessProbeId: string | null = null;
   private readyWaiters: Array<{
     resolve: (info: EditorEventPayloads['ready']) => void;
     reject: (err: Error) => void;
@@ -287,6 +288,7 @@ export class OpenWaylineEditor {
     this.mounted = false;
     this.ready = false;
     this.readyInfo = null;
+    this.readinessProbeId = null;
 
     this.hostWindow.removeEventListener('message', this.boundMessageHandler);
     if (this.iframe) {
@@ -455,8 +457,15 @@ export class OpenWaylineEditor {
 
   private handleIframeLoad(): void {
     if (this.ready || this.destroyed || !this.mounted) return;
-    // Probe readiness in case the child emitted `ready` before host finished binding
-    this.sendRawCommand('ping', {}, 3_000)
+    // Probe readiness in case the child emitted `ready` before host finished binding.
+    // Suppress timeout error emission because the child may still be booting and will push `ready`.
+    this.cancelReadinessProbe();
+    this.sendRawCommand('ping', {}, 3_000, undefined, {
+      silentTimeoutError: true,
+      onRequestId: (id) => {
+        this.readinessProbeId = id;
+      },
+    })
       .then((res) => {
         if (isPlainObject(res) && res.ready && !this.ready && !this.destroyed) {
           this.markReady({
@@ -468,8 +477,26 @@ export class OpenWaylineEditor {
         }
       })
       .catch(() => {
-        // Ignore probe timeout — child will still push the `ready` event once mounted
+        // Ignore probe timeout/cancellation — child will push the `ready` event once mounted
       });
+  }
+
+  private cancelReadinessProbe(): void {
+    if (!this.readinessProbeId) return;
+    const probeId = this.readinessProbeId;
+    this.readinessProbeId = null;
+    const pendingProbe = this.pending.get(probeId);
+    if (pendingProbe) {
+      clearTimeout(pendingProbe.timer);
+      this.pending.delete(probeId);
+      pendingProbe.reject(
+        new OpenWaylineBridgeError(
+          'PROBE_SUPERSEDED',
+          'Internal readiness probe superseded by ready handshake.',
+          'ping',
+        ),
+      );
+    }
   }
 
   private handleMessage(event: MessageEvent): void {
@@ -571,6 +598,7 @@ export class OpenWaylineEditor {
     if (this.ready) return;
     this.ready = true;
     this.readyInfo = info;
+    this.cancelReadinessProbe();
 
     const waiters = this.readyWaiters.splice(0, this.readyWaiters.length);
     for (const waiter of waiters) {
@@ -604,6 +632,10 @@ export class OpenWaylineEditor {
     payload: HostCommandPayloads[K],
     timeoutMs = this.requestTimeoutMs,
     transfer?: Transferable[],
+    internalOptions?: {
+      silentTimeoutError?: boolean;
+      onRequestId?: (id: string) => void;
+    },
   ): Promise<HostCommandResults[K]> {
     if (this.destroyed) {
       return Promise.reject(
@@ -621,12 +653,16 @@ export class OpenWaylineEditor {
     }
 
     const id = generateRequestId();
+    internalOptions?.onRequestId?.(id);
     const message = createRequestMessage(id, command, payload);
     const targetWindow = this.iframe.contentWindow;
 
     return new Promise<HostCommandResults[K]>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        if (this.readinessProbeId === id) {
+          this.readinessProbeId = null;
+        }
         const errorPayload: BridgeErrorPayload = {
           code: 'TIMEOUT',
           message: `Command "${command}" timed out after ${timeoutMs}ms.`,
@@ -636,7 +672,9 @@ export class OpenWaylineEditor {
           errorPayload.message,
           command,
         );
-        this.dispatchEvent('error', errorPayload);
+        if (!internalOptions?.silentTimeoutError) {
+          this.dispatchEvent('error', errorPayload);
+        }
         reject(err);
       }, timeoutMs);
 

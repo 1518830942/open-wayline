@@ -30,12 +30,17 @@ function baseConfig(overrides: Partial<MissionGlobalConfig> = {}): MissionGlobal
   };
 }
 
+export function getDeterministicPresetId(type: MissionType): string {
+  return `preset_campus_${type}`;
+}
+
 export function createCampusPresetMission(
   type: MissionType,
   droneId = 'm4e',
+  customId?: string,
 ): Mission {
   const now = new Date().toISOString();
-  const id = `mission_${type}_${Date.now().toString(36)}`;
+  const id = customId ?? `mission_${type}_${Date.now().toString(36)}`;
 
   switch (type) {
     case 'waypoint':
@@ -346,16 +351,17 @@ export interface SamplePresetMeta {
   labelEn: string;
   labelZh: string;
   tag: string;
+  tagZh: string;
 }
 
 export const CAMPUS_SAMPLE_PRESETS: SamplePresetMeta[] = [
-  { type: 'waypoint', labelEn: 'Campus 3D Waypoint Tour', labelZh: '园区三维航点巡游', tag: 'WP' },
-  { type: 'facade', labelEn: 'Tower South Facade Scan', labelZh: '主楼南立面精细扫描', tag: '3D' },
-  { type: 'mappingPrism', labelEn: 'Tower 3D Prism Wrap', labelZh: '主楼立体棱柱环绕', tag: '3D' },
-  { type: 'mappingCylinder', labelEn: 'Tower 360° Cylinder Orbit', labelZh: '主楼 360° 圆柱环绕', tag: 'ORBIT' },
-  { type: 'surfaceInspect', labelEn: 'Building Envelope Inspect', labelZh: '贴近建筑表面巡检', tag: '3D' },
-  { type: 'mapping2d', labelEn: 'Campus 2D Orthophoto', labelZh: '园区二维正射建图', tag: '2D' },
-  { type: 'mapping3d', labelEn: 'Campus 5-Way Oblique 3D', labelZh: '园区五向倾斜三维', tag: '5-WAY' },
-  { type: 'mappingStrip', labelEn: 'Utility Corridor Strip', labelZh: '廊道带状航线扫描', tag: 'STRIP' },
-  { type: 'targetDetection', labelEn: 'Perimeter AI Patrol', labelZh: '园区周界 AI 巡检', tag: 'AI' },
+  { type: 'waypoint', labelEn: 'Campus 3D Waypoint Tour', labelZh: '园区三维航点巡游', tag: 'WP', tagZh: '航点' },
+  { type: 'facade', labelEn: 'Tower South Facade Scan', labelZh: '主楼南立面精细扫描', tag: '3D', tagZh: '立面' },
+  { type: 'mappingPrism', labelEn: 'Tower 3D Prism Wrap', labelZh: '主楼立体棱柱环绕', tag: '3D', tagZh: '棱柱' },
+  { type: 'mappingCylinder', labelEn: 'Tower 360° Cylinder Orbit', labelZh: '主楼 360° 圆柱环绕', tag: 'ORBIT', tagZh: '环绕' },
+  { type: 'surfaceInspect', labelEn: 'Building Envelope Inspect', labelZh: '贴近建筑表面巡检', tag: '3D', tagZh: '贴近' },
+  { type: 'mapping2d', labelEn: 'Campus 2D Orthophoto', labelZh: '园区二维正射建图', tag: '2D', tagZh: '正射' },
+  { type: 'mapping3d', labelEn: 'Campus 5-Way Oblique 3D', labelZh: '园区五向倾斜三维', tag: '5-WAY', tagZh: '五向' },
+  { type: 'mappingStrip', labelEn: 'Utility Corridor Strip', labelZh: '廊道带状航线扫描', tag: 'STRIP', tagZh: '带状' },
+  { type: 'targetDetection', labelEn: 'Perimeter AI Patrol', labelZh: '园区周界 AI 巡检', tag: 'AI', tagZh: 'AI' },
 ];

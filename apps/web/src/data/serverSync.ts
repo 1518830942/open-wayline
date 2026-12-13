@@ -2,6 +2,18 @@ import type { Mission, NoFlyZone } from '@open-wayline/core';
 
 export const DEFAULT_SERVER_API_URL = 'http://localhost:3100/api';
 
+export class ServerHttpError extends Error {
+  readonly status: number;
+  readonly serverCode?: string;
+
+  constructor(status: number, message: string, serverCode?: string) {
+    super(message);
+    this.name = 'ServerHttpError';
+    this.status = status;
+    this.serverCode = serverCode;
+  }
+}
+
 /**
  * Tracks mission IDs known to exist on the configured server so initial saves
  * issue clean `POST` (201) calls and subsequent saves issue `PUT` (200) calls
@@ -9,17 +21,43 @@ export const DEFAULT_SERVER_API_URL = 'http://localhost:3100/api';
  */
 const knownServerMissionIds = new Set<string>();
 
+async function parseServerHttpError(res: Response, fallbackPrefix: string): Promise<ServerHttpError> {
+  let detail = `${fallbackPrefix} (HTTP ${res.status})`;
+  let code: string | undefined;
+  try {
+    const body = (await res.json()) as {
+      message?: string;
+      code?: string;
+      error?: string | { message?: string; code?: string };
+    };
+    if (typeof body.error === 'object' && body.error) {
+      if (body.error.message) detail = body.error.message;
+      if (body.error.code) code = body.error.code;
+    } else if (typeof body.error === 'string') {
+      detail = body.error;
+    } else if (typeof body.message === 'string') {
+      detail = body.message;
+    }
+    if (!code && typeof body.code === 'string') {
+      code = body.code;
+    }
+  } catch {
+    // ignore non-json error body
+  }
+  return new ServerHttpError(res.status, detail, code);
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
   timeoutMs = 3500,
 ): Promise<Response> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
   }
 }
 
@@ -39,7 +77,7 @@ export async function fetchMissionsFromServer(
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const res = await fetchWithTimeout(`${cleanBase}/missions`, { method: 'GET' });
   if (!res.ok) {
-    throw new Error(`Server returned HTTP ${res.status}`);
+    throw await parseServerHttpError(res, 'Server list failed');
   }
   const data = (await res.json()) as { missions?: Mission[]; items?: Mission[] } | Mission[];
   const list = Array.isArray(data)
@@ -53,6 +91,29 @@ export async function fetchMissionsFromServer(
     if (m.id) knownServerMissionIds.add(m.id);
   }
   return list;
+}
+
+export async function fetchMissionByIdFromServer(
+  id: string,
+  baseUrl = DEFAULT_SERVER_API_URL,
+): Promise<Mission> {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const res = await fetchWithTimeout(`${cleanBase}/missions/${encodeURIComponent(id)}`, {
+    method: 'GET',
+  });
+  if (res.status === 404) {
+    knownServerMissionIds.delete(id);
+    throw await parseServerHttpError(res, 'Mission not found on server');
+  }
+  if (!res.ok) {
+    throw await parseServerHttpError(res, 'Server fetch failed');
+  }
+  const body = (await res.json()) as { mission?: Mission } | Mission;
+  const mission = 'mission' in body && body.mission ? body.mission : (body as Mission);
+  if (mission?.id) {
+    knownServerMissionIds.add(mission.id);
+  }
+  return mission;
 }
 
 export async function saveMissionToServer(
@@ -74,7 +135,7 @@ export async function saveMissionToServer(
       return 'mission' in body && body.mission ? body.mission : (body as Mission);
     }
     if (putRes.status !== 404) {
-      throw new Error(`Server save failed (HTTP ${putRes.status})`);
+      throw await parseServerHttpError(putRes, 'Server save failed');
     }
     knownServerMissionIds.delete(mission.id);
   }
@@ -102,10 +163,10 @@ export async function saveMissionToServer(
       const body = (await putRes.json()) as { mission?: Mission } | Mission;
       return 'mission' in body && body.mission ? body.mission : (body as Mission);
     }
-    throw new Error(`Server update failed (HTTP ${putRes.status})`);
+    throw await parseServerHttpError(putRes, 'Server update failed');
   }
 
-  throw new Error(`Server save failed (HTTP ${postRes.status})`);
+  throw await parseServerHttpError(postRes, 'Server save failed');
 }
 
 export async function fetchNfzFromServer(

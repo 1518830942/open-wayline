@@ -19,20 +19,22 @@ import AppIcon from './AppIcon.vue';
 .toast-stack {
   position: fixed;
   top: calc(var(--header-h) + 58px);
-  left: 50%;
-  transform: translateX(-50%);
+  left: 12px;
+  right: 12px;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 6px;
   z-index: 70;
   pointer-events: none;
-  max-width: calc(100vw - 24px);
 }
 
 .toast-item {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 7px;
+  max-width: min(560px, 100%);
+  box-sizing: border-box;
   padding: 7px 12px;
   border-radius: var(--radius-md);
   background: var(--bg-hud-solid);
@@ -41,6 +43,17 @@ import AppIcon from './AppIcon.vue';
   font-size: 12px;
   font-weight: 500;
   color: var(--text-primary);
+}
+
+.toast-item :deep(svg) {
+  flex-shrink: 0;
+}
+
+.toast-item > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
 }
 
 .toast-item.kind-success {

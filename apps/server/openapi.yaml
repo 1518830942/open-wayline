@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: OpenWayline Optional Mission & KMZ Validation API
-  version: 1.1.0
+  version: 1.2.0
   description: |
     Clean-room, vendor-neutral REST API contract for persisting drone wayline missions,
     managing No-Fly Zones (NFZ) and 3D scene/DEM asset catalogs, compiling missions to
@@ -213,7 +213,11 @@ paths:
                 type: string
                 format: binary
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: Invalid mission ID, mission compiles to zero executable waypoints (`EMPTY_WAYLINE`), or mission compiles to fewer than 2 distinct waypoints separated by >= 0.6 m (`INSUFFICIENT_WAYPOINTS`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           $ref: '#/components/responses/NotFound'
 

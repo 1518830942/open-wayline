@@ -3,14 +3,16 @@ import { computed, ref, watch } from 'vue';
 import { locale, messages } from '../i18n';
 import { localizeDjiComplianceIssue } from '../i18n/safetyI18n';
 import {
+  activeWaypoints,
+  canExportKmz,
   djiCompliance,
   djiStrictMode,
-  exportCurrentKmz,
   importKmzFile,
   kmzBytes,
   kmzModalOpen,
   setDjiStrictMode,
   templateKml,
+  triggerUiKmzExport,
   waylinesWpml,
 } from '../store/studioStore';
 import AppIcon from './AppIcon.vue';
@@ -56,7 +58,7 @@ const localizedComplianceIssues = computed(() => {
 });
 
 const previewMeta = computed(() => {
-  const raw = activeXml.value || '<!-- Compiling WPML 1.0.6 XML... -->';
+  const raw = activeXml.value || messages.value.kmz.compilingPlaceholder;
   const lines = raw.split('\n');
   const totalLines = lines.length;
   const isTruncated =
@@ -156,6 +158,7 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
           type="button"
           class="btn btn-ghost btn-icon"
           :title="messages.kmz.close"
+          :aria-label="messages.kmz.close"
           data-testid="btn-close-kmz-modal"
           @click="kmzModalOpen = false"
         >
@@ -255,8 +258,16 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
           <button
             type="button"
             class="btn btn-sm btn-primary"
+            :disabled="!canExportKmz"
+            :title="
+              activeWaypoints.length === 0
+                ? messages.toast.kmzEmptyError
+                : !canExportKmz
+                  ? messages.toast.kmzInsufficientWaypointsError
+                  : messages.kmz.exportBtn
+            "
             data-testid="btn-modal-export-kmz"
-            @click="exportCurrentKmz()"
+            @click="triggerUiKmzExport"
           >
             <AppIcon name="download" :size="12" />
             {{ messages.kmz.exportBtn }}

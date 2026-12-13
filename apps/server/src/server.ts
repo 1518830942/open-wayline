@@ -11,6 +11,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   compileMissionToKmz,
+  countDistinctExecutableWaypoints,
   parseKmzToMission,
   validateDjiWpmlCompliance,
   validateMissionSafety,
@@ -38,7 +39,7 @@ import {
   validateNoFlyZonePayload,
 } from './validators.js';
 
-export const SERVER_VERSION = '1.1.0';
+export const SERVER_VERSION = '1.2.0';
 
 function isTruthyQueryFlag(value: string | null): boolean {
   if (!value) return false;
@@ -217,6 +218,27 @@ export function createOpenWaylineServer(
           400,
           'MISSION_COMPILE_FAILED',
           `Unable to compile mission "${id}" to KMZ: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      if (compiled.compiled.waypoints.length === 0) {
+        throw new HttpError(
+          400,
+          'EMPTY_WAYLINE',
+          `Mission "${id}" contains zero executable waypoints and cannot be exported as a KMZ archive.`,
+        );
+      }
+
+      if (
+        countDistinctExecutableWaypoints(
+          compiled.compiled.waypoints,
+          mission.config.heightMode,
+        ) < 2
+      ) {
+        throw new HttpError(
+          400,
+          'INSUFFICIENT_WAYPOINTS',
+          `Mission "${id}" compiles to fewer than 2 distinct waypoints (>= 0.6 m apart) and cannot be executed by DJI flight controllers.`,
         );
       }
 
@@ -483,26 +505,38 @@ export function createOpenWaylineServer(
   return {
     server,
     storage,
-    listen(port = 3100, host = '127.0.0.1') {
+    listen(port = 3100, host?: string) {
       return new Promise((resolveListen, rejectListen) => {
         const onError = (err: Error) => {
           server.off('error', onError);
           rejectListen(err);
         };
         server.once('error', onError);
-        server.listen(port, host, () => {
+        const onListening = () => {
           server.off('error', onError);
           const addr = server.address();
           const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-          const actualHost = typeof addr === 'object' && addr ? addr.address : host;
+          const actualHost =
+            typeof addr === 'object' && addr ? addr.address : (host ?? 'localhost');
           const displayHost =
-            actualHost === '::' || actualHost === '0.0.0.0' ? 'localhost' : actualHost;
+            actualHost === '::' || actualHost === '0.0.0.0'
+              ? 'localhost'
+              : actualHost.includes(':')
+                ? `[${actualHost}]`
+                : actualHost;
           resolveListen({
             port: actualPort,
             host: actualHost,
             url: `http://${displayHost}:${actualPort}`,
           });
-        });
+        };
+        const cleanHost = host?.trim();
+        if (cleanHost) {
+          server.listen(port, cleanHost, onListening);
+        } else {
+          // Dual-stack bind (accepts both IPv6 [::1] and IPv4 127.0.0.1 for `localhost`)
+          server.listen(port, onListening);
+        }
       });
     },
     close() {

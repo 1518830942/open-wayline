@@ -125,7 +125,7 @@ editor.destroy();
 | `loadMission` | `loadMission(mission): Promise<{ loaded, missionId? }>` | Loads a canonical `@open-wayline/core` `Mission` payload into the 3D workbench |
 | `getMission` | `getMission(): Promise<{ mission }>` | Fetches the active mission state from the embedded workbench |
 | `importKmz` | `importKmz(kmzBytes, fileName?): Promise<{ mission, warnings? }>` | Transfers binary `.kmz` bytes (`Uint8Array` or `ArrayBuffer`) as a Transferable buffer and parses it in the workbench |
-| `exportKmz` | `exportKmz(options?: ExportKmzOptions): Promise<ExportKmzResult>` | Compiles the active mission to a standard WPML 1.0.6 `.kmz` archive and returns `{ kmzBytes, fileName, sizeBytes, templateKml?, waylinesWpml?, djiCompliance? }`. Pass `{ djiStrictMode: true }` to strip `<ExtendedData>` and enforce strict official WPML 1.0.6 template schemas (`19/19` rules); omit options to inherit the active workbench toggle |
+| `exportKmz` | `exportKmz(options?: ExportKmzOptions): Promise<ExportKmzResult>` | Compiles the active mission to a standard WPML 1.0.6 `.kmz` archive and returns `{ kmzBytes, fileName, sizeBytes, templateKml?, waylinesWpml?, djiCompliance? }`. Pass `{ djiStrictMode: true | false }` to override strict export (`19/19` rules, no `<ExtendedData>`), or omit options to inherit the active workbench toggle. Rejects with `EMPTY_WAYLINE` if the active mission has `0` executable waypoints |
 | `setTheme` | `setTheme(theme: 'dark' \| 'light'): Promise<{ theme }>` | Switches workbench theme dynamically at runtime |
 | `setLocale` | `setLocale(locale: 'zh' \| 'en'): Promise<{ locale }>` | Switches workbench UI language dynamically at runtime |
 | `setBasemap` | `setBasemap(config: BasemapConfig): Promise<{ provider }>` | Selects built-in basemap (`carto-dark`, `carto-light`, `osm`, `esri-imagery`, `offline-grid`) or `'custom'` with XYZ/TMS `url` |
@@ -160,7 +160,7 @@ Every `postMessage` envelope is validated before dispatch:
 - **`channel`**: `'open-wayline-bridge'` (ignores unrelated messages on the window).
 - **`version`**: `'1.0.0'` (`BRIDGE_PROTOCOL_VERSION`).
 - **`kind`**: `'request'` | `'response'` | `'event'`.
-- **`id`**: unique correlation ID linking `'request'` and `'response'` pairs with deterministic timeout rejection (`OpenWaylineBridgeError` with code `'TIMEOUT'`).
+- **`id`**: unique correlation ID linking `'request'` and `'response'` pairs with deterministic timeout rejection (`OpenWaylineBridgeError` with code `'TIMEOUT'`); internal `iframe.load` readiness probes cancel silently upon `ready` so slow network boots never emit spurious timeout errors.
 - **`command`** (requests/responses) or **`event`** (pushed notifications): strictly allowlisted against `VALID_COMMANDS` and `VALID_EVENTS`, with defensive error/payload validation so malformed frames never leave unsettled promises or uncaught exceptions.
 - **Origin & Source Check**: Both ends enforce `isOriginAllowed(event.origin, expectedOrigin)` AND `event.source === expectedWindow` on every single message.
 
@@ -193,7 +193,8 @@ flowchart LR
 1. **Direct Object Storage Upload**: When `onSaveRequest` fires or `exportKmz({ djiStrictMode: true })` resolves, request a short-lived S3/MinIO presigned PUT URL from your Java/Go API and upload `.kmz` directly from the browser so large archives never saturate backend JVM/Go heap memory.
 2. **Authoritative Server-Side Validation & Strict Export**:
    - **`POST /api/kmz/validate?strictTemplate=true`** (accepts raw binary `.kmz`, `multipart/form-data`, or JSON): executes BOTH `validateMissionSafety` (6 domains) and `validateDjiWpmlCompliance` (19 hardware rules), returning `{ valid, safety, djiCompliance, stats }` where `valid = safety.passed && djiCompliance.compliant`.
-   - **`GET /api/missions/:id/kmz?djiStrict=true`**: compiles and downloads a strict DJI `.kmz` and attaches CORS-exposed headers `X-OpenWayline-Dji-Compliant` and `X-OpenWayline-Dji-Score`.
+   - **`GET /api/missions/:id/kmz?djiStrict=true`**: compiles and downloads a strict DJI `.kmz` and attaches CORS-exposed headers `X-OpenWayline-Dji-Compliant` and `X-OpenWayline-Dji-Score` (returns `400 EMPTY_WAYLINE` if a saved draft mission currently compiles to `0` executable waypoints).
+   - Default `@open-wayline/server` listener binds dual-stack (`[::1]` and `127.0.0.1`) when `HOST` is unset so both `http://localhost:3100` and `http://127.0.0.1:3100` connect reliably across macOS, Linux, and Windows.
    - Or implement the exact OpenAPI 3.1 contract documented in [`apps/server/openapi.yaml`](../apps/server/openapi.yaml) on your existing Java/Go backend.
 3. **Fleet Dispatch**: Persist the compiled `.kmz` URL, checksum, `djiCompliance.score`, and flight statistics (`totalDistanceM`, `estimatedDurationSec`, `photoCount`) in your mission database and dispatch the standard WPML 1.0.6 `.kmz` package to aircraft or automated docks.
 

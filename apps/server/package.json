@@ -1,6 +1,6 @@
 {
   "name": "@open-wayline/server",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Optional lightweight zero-DB Node.js mission storage, NFZ/3D model catalog, and stateless WPML 1.0.6 KMZ validation server for OpenWayline",
   "license": "MIT",
   "type": "module",
@@ -12,6 +12,13 @@
       "import": "./dist/index.js"
     }
   },
+  "bin": {
+    "open-wayline-server": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "openapi.yaml"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -20,7 +27,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@open-wayline/core": "1.1.0"
+    "@open-wayline/core": "1.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

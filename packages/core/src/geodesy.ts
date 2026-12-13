@@ -5,7 +5,13 @@ import {
   EGM96_QUANT_SCALE,
   getEgm96GridQuantized,
 } from './egm96-data.js';
-import type { EnuPoint, GeoPoint2D, GeoPoint3D, HeightMode } from './types.js';
+import type {
+  EnuPoint,
+  GeoPoint2D,
+  GeoPoint3D,
+  HeightMode,
+  Waypoint,
+} from './types.js';
 
 export function isValidWgs84Coord(lng: number, lat: number): boolean {
   return (
@@ -295,14 +301,34 @@ export function polygonSignedAreaEnu(ring: Point2D[]): number {
   return sum / 2;
 }
 
+/**
+ * Wraps a longitudinal difference into [-180, +180] along the shortest arc.
+ */
+export function wrapDeltaLngDeg(delta: number): number {
+  if (!Number.isFinite(delta)) return 0;
+  const w = ((((delta + 180) % 360) + 360) % 360) - 180;
+  return w === -180 && delta > 0 ? 180 : w;
+}
+
+/**
+ * Wraps any longitude in degrees into canonical [-180, +180].
+ */
+export function wrapLng180(lng: number): number {
+  if (!Number.isFinite(lng)) return 0;
+  const w = ((((lng + 180) % 360) + 360) % 360) - 180;
+  return w === -180 && lng > 0 ? 180 : w;
+}
+
 export function polygonCentroid(polygon: GeoPoint2D[]): GeoPoint2D {
   if (polygon.length === 0) return { lng: 0, lat: 0 };
-  if (polygon.length < 3) {
-    const sum = polygon.reduce(
-      (acc, p) => ({ lng: acc.lng + p.lng, lat: acc.lat + p.lat }),
-      { lng: 0, lat: 0 },
-    );
-    return { lng: sum.lng / polygon.length, lat: sum.lat / polygon.length };
+  if (polygon.length === 1) return { lng: polygon[0].lng, lat: polygon[0].lat };
+  if (polygon.length === 2) {
+    return {
+      lng: wrapLng180(
+        polygon[0].lng + wrapDeltaLngDeg(polygon[1].lng - polygon[0].lng) / 2,
+      ),
+      lat: (polygon[0].lat + polygon[1].lat) / 2,
+    };
   }
   const ref: GeoPoint3D = { lng: polygon[0].lng, lat: polygon[0].lat, alt: 0 };
   const enu = polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, ref));
@@ -350,20 +376,65 @@ export function ensureCounterClockwise(polygon: GeoPoint2D[]): GeoPoint2D[] {
   return isClockwise(polygon) ? [...polygon].reverse() : [...polygon];
 }
 
-export function pointInPolygon(pt: GeoPoint2D, polygon: GeoPoint2D[]): boolean {
-  if (polygon.length < 3) return false;
+function unwrapPolygonLongitudes(polygon: GeoPoint2D[]): {
+  points: GeoPoint2D[];
+  centerLng: number;
+} {
+  if (polygon.length === 0) return { points: [], centerLng: 0 };
+  const points: GeoPoint2D[] = new Array(polygon.length);
+  let currLng = polygon[0].lng;
+  let minLng = currLng;
+  let maxLng = currLng;
+  points[0] = { lng: currLng, lat: polygon[0].lat };
+  for (let i = 1; i < polygon.length; i++) {
+    currLng = currLng + wrapDeltaLngDeg(polygon[i].lng - polygon[i - 1].lng);
+    if (currLng < minLng) minLng = currLng;
+    if (currLng > maxLng) maxLng = currLng;
+    points[i] = { lng: currLng, lat: polygon[i].lat };
+  }
+  return { points, centerLng: (minLng + maxLng) / 2 };
+}
+
+function alignSegmentToRefLng(
+  a: GeoPoint2D,
+  b: GeoPoint2D,
+  refLng: number,
+): [GeoPoint2D, GeoPoint2D] {
+  const d = wrapDeltaLngDeg(b.lng - a.lng);
+  const midRaw = a.lng + d / 2;
+  const midAligned = refLng + wrapDeltaLngDeg(midRaw - refLng);
+  return [
+    { lng: midAligned - d / 2, lat: a.lat },
+    { lng: midAligned + d / 2, lat: b.lat },
+  ];
+}
+
+function pointInUnwrappedPolygon(
+  pt: GeoPoint2D,
+  unwrappedPoly: GeoPoint2D[],
+): boolean {
   let inside = false;
-  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    const xi = polygon[i].lng;
-    const yi = polygon[i].lat;
-    const xj = polygon[j].lng;
-    const yj = polygon[j].lat;
+  for (let i = 0, j = unwrappedPoly.length - 1; i < unwrappedPoly.length; j = i++) {
+    const xi = unwrappedPoly[i].lng;
+    const yi = unwrappedPoly[i].lat;
+    const xj = unwrappedPoly[j].lng;
+    const yj = unwrappedPoly[j].lat;
     const intersects =
       yi > pt.lat !== yj > pt.lat &&
       pt.lng < ((xj - xi) * (pt.lat - yi)) / (yj - yi + 1e-18) + xi;
     if (intersects) inside = !inside;
   }
   return inside;
+}
+
+export function pointInPolygon(pt: GeoPoint2D, polygon: GeoPoint2D[]): boolean {
+  if (polygon.length < 3) return false;
+  const { points: poly, centerLng } = unwrapPolygonLongitudes(polygon);
+  const alignedPt: GeoPoint2D = {
+    lng: centerLng + wrapDeltaLngDeg(pt.lng - centerLng),
+    lat: pt.lat,
+  };
+  return pointInUnwrappedPolygon(alignedPt, poly);
 }
 
 function orient2d(a: GeoPoint2D, b: GeoPoint2D, c: GeoPoint2D): number {
@@ -385,16 +456,22 @@ export function segmentsIntersect(
   b1: GeoPoint2D,
   b2: GeoPoint2D,
 ): boolean {
-  const o1 = orient2d(a1, a2, b1);
-  const o2 = orient2d(a1, a2, b2);
-  const o3 = orient2d(b1, b2, a1);
-  const o4 = orient2d(b1, b2, a2);
+  const dA = wrapDeltaLngDeg(a2.lng - a1.lng);
+  const a1u: GeoPoint2D = { lng: a1.lng, lat: a1.lat };
+  const a2u: GeoPoint2D = { lng: a1.lng + dA, lat: a2.lat };
+  const aMid = a1.lng + dA / 2;
+  const [b1u, b2u] = alignSegmentToRefLng(b1, b2, aMid);
+
+  const o1 = orient2d(a1u, a2u, b1u);
+  const o2 = orient2d(a1u, a2u, b2u);
+  const o3 = orient2d(b1u, b2u, a1u);
+  const o4 = orient2d(b1u, b2u, a2u);
 
   if (o1 * o2 < 0 && o3 * o4 < 0) return true;
-  if (Math.abs(o1) < 1e-14 && onSegment(a1, a2, b1)) return true;
-  if (Math.abs(o2) < 1e-14 && onSegment(a1, a2, b2)) return true;
-  if (Math.abs(o3) < 1e-14 && onSegment(b1, b2, a1)) return true;
-  if (Math.abs(o4) < 1e-14 && onSegment(b1, b2, a2)) return true;
+  if (Math.abs(o1) < 1e-14 && onSegment(a1u, a2u, b1u)) return true;
+  if (Math.abs(o2) < 1e-14 && onSegment(a1u, a2u, b2u)) return true;
+  if (Math.abs(o3) < 1e-14 && onSegment(b1u, b2u, a1u)) return true;
+  if (Math.abs(o4) < 1e-14 && onSegment(b1u, b2u, a2u)) return true;
   return false;
 }
 
@@ -453,13 +530,16 @@ export function segmentPolygonIntersectionIntervals(
   polygon: GeoPoint2D[],
 ): Array<[number, number]> {
   if (polygon.length < 3) return [];
+  const { points: poly, centerLng } = unwrapPolygonLongitudes(polygon);
+  const [au, bu] = alignSegmentToRefLng(a, b, centerLng);
+
   const params: number[] = [0, 1];
   const boundaryHits: number[] = [];
 
-  for (let i = 0; i < polygon.length; i++) {
-    const p1 = polygon[i];
-    const p2 = polygon[(i + 1) % polygon.length];
-    const hits = segmentEdgeIntersectionParam(a, b, p1, p2);
+  for (let i = 0; i < poly.length; i++) {
+    const p1 = poly[i];
+    const p2 = poly[(i + 1) % poly.length];
+    const hits = segmentEdgeIntersectionParam(au, bu, p1, p2);
     for (const h of hits) {
       params.push(h);
       boundaryHits.push(h);
@@ -476,15 +556,15 @@ export function segmentPolygonIntersectionIntervals(
 
   const intervals: Array<[number, number]> = [];
   const evalPt = (t: number): GeoPoint2D => ({
-    lng: a.lng + (b.lng - a.lng) * t,
-    lat: a.lat + (b.lat - a.lat) * t,
+    lng: au.lng + (bu.lng - au.lng) * t,
+    lat: au.lat + (bu.lat - au.lat) * t,
   });
 
   for (let i = 0; i < uniq.length - 1; i++) {
     const t0 = uniq[i];
     const t1 = uniq[i + 1];
     const mid = (t0 + t1) / 2;
-    if (pointInPolygon(evalPt(mid), polygon)) {
+    if (pointInUnwrappedPolygon(evalPt(mid), poly)) {
       if (
         intervals.length > 0 &&
         Math.abs(intervals[intervals.length - 1][1] - t0) < 1e-7
@@ -505,7 +585,7 @@ export function segmentPolygonIntersectionIntervals(
   }
 
   // Handle zero-length segment (a == b) inside polygon
-  if (intervals.length === 0 && pointInPolygon(a, polygon)) {
+  if (intervals.length === 0 && pointInUnwrappedPolygon(au, poly)) {
     intervals.push([0, 1]);
   }
 
@@ -521,11 +601,37 @@ export function bufferPolygonEnu(
   polygon: Point2D[],
   offsetM: number,
 ): Point2D[] {
-  if (polygon.length < 3 || Math.abs(offsetM) < 1e-6) {
+  if (polygon.length < 3 || !Number.isFinite(offsetM) || Math.abs(offsetM) < 1e-6) {
     return polygon.map((p) => ({ ...p }));
   }
-  const signedArea = polygonSignedAreaEnu(polygon);
-  const ccw = signedArea >= 0 ? polygon : [...polygon].reverse();
+
+  // Deduplicate consecutive coincident vertices (including closing wrap-around, R1-C05)
+  const deduped: Point2D[] = [];
+  for (const p of polygon) {
+    if (!Number.isFinite(p.east) || !Number.isFinite(p.north)) continue;
+    const prev = deduped[deduped.length - 1];
+    if (!prev || Math.hypot(p.east - prev.east, p.north - prev.north) >= 1e-6) {
+      deduped.push({ east: p.east, north: p.north });
+    }
+  }
+  while (
+    deduped.length > 1 &&
+    Math.hypot(
+      deduped[deduped.length - 1].east - deduped[0].east,
+      deduped[deduped.length - 1].north - deduped[0].north,
+    ) < 1e-6
+  ) {
+    deduped.pop();
+  }
+  if (deduped.length < 3) {
+    return polygon.map((p) => ({ ...p }));
+  }
+
+  const signedArea = polygonSignedAreaEnu(deduped);
+  if (Math.abs(signedArea) < 1e-9) {
+    return deduped.map((p) => ({ ...p }));
+  }
+  const ccw = signedArea >= 0 ? deduped : [...deduped].reverse();
   const n = ccw.length;
 
   // For CCW polygon, outward unit normal of edge (p_i -> p_{i+1}) is (dy, -dx) / len
@@ -536,11 +642,7 @@ export function bufferPolygonEnu(
     const dx = b.east - a.east;
     const dy = b.north - a.north;
     const len = Math.hypot(dx, dy);
-    if (len < 1e-9) {
-      edgeNormals.push({ east: 0, north: 0 });
-    } else {
-      edgeNormals.push({ east: dy / len, north: -dx / len });
-    }
+    edgeNormals.push({ east: dy / len, north: -dx / len });
   }
 
   const out: Point2D[] = [];
@@ -561,8 +663,8 @@ export function bufferPolygonEnu(
       const uy = by / bLen;
       const cosHalf = ux * nCurr.east + uy * nCurr.north;
       const scale =
-        Math.abs(cosHalf) > 1 / miterLimit
-          ? Math.min(miterLimit, 1 / Math.max(1e-6, cosHalf))
+        cosHalf > 1 / miterLimit
+          ? Math.min(miterLimit, 1 / cosHalf)
           : miterLimit;
       out.push({
         east: ccw[i].east + ux * offsetM * scale,
@@ -571,9 +673,53 @@ export function bufferPolygonEnu(
     }
   }
 
-  // Guard against degenerate inverted inset
-  if (offsetM < 0 && polygonSignedAreaEnu(out) <= 0) {
-    return polygon.map((p) => ({ ...p }));
+  // Guard against degenerate single-axis or double-axis inverted inset (R1-C05)
+  if (offsetM < 0) {
+    const outArea = polygonSignedAreaEnu(out);
+    let origMinE = Infinity;
+    let origMaxE = -Infinity;
+    let origMinN = Infinity;
+    let origMaxN = -Infinity;
+    let outMinE = Infinity;
+    let outMaxE = -Infinity;
+    let outMinN = Infinity;
+    let outMaxN = -Infinity;
+    let edgeDotSum = 0;
+
+    for (let i = 0; i < n; i++) {
+      const p = ccw[i];
+      const q = out[i];
+      if (p.east < origMinE) origMinE = p.east;
+      if (p.east > origMaxE) origMaxE = p.east;
+      if (p.north < origMinN) origMinN = p.north;
+      if (p.north > origMaxN) origMaxN = p.north;
+      if (q.east < outMinE) outMinE = q.east;
+      if (q.east > outMaxE) outMaxE = q.east;
+      if (q.north < outMinN) outMinN = q.north;
+      if (q.north > outMaxN) outMaxN = q.north;
+
+      const next = (i + 1) % n;
+      const odx = ccw[next].east - p.east;
+      const ody = ccw[next].north - p.north;
+      const ndx = out[next].east - q.east;
+      const ndy = out[next].north - q.north;
+      edgeDotSum += odx * ndx + ody * ndy;
+    }
+
+    const escapedBbox =
+      outMinE < origMinE - 1e-6 ||
+      outMaxE > origMaxE + 1e-6 ||
+      outMinN < origMinN - 1e-6 ||
+      outMaxN > origMaxN + 1e-6;
+
+    if (
+      outArea <= 1e-6 ||
+      outArea >= Math.abs(signedArea) ||
+      escapedBbox ||
+      edgeDotSum <= 0
+    ) {
+      return deduped.map((p) => ({ ...p }));
+    }
   }
 
   return signedArea >= 0 ? out : out.reverse();
@@ -712,4 +858,59 @@ export function convertAltitude(
     case 'realTimeFollowSurface':
       return resolved.aglAltM;
   }
+}
+
+/**
+ * Minimum 3D spacing (meters) enforced by OpenWayline's DJI WPML 1.0.6 compiler
+ * (above DJI's 0.5 m flight-controller floor with a 0.1 m safety margin).
+ */
+export const MIN_CONSECUTIVE_WP_SPACING_M = 0.6;
+
+/**
+ * Counts how many distinct executable `<Placemark>` waypoints remain after applying
+ * DJI WPML 1.0.6 `< 0.6 m` 3D consecutive-waypoint deduplication (matching `buildWaylinesWpml`).
+ * Real DJI Pilot 2 / FlightHub 2 / Dock flight controllers require at least 2 distinct
+ * waypoints per executable `<Folder>`.
+ */
+export function countDistinctExecutableWaypoints(
+  waypoints: readonly Pick<
+    Waypoint,
+    'lng' | 'lat' | 'alt' | 'ellipsoidAlt' | 'groundAlt'
+  >[],
+  heightMode: HeightMode = 'relativeToStartPoint',
+): number {
+  if (waypoints.length === 0) return 0;
+  const hasDem = waypoints.some((w) => w.groundAlt !== undefined);
+  const useEllipsoid =
+    heightMode === 'EGM96' ||
+    heightMode === 'WGS84' ||
+    (heightMode === 'aboveGroundLevel' && hasDem);
+
+  const execH = (w: Pick<Waypoint, 'alt' | 'ellipsoidAlt'>): number => {
+    const raw = useEllipsoid ? (w.ellipsoidAlt ?? w.alt) : w.alt;
+    return Number.isFinite(raw) ? Number(raw.toFixed(2)) : 0;
+  };
+
+  let keptLast: Pick<Waypoint, 'lng' | 'lat' | 'alt' | 'ellipsoidAlt'> | null =
+    null;
+  let count = 0;
+
+  for (const wp of waypoints) {
+    if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) {
+      continue;
+    }
+    if (!keptLast) {
+      keptLast = wp;
+      count = 1;
+      continue;
+    }
+    const horiz = haversineDistanceM(keptLast, wp);
+    const dz = execH(wp) - execH(keptLast);
+    if (Math.hypot(horiz, dz) >= MIN_CONSECUTIVE_WP_SPACING_M) {
+      keptLast = wp;
+      count += 1;
+    }
+  }
+
+  return count;
 }

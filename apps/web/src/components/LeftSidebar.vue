@@ -8,8 +8,11 @@ import {
   addDemoNfzNearCampus,
   basemapConfig,
   clearElevationGrid,
+  clearInactiveSavedMissions,
   createNewMission,
+  dismissServerMissions,
   elevationGrid,
+  focusLoadedAsset,
   getSceneController,
   importNfzGeoJsonFile,
   interactionTool,
@@ -29,13 +32,17 @@ import {
   removeLoadedAsset,
   removeNfz,
   removeSavedMission,
+  saveAllServerMissionsLocally,
   savedMissions,
+  selectServerMission,
   serverConnected,
+  serverMissions,
   serverUrl,
   setBasemap,
   showDemoCampus,
   toggleDemoCampus,
   toggleDrawingTool,
+  toggleLoadedAssetVisibility,
   type LeftTab,
 } from '../store/studioStore';
 import AppIcon, { type IconName } from './AppIcon.vue';
@@ -130,7 +137,7 @@ function flyToCampus(): void {
     class="left-sidebar"
     :class="{ open: leftDrawerOpen }"
     data-testid="left-sidebar"
-    aria-label="Workspace Sidebar"
+    :aria-label="messages.left.regionAria"
   >
     <div class="sidebar-tabs">
       <button
@@ -183,7 +190,7 @@ function flyToCampus(): void {
               :data-testid="`preset-${preset.type}`"
               @click="loadCampusSample(preset.type)"
             >
-              <span class="preset-tag mono">{{ preset.tag }}</span>
+              <span class="preset-tag mono">{{ locale === 'zh' ? preset.tagZh : preset.tag }}</span>
               <span class="preset-name">{{ locale === 'zh' ? preset.labelZh : preset.labelEn }}</span>
             </button>
           </div>
@@ -192,7 +199,20 @@ function flyToCampus(): void {
         <div class="section-card">
           <div class="section-title">
             <span>{{ messages.left.savedMissions }}</span>
-            <span class="badge badge-info mono">{{ savedMissions.length }}</span>
+            <div class="title-right-group">
+              <button
+                v-if="savedMissions.length > 1"
+                type="button"
+                class="btn btn-ghost btn-sm clear-saved-btn"
+                :title="messages.left.clearSavedMissionsTitle"
+                :aria-label="messages.left.clearSavedMissionsTitle"
+                data-testid="btn-clear-saved-missions"
+                @click="clearInactiveSavedMissions"
+              >
+                {{ messages.left.clearSavedMissions }}
+              </button>
+              <span class="badge badge-info mono">{{ savedMissions.length }}</span>
+            </div>
           </div>
           <div class="mission-list" data-testid="saved-missions-list">
             <div
@@ -212,6 +232,7 @@ function flyToCampus(): void {
                 type="button"
                 class="btn btn-ghost btn-icon btn-sm"
                 :title="messages.left.deleteMission"
+                :aria-label="messages.left.deleteMission"
                 @click.stop="removeSavedMission(item.id)"
               >
                 <AppIcon name="trash" :size="13" />
@@ -254,6 +275,58 @@ function flyToCampus(): void {
               <AppIcon name="download" :size="12" />
               <span>{{ messages.left.syncPull }}</span>
             </button>
+          </div>
+
+          <div
+            v-if="serverMissions.length > 0"
+            class="server-picker-box"
+            data-testid="server-mission-picker"
+          >
+            <div class="server-picker-head">
+              <span class="server-picker-title">
+                {{ messages.left.serverCatalogTitle }} ({{ serverMissions.length }})
+              </span>
+              <div class="title-right-group">
+                <button
+                  v-if="serverMissions.length > 1"
+                  type="button"
+                  class="btn btn-ghost btn-sm clear-saved-btn"
+                  data-testid="btn-server-import-all"
+                  @click="saveAllServerMissionsLocally"
+                >
+                  {{ messages.left.serverImportAll }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon btn-sm"
+                  :title="messages.left.serverCloseCatalog"
+                  :aria-label="messages.left.serverCloseCatalog"
+                  data-testid="btn-server-close-picker"
+                  @click="dismissServerMissions"
+                >
+                  <AppIcon name="x" :size="12" />
+                </button>
+              </div>
+            </div>
+            <div class="mission-list">
+              <button
+                v-for="srvItem in serverMissions"
+                :key="srvItem.id"
+                type="button"
+                class="mission-row server-mission-option"
+                :class="{ active: srvItem.id === mission.id }"
+                :data-testid="`server-mission-item-${srvItem.id}`"
+                @click="selectServerMission(srvItem)"
+              >
+                <div class="mission-row-meta">
+                  <div class="mission-row-name">{{ srvItem.name }}</div>
+                  <div class="mission-row-sub">
+                    {{ messages.modes[srvItem.type] }} · {{ srvItem.droneId.toUpperCase() }}
+                  </div>
+                </div>
+                <AppIcon name="download" :size="13" />
+              </button>
+            </div>
           </div>
         </div>
       </template>
@@ -386,18 +459,51 @@ function flyToCampus(): void {
             {{ messages.left.noAssets }}
           </div>
           <div v-else class="asset-list">
-            <div v-for="asset in loadedAssets" :key="asset.id" class="asset-row">
-              <div>
+            <div
+              v-for="asset in loadedAssets"
+              :key="asset.id"
+              class="asset-row"
+              :class="{ muted: !asset.visible }"
+              :title="messages.left.flyToAsset"
+              :data-testid="`asset-row-${asset.id}`"
+              @click="focusLoadedAsset(asset)"
+            >
+              <div class="mission-row-meta">
                 <div class="asset-name">{{ asset.name }}</div>
                 <div class="asset-sub mono">{{ asset.kind.toUpperCase() }}</div>
               </div>
-              <button
-                type="button"
-                class="btn btn-ghost btn-icon btn-sm"
-                @click="removeLoadedAsset(asset)"
-              >
-                <AppIcon name="trash" :size="13" />
-              </button>
+              <div class="asset-actions" @click.stop>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon btn-sm"
+                  :title="messages.left.flyToAsset"
+                  :aria-label="messages.left.flyToAsset"
+                  data-testid="btn-asset-fly"
+                  @click="focusLoadedAsset(asset)"
+                >
+                  <AppIcon name="target" :size="13" />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon btn-sm"
+                  :title="asset.visible ? messages.left.hideAsset : messages.left.showAsset"
+                  :aria-label="asset.visible ? messages.left.hideAsset : messages.left.showAsset"
+                  data-testid="btn-asset-visibility"
+                  @click="toggleLoadedAssetVisibility(asset.id)"
+                >
+                  <AppIcon :name="asset.visible ? 'eye' : 'eyeOff'" :size="13" />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon btn-sm"
+                  :title="messages.left.removeAsset"
+                  :aria-label="messages.left.removeAsset"
+                  data-testid="btn-asset-remove"
+                  @click="removeLoadedAsset(asset)"
+                >
+                  <AppIcon name="trash" :size="13" />
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -466,6 +572,8 @@ function flyToCampus(): void {
               <button
                 type="button"
                 class="btn btn-ghost btn-icon btn-sm"
+                :title="messages.left.removeNfz"
+                :aria-label="messages.left.removeNfz"
                 data-testid="btn-remove-nfz"
                 @click="removeNfz(z.id)"
               >
@@ -654,8 +762,57 @@ function flyToCampus(): void {
   cursor: pointer;
 }
 
-.mission-row:hover {
+.mission-row:hover,
+.asset-row:hover {
   border-color: var(--border-strong);
+}
+
+.asset-row.muted {
+  opacity: 0.62;
+}
+
+.asset-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.title-right-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.clear-saved-btn {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+.server-picker-box {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.server-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.server-picker-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.server-mission-option {
+  width: 100%;
+  text-align: left;
 }
 
 .mission-row.active {
@@ -738,6 +895,8 @@ function flyToCampus(): void {
   margin-top: 7px;
   font-size: 11px;
   color: var(--success);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .empty-note {

@@ -1,5 +1,7 @@
 import { strToU8, zipSync } from 'fflate';
+import { computeAltitudeForGsd } from '../fov.js';
 import {
+  MIN_CONSECUTIVE_WP_SPACING_M,
   haversineDistanceM,
   isValidWgs84Coord,
   normalizeSignedAngleDeg,
@@ -21,14 +23,26 @@ import type {
 } from '../types.js';
 import { validateDjiWpmlCompliance } from './djiCompliance.js';
 
-const MIN_CONSECUTIVE_WP_SPACING_M = 0.6;
 const CURVED_TURN_MODES = new Set<WaypointTurnMode>([
   'coordinateTurn',
   'toPointAndPassWithContinuityCurvature',
 ]);
 
+/**
+ * Matches characters disallowed by W3C XML 1.0 Fifth Edition §2.2 `Char`
+ * (C0 controls except TAB/LF/CR, UTF-16 unpaired surrogates, and U+FFFE/U+FFFF),
+ * which C `libexpat` on DJI Android controllers rejects as malformed XML (R4-C02).
+ */
+const ILLEGAL_XML10_CHARS_RE =
+  // eslint-disable-next-line no-control-regex
+  /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+export function stripIllegalXml10Chars(str: string): string {
+  return str.replace(ILLEGAL_XML10_CHARS_RE, '');
+}
+
 function escapeXml(str: string): string {
-  return str
+  return stripIllegalXml10Chars(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -153,6 +167,26 @@ function dist3dBetween(
     resolveExecuteHeightValue(b, executeHeightMode) -
     resolveExecuteHeightValue(a, executeHeightMode);
   return Math.hypot(horiz, dz);
+}
+
+function countSliceDistinctWaypoints(
+  sliceWps: Waypoint[],
+  executeHeightMode: 'WGS84' | 'relativeToStartPoint' | 'realTimeFollowSurface',
+): number {
+  let last: Waypoint | null = null;
+  let count = 0;
+  for (const wp of sliceWps) {
+    if (!last) {
+      last = wp;
+      count = 1;
+      continue;
+    }
+    if (dist3dBetween(last, wp, executeHeightMode) >= MIN_CONSECUTIVE_WP_SPACING_M) {
+      last = wp;
+      count += 1;
+    }
+  }
+  return count;
 }
 
 interface PreparedFolderWaypoints {
@@ -732,6 +766,43 @@ export function buildTemplateKml(
   );
   const imageFormat = drone.camera.defaultImageFormat ?? 'wide';
 
+  // Effective template height: use the active survey/corridor/patrol altitude when set
+  // so strict/external template.kml `<wpml:globalShootHeight>` and `<wpml:globalHeight>`
+  // preserve exact survey altitude on round-trip (R1-C02).
+  let effectiveTemplateHeightM = safeNum(c.globalAltitudeM, 60);
+  if (
+    (compiled.wpmlTemplateType === 'mapping2d' ||
+      compiled.wpmlTemplateType === 'mapping3d') &&
+    mission.areaParams
+  ) {
+    const ap = mission.areaParams;
+    const rawAreaAlt =
+      ap.useGsd &&
+      ap.targetGsdCm &&
+      Number.isFinite(ap.targetGsdCm) &&
+      ap.targetGsdCm > 0
+        ? computeAltitudeForGsd(ap.targetGsdCm, drone.camera)
+        : Number.isFinite(ap.altitudeM) && ap.altitudeM > 0
+          ? ap.altitudeM
+          : safeNum(c.globalAltitudeM, 80);
+    effectiveTemplateHeightM = Math.max(5, rawAreaAlt);
+  } else if (compiled.wpmlTemplateType === 'mappingStrip' && mission.stripParams) {
+    const sp = mission.stripParams;
+    const rawStripAlt =
+      Number.isFinite(sp.altitudeM) && sp.altitudeM > 0
+        ? sp.altitudeM
+        : safeNum(c.globalAltitudeM, 80);
+    effectiveTemplateHeightM = Math.max(5, rawStripAlt);
+  } else if (
+    compiled.wpmlTemplateType === 'targetDetection' &&
+    mission.patrolParams
+  ) {
+    const pp = mission.patrolParams;
+    if (Number.isFinite(pp.altitudeM) && pp.altitudeM > 0) {
+      effectiveTemplateHeightM = Math.max(5, pp.altitudeM);
+    }
+  }
+
   // Official DJI Pilot 2 / FlightHub 2 templateType mapping:
   // - `facade` ALWAYS emits `mapping2d` + `<wpml:facadeWaylineEnable>1</wpml:facadeWaylineEnable>`
   // - In `djiStrictMode`, non-standard templates (`mappingPrism`, `mappingCylinder`, `targetDetection`)
@@ -782,7 +853,8 @@ export function buildTemplateKml(
         drone,
         '        ',
       );
-      const useGlobalH = Math.abs(wp.alt - c.globalAltitudeM) < 0.01 ? 1 : 0;
+      const useGlobalH =
+        Math.abs(wp.alt - effectiveTemplateHeightM) < 0.01 ? 1 : 0;
       const useGlobalSpd = wp.useGlobalSpeed === false ? 0 : 1;
       const spd = clampSpeedForWpml(wp.speedMs, autoSpeed, drone);
       const effectiveTurnMode = wp.turnMode ?? c.globalTurnMode;
@@ -955,10 +1027,10 @@ export function buildTemplateKml(
     ? ''
     : `\n    <ExtendedData>
       <Data name="openwayline:schemaVersion">
-        <value>1.1.0</value>
+        <value>1.2.0</value>
       </Data>
       <Data name="openwayline:mission">
-        <value><![CDATA[${JSON.stringify(mission).replace(/\]\]>/g, ']]]]><![CDATA[>')}]]></value>
+        <value><![CDATA[${stripIllegalXml10Chars(JSON.stringify(mission)).replace(/\]\]>/g, ']]]]><![CDATA[>')}]]></value>
       </Data>
     </ExtendedData>`;
 
@@ -977,16 +1049,16 @@ ${renderMissionConfigXml(mission, drone)}
         <wpml:coordinateMode>WGS84</wpml:coordinateMode>
         <wpml:heightMode>${escapeXml(c.heightMode)}</wpml:heightMode>
         <wpml:positioningType>${drone.flight.rtkSupported ? 'RTKBaseStation' : 'GPS'}</wpml:positioningType>
-        <wpml:globalShootHeight>${safeNum(c.globalAltitudeM, 60).toFixed(2)}</wpml:globalShootHeight>
+        <wpml:globalShootHeight>${effectiveTemplateHeightM.toFixed(2)}</wpml:globalShootHeight>
         <wpml:surfaceFollowModeEnable>${surfaceFollow}</wpml:surfaceFollowModeEnable>
-        <wpml:surfaceRelativeHeight>${safeNum(c.globalAltitudeM, 60).toFixed(2)}</wpml:surfaceRelativeHeight>
+        <wpml:surfaceRelativeHeight>${effectiveTemplateHeightM.toFixed(2)}</wpml:surfaceRelativeHeight>
       </wpml:waylineCoordinateSysParam>
       <wpml:payloadParam>
         <wpml:payloadPositionIndex>${drone.payloadPositionIndex}</wpml:payloadPositionIndex>
         <wpml:imageFormat>${escapeXml(imageFormat)}</wpml:imageFormat>
       </wpml:payloadParam>
       <wpml:autoFlightSpeed>${autoSpeed.toFixed(2)}</wpml:autoFlightSpeed>
-      <wpml:globalHeight>${safeNum(c.globalAltitudeM, 60).toFixed(2)}</wpml:globalHeight>
+      <wpml:globalHeight>${effectiveTemplateHeightM.toFixed(2)}</wpml:globalHeight>
       <wpml:globalWaypointTurnMode>${escapeXml(c.globalTurnMode)}</wpml:globalWaypointTurnMode>
       <wpml:globalUseStraightLine>1</wpml:globalUseStraightLine>
       <wpml:caliFlightEnable>0</wpml:caliFlightEnable>
@@ -1019,6 +1091,7 @@ export function buildWaylinesWpml(
 
   interface RawSlice {
     startIndex: number;
+    endIndex: number;
     waypoints: Waypoint[];
     triggers: SegmentActionTrigger[];
     label?: string;
@@ -1029,6 +1102,7 @@ export function buildWaylinesWpml(
       ? compiled.segments
           .map((seg) => ({
             startIndex: seg.startIndex,
+            endIndex: seg.endIndex,
             waypoints: compiled.waypoints.slice(seg.startIndex, seg.endIndex + 1),
             triggers:
               seg.actionTriggers ??
@@ -1041,11 +1115,40 @@ export function buildWaylinesWpml(
       : [
           {
             startIndex: 0,
+            endIndex: Math.max(0, compiled.waypoints.length - 1),
             waypoints: compiled.waypoints,
             triggers: compiled.actionTriggers ?? [],
             label: mission.name,
           },
         ];
+
+  // Merge any multi-segment slice that deduplicates to < 2 distinct waypoints into its adjacent slice
+  // so valid multi-Folder missions never emit an unflyable 1-Placemark <Folder> stub (D2).
+  let sIdx = 0;
+  while (rawSlices.length > 1 && sIdx < rawSlices.length) {
+    const cur = rawSlices[sIdx]!;
+    if (countSliceDistinctWaypoints(cur.waypoints, executeHeightMode) < 2) {
+      const neighborIdx = sIdx > 0 ? sIdx - 1 : 1;
+      const firstIdx = Math.min(sIdx, neighborIdx);
+      const a = rawSlices[firstIdx]!;
+      const b = rawSlices[firstIdx + 1]!;
+      const mergedStart = Math.min(a.startIndex, b.startIndex);
+      const mergedEnd = Math.max(a.endIndex, b.endIndex);
+      const spanTriggers = (compiled.actionTriggers ?? []).filter(
+        (t) => t.startIndex >= mergedStart && t.endIndex <= mergedEnd,
+      );
+      rawSlices.splice(firstIdx, 2, {
+        startIndex: mergedStart,
+        endIndex: mergedEnd,
+        waypoints: compiled.waypoints.slice(mergedStart, mergedEnd + 1),
+        triggers: spanTriggers.length > 0 ? spanTriggers : [...a.triggers, ...b.triggers],
+        label: a.label ?? b.label,
+      });
+      sIdx = Math.max(0, firstIdx);
+    } else {
+      sIdx += 1;
+    }
+  }
 
   const foldersXml = rawSlices.map((rawSlice, waylineId) => {
     const prepared = prepareDjiFolderWaypoints(

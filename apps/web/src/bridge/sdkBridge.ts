@@ -14,6 +14,7 @@ import {
   load3DTilesUrl,
   loadMissionIntoEditor,
   mission,
+  sanitizeKmzFileName,
   setBasemap,
   setBridgeObserver,
   setNoFlyZones,
@@ -195,6 +196,14 @@ export function initSdkBridge(): ChildBridgeHandle | null {
           const result = await compileKmzSnapshot(
             strict !== undefined ? { djiStrictMode: strict } : undefined,
           );
+          if (result.waypointCount === 0) {
+            throw new Error('EMPTY_WAYLINE: Cannot export KMZ when mission contains 0 waypoints');
+          }
+          if (result.distinctWaypointCount < 2) {
+            throw new Error(
+              'INSUFFICIENT_WAYPOINTS: Cannot export KMZ when mission has fewer than 2 distinct waypoints (>= 0.6m apart)',
+            );
+          }
           return {
             kmzBytes: result.kmzBytes,
             fileName: result.fileName,
@@ -261,7 +270,7 @@ export function initSdkBridge(): ChildBridgeHandle | null {
         bridge.emit('saveRequest', {
           mission: JSON.parse(JSON.stringify(m)) as BridgeMissionPayload,
           kmzBytes: bytes ?? undefined,
-          fileName: `${(m.name || 'mission').replace(/[^a-zA-Z0-9_-]+/g, '_')}.kmz`,
+          fileName: sanitizeKmzFileName(m.name),
         });
       },
     });

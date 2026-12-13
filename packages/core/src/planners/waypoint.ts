@@ -88,17 +88,39 @@ export function planWaypointMission(
       t.triggerParam > 0,
   );
 
+  // Group contiguous passIndex runs into distinct WaylineSegments so multi-Folder
+  // imported waypoint missions preserve per-Folder sub-waylines 1:1 on re-compile.
+  const segments: WaylineSegment[] = [];
+  if (waypoints.length > 0) {
+    let segStart = 0;
+    let currPass = waypoints[0].passIndex ?? 0;
+    for (let i = 1; i <= waypoints.length; i++) {
+      const nextPass =
+        i < waypoints.length ? (waypoints[i].passIndex ?? currPass) : -1;
+      if (i === waypoints.length || nextPass !== currPass) {
+        const segEnd = i - 1;
+        const segTriggers = validTriggers.filter(
+          (t) => t.startIndex >= segStart && t.endIndex <= segEnd,
+        );
+        segments.push({
+          startIndex: segStart,
+          endIndex: segEnd,
+          label:
+            segments.length === 0 && i === waypoints.length
+              ? 'Waypoint Route'
+              : `Pass ${segments.length + 1}`,
+          passIndex: currPass,
+          actionTriggers: segTriggers.length > 0 ? segTriggers : undefined,
+        });
+        segStart = i;
+        currPass = nextPass;
+      }
+    }
+  }
+
   return {
     waypoints,
-    segments: [
-      {
-        startIndex: 0,
-        endIndex: waypoints.length - 1,
-        label: 'Waypoint Route',
-        passIndex: 0,
-        actionTriggers: validTriggers.length > 0 ? validTriggers : undefined,
-      },
-    ],
+    segments,
     actionTriggers: validTriggers.length > 0 ? validTriggers : undefined,
     warnings,
   };

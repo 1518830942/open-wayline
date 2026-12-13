@@ -7,6 +7,7 @@ import {
 } from './fov.js';
 import {
   bearingDeg,
+  countDistinctExecutableWaypoints,
   destinationPoint,
   haversineDistanceM,
   isValidWgs84Coord,
@@ -14,6 +15,8 @@ import {
   pointInPolygon,
   resolveAltitude,
   segmentPolygonIntersectionIntervals,
+  wrapDeltaLngDeg,
+  wrapLng180,
 } from './geodesy.js';
 import type {
   ElevationSample,
@@ -74,7 +77,45 @@ export function validateMissionSafety(
     }
   }
 
-  // 1. ALTITUDE_LIMIT (plus coordinate & global config sanity checks, C-07)
+  // 1. ALTITUDE_LIMIT (plus empty/insufficient-wayline, coordinate & global config sanity checks, C-07, R3-01, D2)
+  if (waypoints.length === 0) {
+    pushIssue({
+      domain: 'BATTERY_ENDURANCE',
+      severity: 'error',
+      code: 'EMPTY_WAYLINE',
+      title: 'Empty Flight Route (0 Waypoints)',
+      message:
+        'Mission contains zero executable waypoints. Add waypoints or draw valid survey geometry before flight or KMZ export.',
+      actualValue: 0,
+      limitValue: 2,
+      unit: 'waypoints',
+      suggestion:
+        'Place at least 2 waypoints separated by >= 0.6 m or draw a valid polygon, corridor, or baseline.',
+    });
+  } else {
+    const distinctWpCount = countDistinctExecutableWaypoints(
+      waypoints,
+      mission.config.heightMode,
+    );
+    if (distinctWpCount < 2) {
+      pushIssue({
+        domain: 'BATTERY_ENDURANCE',
+        severity: 'error',
+        code: 'INSUFFICIENT_WAYPOINTS',
+        title: 'Insufficient Waypoints (Minimum 2 Required)',
+        message:
+          waypoints.length === 1
+            ? 'Mission contains only 1 waypoint. DJI flight controllers require at least 2 distinct waypoints (>= 0.6 m apart) to execute a route.'
+            : `Mission contains ${waypoints.length} waypoints, but consecutive points closer than 0.6 m merge into ${distinctWpCount} executable waypoint. Place at least 2 waypoints separated by >= 0.6 m.`,
+        actualValue: distinctWpCount,
+        limitValue: 2,
+        unit: 'waypoints',
+        suggestion:
+          'Add a second waypoint at least 0.6 m away from the first waypoint before exporting or flying.',
+      });
+    }
+  }
+
   if (
     !Number.isFinite(mission.config.takeoffSecurityHeightM) ||
     mission.config.takeoffSecurityHeightM < 1.2
@@ -184,15 +225,17 @@ export function validateMissionSafety(
   }
 
   const dem = options?.elevationGrid;
-  if (dem && waypoints.length >= 2) {
-    const takeoff = mission.config.takeoffPoint;
-    const takeoffGround = isValidWgs84Coord(takeoff.lng, takeoff.lat)
+  const takeoff = mission.config.takeoffPoint;
+  const takeoffGround =
+    dem && isValidWgs84Coord(takeoff.lng, takeoff.lat)
       ? sampleElevationEgm96(dem, takeoff.lng, takeoff.lat)
       : undefined;
-    const takeoffEgm96 =
-      Number.isFinite(takeoff.alt) && takeoff.alt !== 0
-        ? takeoff.alt
-        : (takeoffGround ?? 0);
+  const takeoffEgm96 =
+    Number.isFinite(takeoff.alt) && takeoff.alt !== 0
+      ? takeoff.alt
+      : (takeoffGround ?? 0);
+
+  if (dem && waypoints.length >= 2) {
 
     for (let i = 0; i < waypoints.length - 1; i++) {
       const a = waypoints[i];
@@ -468,7 +511,26 @@ export function validateMissionSafety(
     }
   }
 
-  // 5. NFZ_CONFLICT (exact 3D altitude check along 2D polygon intersection span, C-10)
+  // 5. NFZ_CONFLICT (exact 3D normalized AGL altitude check along 2D polygon intersection span, C-10, R1-C06)
+  const resolveWaypointAglAltM = (wp: Waypoint): number => {
+    const profilePt = profileByWpIndex.get(wp.index);
+    if (profilePt && Number.isFinite(profilePt.aglM)) {
+      return profilePt.aglM;
+    }
+    const groundEgm96 =
+      (Number.isFinite(wp.groundAlt) ? wp.groundAlt : undefined) ??
+      (dem && isValidWgs84Coord(wp.lng, wp.lat)
+        ? sampleElevationEgm96(dem, wp.lng, wp.lat)
+        : undefined) ??
+      takeoffEgm96;
+    return resolveAltitude(wp.alt, mission.config.heightMode, {
+      lat: wp.lat,
+      lng: wp.lng,
+      takeoffEgm96AltM: takeoffEgm96,
+      groundEgm96AltM: groundEgm96,
+    }).aglAltM;
+  };
+
   const nfzMap = new Map<string, NoFlyZone>();
   for (const n of mission.noFlyZones ?? []) nfzMap.set(n.id, n);
   for (const n of options?.noFlyZones ?? []) nfzMap.set(n.id, n);
@@ -484,7 +546,8 @@ export function validateMissionSafety(
       const wp = waypoints[i];
       if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) continue;
 
-      const altConflict = wp.alt >= minAlt && wp.alt <= maxAlt;
+      const wpAgl = resolveWaypointAglAltM(wp);
+      const altConflict = wpAgl >= minAlt && wpAgl <= maxAlt;
       if (altConflict && pointInPolygon(wp, nfz.polygon)) {
         pushIssue({
           domain: 'NFZ_CONFLICT',
@@ -505,13 +568,36 @@ export function validateMissionSafety(
         if (!isValidWgs84Coord(next.lng, next.lat) || !Number.isFinite(next.alt)) {
           continue;
         }
+        const nextAgl = resolveWaypointAglAltM(next);
         const intervals = segmentPolygonIntersectionIntervals(wp, next, nfz.polygon);
         let hitInterval: [number, number] | null = null;
         for (const [t0, t1] of intervals) {
-          const alt0 = wp.alt + (next.alt - wp.alt) * t0;
-          const alt1 = wp.alt + (next.alt - wp.alt) * t1;
-          const spanMinAlt = Math.min(alt0, alt1);
-          const spanMaxAlt = Math.max(alt0, alt1);
+          const alt0 = wpAgl + (nextAgl - wpAgl) * t0;
+          const alt1 = wpAgl + (nextAgl - wpAgl) * t1;
+          let spanMinAlt = Math.min(alt0, alt1);
+          let spanMaxAlt = Math.max(alt0, alt1);
+          if (dem && t1 > t0) {
+            const tSample = (t0 + t1) / 2;
+            const midLng = wrapLng180(
+              wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tSample,
+            );
+            const midLat = wp.lat + (next.lat - wp.lat) * tSample;
+            const midGround = sampleElevationEgm96(dem, midLng, midLat);
+            if (midGround !== undefined) {
+              const midAgl = resolveAltitude(
+                wp.alt + (next.alt - wp.alt) * tSample,
+                mission.config.heightMode,
+                {
+                  lat: midLat,
+                  lng: midLng,
+                  takeoffEgm96AltM: takeoffEgm96,
+                  groundEgm96AltM: midGround,
+                },
+              ).aglAltM;
+              if (midAgl < spanMinAlt) spanMinAlt = midAgl;
+              if (midAgl > spanMaxAlt) spanMaxAlt = midAgl;
+            }
+          }
           if (spanMaxAlt >= minAlt && spanMinAlt <= maxAlt) {
             hitInterval = [t0, t1];
             break;
@@ -527,7 +613,9 @@ export function validateMissionSafety(
             message: `Flight leg from WP #${wp.index + 1} to WP #${next.index + 1} intersects No-Fly Zone "${nfz.name}".`,
             waypointIndex: wp.index,
             position: {
-              lng: wp.lng + (next.lng - wp.lng) * tMid,
+              lng: wrapLng180(
+                wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tMid,
+              ),
               lat: wp.lat + (next.lat - wp.lat) * tMid,
               alt: wp.alt + (next.alt - wp.alt) * tMid,
             },

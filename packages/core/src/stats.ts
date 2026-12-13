@@ -191,7 +191,9 @@ export function computeFlightStats(
   const relativeTakeoffClimbM = Math.max(
     0,
     firstEgm96 - takeoffEgm96,
-    mission.config.takeoffSecurityHeightM || 0,
+    Number.isFinite(mission.config.takeoffSecurityHeightM)
+      ? mission.config.takeoffSecurityHeightM
+      : 0,
   );
 
   const approachHoriz =
@@ -201,7 +203,10 @@ export function computeFlightStats(
       : 0;
   const transitSpeed = Math.max(
     1,
-    mission.config.transitionalSpeedMs || drone.flight.defaultSpeedMs,
+    Number.isFinite(mission.config.transitionalSpeedMs) &&
+      mission.config.transitionalSpeedMs > 0
+      ? mission.config.transitionalSpeedMs
+      : drone.flight.defaultSpeedMs,
   );
   if (approachHoriz > 1 && approachHoriz < 50000) {
     const approachTime =
@@ -240,10 +245,17 @@ export function computeFlightStats(
     waypointIndex?: number,
   ): ElevationSample => {
     const safeAlt = Number.isFinite(alt) ? alt : 0;
+    const wpGround =
+      waypointIndex !== undefined &&
+      Number.isFinite(waypoints[waypointIndex]?.groundAlt)
+        ? waypoints[waypointIndex]!.groundAlt
+        : undefined;
     const groundEgm96 =
       (isValidWgs84Coord(lng, lat)
         ? sampleElevationEgm96(elevationGrid, lng, lat)
-        : undefined) ?? takeoffEgm96;
+        : undefined) ??
+      wpGround ??
+      takeoffEgm96;
     const resolved = resolveAltitude(safeAlt, mission.config.heightMode, {
       lat,
       lng,
@@ -412,13 +424,22 @@ export function computeFlightStats(
           (a.egm96Alt ?? (Number.isFinite(a.alt) ? a.alt : 0));
         const d3 = Math.hypot(h, dz);
         legDistM += d3;
-        const spd = Math.max(
-          0.5,
-          a.speedMs ?? mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs,
-        );
+        const rawSpd =
+          Number.isFinite(a.speedMs) && a.speedMs! > 0
+            ? a.speedMs!
+            : Number.isFinite(mission.config.globalSpeedMs) &&
+                mission.config.globalSpeedMs > 0
+              ? mission.config.globalSpeedMs
+              : drone.flight.defaultSpeedMs;
+        const spd = Math.max(0.5, rawSpd);
         legDurSec += d3 / spd;
       }
-      const param = Math.max(0.1, trig.triggerParam);
+      const param = Math.max(
+        0.1,
+        Number.isFinite(trig.triggerParam) && trig.triggerParam > 0
+          ? trig.triggerParam
+          : 10,
+      );
       if (trig.triggerType === 'multipleDistance') {
         triggerPhotos += Math.floor(legDistM / param) + 1;
       } else {
@@ -430,32 +451,50 @@ export function computeFlightStats(
     (mission.type === 'mapping2d' || mission.type === 'mapping3d') &&
     mission.areaParams
   ) {
+    const areaAltRaw =
+      Number.isFinite(mission.areaParams.altitudeM) &&
+      mission.areaParams.altitudeM > 0
+        ? mission.areaParams.altitudeM
+        : Number.isFinite(mission.config.globalAltitudeM) &&
+            mission.config.globalAltitudeM > 0
+          ? mission.config.globalAltitudeM
+          : 80;
     const alt =
       mission.areaParams.useGsd &&
       mission.areaParams.targetGsdCm &&
+      Number.isFinite(mission.areaParams.targetGsdCm) &&
       mission.areaParams.targetGsdCm > 0
         ? computeAltitudeForGsd(mission.areaParams.targetGsdCm, drone.camera)
-        : Math.max(5, mission.areaParams.altitudeM || mission.config.globalAltitudeM || 80);
+        : Math.max(5, areaAltRaw);
     const fp = computeCameraFootprintSize(alt, drone.camera);
+    const areaOverlap = Number.isFinite(mission.areaParams.frontOverlapPct)
+      ? mission.areaParams.frontOverlapPct
+      : 80;
     const frontStep = Math.max(
       2,
-      fp.heightM *
-        (1 - Math.min(95, Math.max(10, mission.areaParams.frontOverlapPct)) / 100),
+      fp.heightM * (1 - Math.min(95, Math.max(10, areaOverlap)) / 100),
     );
     photogrammetryPhotos = Math.max(
       explicitPhotos,
       Math.ceil(horizontalDistanceM / frontStep) + 1,
     );
   } else if (mission.type === 'mappingStrip' && mission.stripParams) {
-    const alt = Math.max(
-      5,
-      mission.stripParams.altitudeM || mission.config.globalAltitudeM || 80,
-    );
+    const stripAltRaw =
+      Number.isFinite(mission.stripParams.altitudeM) &&
+      mission.stripParams.altitudeM > 0
+        ? mission.stripParams.altitudeM
+        : Number.isFinite(mission.config.globalAltitudeM) &&
+            mission.config.globalAltitudeM > 0
+          ? mission.config.globalAltitudeM
+          : 80;
+    const alt = Math.max(5, stripAltRaw);
     const fp = computeCameraFootprintSize(alt, drone.camera);
+    const stripOverlap = Number.isFinite(mission.stripParams.frontOverlapPct)
+      ? mission.stripParams.frontOverlapPct
+      : 80;
     const frontStep = Math.max(
       2,
-      fp.heightM *
-        (1 - Math.min(95, Math.max(10, mission.stripParams.frontOverlapPct)) / 100),
+      fp.heightM * (1 - Math.min(95, Math.max(10, stripOverlap)) / 100),
     );
     photogrammetryPhotos = Math.max(
       explicitPhotos,
@@ -464,28 +503,68 @@ export function computeFlightStats(
   }
 
   // Representative optical standoff distance for GSD readout
-  let gsdDistM = Math.max(1, mission.config.globalAltitudeM || firstWp.alt || 50);
+  let gsdDistM = Math.max(
+    1,
+    Number.isFinite(mission.config.globalAltitudeM) &&
+      mission.config.globalAltitudeM > 0
+      ? mission.config.globalAltitudeM
+      : Number.isFinite(firstWp.alt) && firstWp.alt > 0
+        ? firstWp.alt
+        : 50,
+  );
   if (mission.type === 'facade' && mission.facadeParams) {
-    gsdDistM = Math.max(2, mission.facadeParams.standoffDistanceM);
+    gsdDistM = Math.max(
+      2,
+      Number.isFinite(mission.facadeParams.standoffDistanceM) &&
+        mission.facadeParams.standoffDistanceM > 0
+        ? mission.facadeParams.standoffDistanceM
+        : 15,
+    );
   } else if (
     (mission.type === 'mappingPrism' || mission.type === 'mappingCylinder') &&
     mission.solidParams
   ) {
-    gsdDistM = Math.max(2, mission.solidParams.standoffDistanceM);
+    gsdDistM = Math.max(
+      2,
+      Number.isFinite(mission.solidParams.standoffDistanceM) &&
+        mission.solidParams.standoffDistanceM > 0
+        ? mission.solidParams.standoffDistanceM
+        : 15,
+    );
   } else if (mission.type === 'surfaceInspect' && mission.surfaceInspectParams) {
-    gsdDistM = Math.max(2, mission.surfaceInspectParams.standoffDistanceM);
+    gsdDistM = Math.max(
+      2,
+      Number.isFinite(mission.surfaceInspectParams.standoffDistanceM) &&
+        mission.surfaceInspectParams.standoffDistanceM > 0
+        ? mission.surfaceInspectParams.standoffDistanceM
+        : 15,
+    );
   } else if (
     (mission.type === 'mapping2d' || mission.type === 'mapping3d') &&
     mission.areaParams
   ) {
+    const areaFallbackAlt =
+      Number.isFinite(firstWp.alt) && firstWp.alt > 0
+        ? firstWp.alt
+        : Number.isFinite(mission.areaParams.altitudeM) &&
+            mission.areaParams.altitudeM > 0
+          ? mission.areaParams.altitudeM
+          : 80;
     gsdDistM =
       mission.areaParams.useGsd &&
       mission.areaParams.targetGsdCm &&
+      Number.isFinite(mission.areaParams.targetGsdCm) &&
       mission.areaParams.targetGsdCm > 0
         ? computeAltitudeForGsd(mission.areaParams.targetGsdCm, drone.camera)
-        : Math.max(5, firstWp.alt || mission.areaParams.altitudeM);
+        : Math.max(5, areaFallbackAlt);
   } else if (mission.type === 'mappingStrip' && mission.stripParams) {
-    gsdDistM = Math.max(5, mission.stripParams.altitudeM);
+    gsdDistM = Math.max(
+      5,
+      Number.isFinite(mission.stripParams.altitudeM) &&
+        mission.stripParams.altitudeM > 0
+        ? mission.stripParams.altitudeM
+        : 80,
+    );
   } else {
     const avgAgl =
       elevationProfile.reduce((s, p) => s + Math.max(1, p.aglM), 0) /

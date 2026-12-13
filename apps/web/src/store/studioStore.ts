@@ -4,6 +4,7 @@ import {
   getDroneProfile,
   computeCameraFrustum,
   computeAltitudeForGsd,
+  countDistinctExecutableWaypoints,
   createSyntheticDemGrid,
   haversineDistanceM,
   bearingDeg,
@@ -28,6 +29,7 @@ import {
   type CursorReadout,
   type LoadedAssetItem,
   type MapInteractionTool,
+  type SceneViewMode,
   type WaylineSceneController,
 } from '../cesium/sceneController';
 import type { EnuAxis } from '../cesium/enuGizmo';
@@ -40,8 +42,12 @@ import {
   DEMO_PATROL_ROUTE,
   DEMO_SURVEY_POLYGON,
 } from '../cesium/demoCampus';
-import { createCampusPresetMission } from '../data/sampleMissions';
 import {
+  createCampusPresetMission,
+  getDeterministicPresetId,
+} from '../data/sampleMissions';
+import {
+  clearAllMissionsFromDb,
   deleteMissionFromDb,
   loadAllMissionsFromDb,
   loadNfzsFromDb,
@@ -50,7 +56,9 @@ import {
 } from '../data/indexedDb';
 import {
   DEFAULT_SERVER_API_URL,
+  ServerHttpError,
   checkServerHealth,
+  fetchMissionByIdFromServer,
   fetchMissionsFromServer,
   saveMissionToServer,
 } from '../data/serverSync';
@@ -120,6 +128,7 @@ export const isEmbedMode = ref<boolean>(
 );
 
 export const basemapConfig = ref<BasemapConfig>({ provider: 'offline-grid' });
+export const sceneViewMode = ref<SceneViewMode>('3d');
 export const showDemoCampus = ref<boolean>(true);
 export const showGizmo = ref<boolean>(true);
 export const showFov = ref<boolean>(true);
@@ -177,8 +186,11 @@ export const bottomDrawerOpen = ref<boolean>(false);
 export const bottomTab = ref<BottomTab>('safety');
 export const kmzModalOpen = ref<boolean>(false);
 
-export const mission = ref<Mission>(createCampusPresetMission('waypoint'));
+export const mission = ref<Mission>(
+  createCampusPresetMission('waypoint', 'm4e', getDeterministicPresetId('waypoint')),
+);
 export const savedMissions = ref<Mission[]>([]);
+export const serverMissions = ref<Mission[]>([]);
 export const nfzs = ref<NoFlyZone[]>([]);
 // MUST be shallowRef so Float32Array inside ElevationGrid is never wrapped in a Vue Proxy (prevents Worker DataCloneError)
 export const elevationGrid = shallowRef<ElevationGrid | null>(null);
@@ -197,11 +209,24 @@ export const interactionTool = ref<MapInteractionTool>('select');
 export const draftVertices = ref<GeoPoint2D[]>([]);
 export const cursorReadout = ref<CursorReadout | null>(null);
 
-// Undo / Redo bounded history stack
+function isActiveDrawingTool(tool: MapInteractionTool): boolean {
+  return tool === 'drawPolygon' || tool === 'drawPolyline' || tool === 'drawNfz';
+}
+
+// Undo / Redo bounded history stack + continuous input coalescing state
 const undoStack = shallowRef<Mission[]>([]);
 const redoStack = shallowRef<Mission[]>([]);
-export const canUndo = computed(() => undoStack.value.length > 0);
+export const canUndo = computed(
+  () =>
+    undoStack.value.length > 0 ||
+    (isActiveDrawingTool(interactionTool.value) && draftVertices.value.length > 0),
+);
 export const canRedo = computed(() => redoStack.value.length > 0);
+
+const UNDO_COALESCE_IDLE_MS = 900;
+let lastKnownState: Mission = cloneJson(mission.value);
+let activeUndoSession: { key: string; timer: number | null } | null = null;
+let dbWriteChain: Promise<void> = Promise.resolve();
 
 // Server sync state
 export const serverUrl = ref<string>(DEFAULT_SERVER_API_URL);
@@ -247,6 +272,12 @@ export const activeWaypoints = computed<Waypoint[]>(() => {
   return compiled.value?.waypoints ?? mission.value.waypoints;
 });
 
+export const executableWaypointCount = computed<number>(() =>
+  countDistinctExecutableWaypoints(activeWaypoints.value, mission.value.config.heightMode),
+);
+
+export const canExportKmz = computed<boolean>(() => executableWaypointCount.value >= 2);
+
 export const selectedWaypoint = computed<Waypoint | null>(() => {
   const idx = selectedWaypointIndex.value;
   if (idx === null) return null;
@@ -276,6 +307,16 @@ export const activeFrustum = computed<CameraFrustum | null>(() => {
   );
 });
 
+function computeCurrentOpticalVfovDeg(): number {
+  const drone = activeDrone.value;
+  const wp = selectedWaypoint.value;
+  const zoomAction = wp?.actions.find((a) => a.type === 'zoom' && a.zoomRatio);
+  const zoomRatio = Math.max(1, zoomAction?.zoomRatio ?? 1);
+  const focal = Math.max(1, drone.camera.focalLengthMm * zoomRatio);
+  const vfov = 2 * Math.atan(drone.camera.sensorHeightMm / (2 * focal)) * (180 / Math.PI);
+  return Math.max(20, Math.min(110, Number.isFinite(vfov) ? vfov : 48));
+}
+
 export function pushToast(kind: ToastMessage['kind'], text: string, ttlMs = 3600): void {
   const id = `t_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
   toasts.value = [...toasts.value.slice(-3), { id, kind, text }];
@@ -284,8 +325,23 @@ export function pushToast(kind: ToastMessage['kind'], text: string, ttlMs = 3600
   }, ttlMs);
 }
 
-// ---- Undo / Redo ----
+// ---- Undo / Redo (Discrete + Coalesced Continuous Input Support) ----
+function clearActiveUndoTimerOnly(): void {
+  if (activeUndoSession) {
+    if (activeUndoSession.timer !== null) {
+      globalThis.clearTimeout(activeUndoSession.timer);
+    }
+    activeUndoSession = null;
+  }
+}
+
+export function endCoalescedUndo(): void {
+  clearActiveUndoTimerOnly();
+  lastKnownState = cloneJson(mission.value);
+}
+
 export function commitUndoSnapshot(): void {
+  clearActiveUndoTimerOnly();
   const snap = cloneJson(mission.value);
   const next = [...undoStack.value, snap];
   if (next.length > MAX_UNDO_HISTORY) {
@@ -293,15 +349,110 @@ export function commitUndoSnapshot(): void {
   }
   undoStack.value = next;
   redoStack.value = [];
+  lastKnownState = cloneJson(mission.value);
+}
+
+/**
+ * Opens or continues a coalesced undo session for `key` (range sliders, number/text typing).
+ * Pushes `lastKnownState` (exact pre-mutation Mission state, even after Vue `v-model` updates)
+ * once on the first event of the session and coalesces subsequent events on the same `key`.
+ */
+export function beginCoalescedUndo(key: string): void {
+  if (!activeUndoSession || activeUndoSession.key !== key) {
+    clearActiveUndoTimerOnly();
+    const next = [...undoStack.value, cloneJson(lastKnownState)];
+    if (next.length > MAX_UNDO_HISTORY) {
+      next.shift();
+    }
+    undoStack.value = next;
+    redoStack.value = [];
+  } else if (activeUndoSession.timer !== null) {
+    globalThis.clearTimeout(activeUndoSession.timer);
+  }
+  const timer = globalThis.setTimeout(() => {
+    activeUndoSession = null;
+  }, UNDO_COALESCE_IDLE_MS) as unknown as number;
+  activeUndoSession = { key, timer };
+}
+
+export function recordCoalescedEdit(key: string, immediate = false): void {
+  beginCoalescedUndo(key);
+  scheduleCompile(immediate);
+}
+
+/**
+ * Records a single undo snapshot using `lastKnownState` for `v-model` selects & switch toggles,
+ * then triggers compilation and refreshes `lastKnownState`.
+ */
+export function recordDiscreteEdit(immediate = true): void {
+  clearActiveUndoTimerOnly();
+  const next = [...undoStack.value, cloneJson(lastKnownState)];
+  if (next.length > MAX_UNDO_HISTORY) {
+    next.shift();
+  }
+  undoStack.value = next;
+  redoStack.value = [];
+  scheduleCompile(immediate);
+}
+
+export function clearUndoHistory(): void {
+  clearActiveUndoTimerOnly();
+  undoStack.value = [];
+  redoStack.value = [];
+  lastKnownState = cloneJson(mission.value);
+}
+
+let dragSnapshotCommitted = false;
+
+/**
+ * Cancels any active 3D ENU gizmo drag (R3-02). When `revertIfCommitted` is true (e.g. `Escape`),
+ * restores the pre-drag mission snapshot from `undoStack` without polluting `redoStack`.
+ */
+export function cancelActiveGizmoDrag(revertIfCommitted = false): boolean {
+  const wasSceneDragging = sceneCtrl?.cancelGizmoDrag() ?? false;
+  const hadDragSnapshot = dragSnapshotCommitted;
+  dragSnapshotCommitted = false;
+  if (!wasSceneDragging && !hadDragSnapshot) {
+    return false;
+  }
+  if (revertIfCommitted && hadDragSnapshot && undoStack.value.length > 0) {
+    clearActiveUndoTimerOnly();
+    const nextUndo = [...undoStack.value];
+    const prev = nextUndo.pop()!;
+    undoStack.value = nextUndo;
+    mission.value = prev;
+    lastKnownState = cloneJson(prev);
+    scheduleCompile(true);
+    pushToast('info', messages.value.toast.gizmoDragCancelled, 2000);
+  }
+  return true;
 }
 
 export function undoMission(): boolean {
+  // Always terminate any active 3D ENU gizmo drag first so subsequent mouseup cannot overwrite Undo (R3-02)
+  sceneCtrl?.cancelGizmoDrag();
+  dragSnapshotCommitted = false;
+
+  // When actively drawing a polygon/polyline/NFZ with placed vertices, pop ONLY the last vertex (R3-05)
+  if (isActiveDrawingTool(interactionTool.value) && draftVertices.value.length > 0) {
+    const nextVertices = draftVertices.value.slice(0, -1);
+    draftVertices.value = nextVertices;
+    sceneCtrl?.renderDraftVertices(nextVertices, interactionTool.value !== 'drawPolyline');
+    pushToast('info', messages.value.toast.draftVertexUndone, 1800);
+    return true;
+  }
+
   if (undoStack.value.length === 0) return false;
+  clearActiveUndoTimerOnly();
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
   const nextUndo = [...undoStack.value];
   const prev = nextUndo.pop()!;
   undoStack.value = nextUndo;
   redoStack.value = [...redoStack.value.slice(-(MAX_UNDO_HISTORY - 1)), cloneJson(mission.value)];
   mission.value = prev;
+  lastKnownState = cloneJson(prev);
   scheduleCompile(true);
   pushToast('info', messages.value.toast.undone, 2200);
   return true;
@@ -309,11 +460,18 @@ export function undoMission(): boolean {
 
 export function redoMission(): boolean {
   if (redoStack.value.length === 0) return false;
+  sceneCtrl?.cancelGizmoDrag();
+  dragSnapshotCommitted = false;
+  clearActiveUndoTimerOnly();
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
   const nextRedo = [...redoStack.value];
   const nextState = nextRedo.pop()!;
   redoStack.value = nextRedo;
   undoStack.value = [...undoStack.value.slice(-(MAX_UNDO_HISTORY - 1)), cloneJson(mission.value)];
   mission.value = nextState;
+  lastKnownState = cloneJson(nextState);
   scheduleCompile(true);
   pushToast('info', messages.value.toast.redone, 2200);
   return true;
@@ -321,7 +479,7 @@ export function redoMission(): boolean {
 
 function cancelPendingFlyTo(): void {
   if (flyToMissionTimer !== null) {
-    window.clearTimeout(flyToMissionTimer);
+    globalThis.clearTimeout(flyToMissionTimer);
     flyToMissionTimer = null;
   }
 }
@@ -362,6 +520,16 @@ export function toggleFov(next?: boolean): void {
   sceneCtrl?.renderFrustum(activeFrustum.value);
 }
 
+export function setSceneViewMode(mode: SceneViewMode): void {
+  cancelPendingFlyTo();
+  if (fpvActive.value) {
+    fpvActive.value = false;
+    sceneCtrl?.exitFpvView();
+  }
+  sceneViewMode.value = mode;
+  sceneCtrl?.setSceneMode(mode);
+}
+
 export function toggleFpv(): void {
   cancelPendingFlyTo();
   if (fpvActive.value) {
@@ -370,14 +538,30 @@ export function toggleFpv(): void {
     sceneCtrl?.renderFrustum(activeFrustum.value);
     return;
   }
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
+  const vfov = computeCurrentOpticalVfovDeg();
+  // If Flight Simulation is actively playing or scrubbed, lock FPV directly onto live simulated drone pose!
+  if (simTelemetry.value && (simPlaying.value || simProgress.value > 0)) {
+    fpvActive.value = true;
+    sceneViewMode.value = '3d';
+    sceneCtrl?.enterFpvPose(
+      simTelemetry.value.position,
+      simTelemetry.value.headingDeg,
+      simTelemetry.value.gimbalPitchDeg,
+      vfov,
+    );
+    return;
+  }
   const wp = selectedWaypoint.value ?? activeWaypoints.value[0] ?? null;
   if (!wp) return;
   if (selectedWaypointIndex.value === null) {
     selectedWaypointIndex.value = 0;
   }
-  const frustum = activeFrustum.value;
   fpvActive.value = true;
-  sceneCtrl?.enterFpvView(wp, frustum?.vfovDeg ?? 48, mission.value.config.heightMode);
+  sceneViewMode.value = '3d';
+  sceneCtrl?.enterFpvView(wp, vfov, mission.value.config.heightMode);
 }
 
 export function exitFpvIfActive(): boolean {
@@ -387,6 +571,7 @@ export function exitFpvIfActive(): boolean {
 }
 
 export function setTool(tool: MapInteractionTool): void {
+  cancelActiveGizmoDrag(false);
   interactionTool.value = tool;
   draftVertices.value = [];
   sceneCtrl?.setInteractionTool(tool);
@@ -431,12 +616,22 @@ export function syncSceneVisuals(): void {
     getErrorWaypointSet(),
   );
   sceneCtrl.renderFrustum(activeFrustum.value);
-  if (fpvActive.value && selectedWaypoint.value) {
-    sceneCtrl.enterFpvView(
-      selectedWaypoint.value,
-      activeFrustum.value?.vfovDeg ?? 48,
-      mission.value.config.heightMode,
-    );
+  if (fpvActive.value) {
+    const vfov = computeCurrentOpticalVfovDeg();
+    if (simTelemetry.value && (simPlaying.value || simProgress.value > 0)) {
+      sceneCtrl.updateFpvPose(
+        simTelemetry.value.position,
+        simTelemetry.value.headingDeg,
+        simTelemetry.value.gimbalPitchDeg,
+        vfov,
+      );
+    } else if (selectedWaypoint.value) {
+      sceneCtrl.enterFpvView(
+        selectedWaypoint.value,
+        vfov,
+        mission.value.config.heightMode,
+      );
+    }
   }
 }
 
@@ -467,6 +662,9 @@ export async function compileCurrentMission(): Promise<void> {
     djiCompliance.value = result.djiCompliance;
 
     const wpCount = result.compiled.waypoints.length;
+    if (wpCount < 2 && (simPlaying.value || simProgress.value > 0 || simTelemetry.value !== null)) {
+      stopSimulation();
+    }
     if (wpCount === 0) {
       selectedWaypointIndex.value = null;
     } else if (selectedWaypointIndex.value === null || selectedWaypointIndex.value >= wpCount) {
@@ -492,42 +690,73 @@ export async function compileCurrentMission(): Promise<void> {
 
 export function scheduleCompile(immediate = false): void {
   if (compileDebounceTimer !== null) {
-    window.clearTimeout(compileDebounceTimer);
+    globalThis.clearTimeout(compileDebounceTimer);
     compileDebounceTimer = null;
   }
   mission.value.updatedAt = new Date().toISOString();
+  lastKnownState = cloneJson(mission.value);
   scheduleAutoSave();
   if (immediate) {
     void compileCurrentMission();
     return;
   }
-  compileDebounceTimer = window.setTimeout(() => {
+  compileDebounceTimer = globalThis.setTimeout(() => {
     compileDebounceTimer = null;
     void compileCurrentMission();
-  }, 110);
+  }, 110) as unknown as number;
+}
+
+function upsertSavedMissionSync(snap: Mission): void {
+  const existingIdx = savedMissions.value.findIndex((m) => m.id === snap.id);
+  if (existingIdx >= 0) {
+    const next = [...savedMissions.value];
+    next.splice(existingIdx, 1);
+    savedMissions.value = [snap, ...next];
+  } else {
+    savedMissions.value = [snap, ...savedMissions.value];
+  }
+}
+
+function persistMissionSnapshotLocally(target: Mission): Promise<void> {
+  const snap = cloneJson(target);
+  upsertSavedMissionSync(snap);
+  dbWriteChain = dbWriteChain
+    .then(() => saveMissionToDb(snap))
+    .catch(() => {
+      // ignore storage errors
+    });
+  return dbWriteChain;
 }
 
 function scheduleAutoSave(): void {
   if (saveDebounceTimer !== null) {
-    window.clearTimeout(saveDebounceTimer);
+    globalThis.clearTimeout(saveDebounceTimer);
   }
-  saveDebounceTimer = window.setTimeout(() => {
+  saveDebounceTimer = globalThis.setTimeout(() => {
     saveDebounceTimer = null;
-    void persistCurrentMissionLocally();
-  }, 450);
+    void persistMissionSnapshotLocally(mission.value);
+  }, 450) as unknown as number;
+}
+
+/**
+ * Flushes any pending `<450ms` debounced auto-save for the outgoing mission synchronously
+ * into `savedMissions` and sequentially into IndexedDB before swapping `mission.value`.
+ */
+export function flushPendingAutoSave(): Promise<void> {
+  if (saveDebounceTimer !== null) {
+    globalThis.clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = null;
+    return persistMissionSnapshotLocally(mission.value);
+  }
+  return dbWriteChain;
 }
 
 export async function persistCurrentMissionLocally(): Promise<void> {
-  const snap = cloneJson(mission.value);
-  await saveMissionToDb(snap);
-  const existingIdx = savedMissions.value.findIndex((m) => m.id === snap.id);
-  if (existingIdx >= 0) {
-    const next = [...savedMissions.value];
-    next[existingIdx] = snap;
-    savedMissions.value = next;
-  } else {
-    savedMissions.value = [snap, ...savedMissions.value];
+  if (saveDebounceTimer !== null) {
+    globalThis.clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = null;
   }
+  await persistMissionSnapshotLocally(mission.value);
 }
 
 export async function initStudio(): Promise<void> {
@@ -552,8 +781,10 @@ export async function initStudio(): Promise<void> {
   if (storedMissions.length > 0) {
     savedMissions.value = storedMissions;
     mission.value = cloneJson(storedMissions[0]!);
+    lastKnownState = cloneJson(mission.value);
     await compileCurrentMission();
   } else {
+    lastKnownState = cloneJson(mission.value);
     void persistCurrentMissionLocally();
     if (storedNfzs.length > 0) {
       await compileCurrentMission();
@@ -563,9 +794,24 @@ export async function initStudio(): Promise<void> {
   }
 }
 
-export function loadMissionIntoEditor(nextMission: Mission, fly = true, recordUndo = false): void {
+export function loadMissionIntoEditor(
+  nextMission: Mission,
+  fly = true,
+  recordUndo = false,
+  persistImmediately = false,
+): void {
+  // Flush pending <450ms auto-save for outgoing mission BEFORE replacing mission.value (R1-UX-04)
+  if (mission.value.id !== nextMission.id) {
+    void flushPendingAutoSave();
+  } else if (saveDebounceTimer !== null) {
+    globalThis.clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = null;
+  }
+
   if (recordUndo) {
     commitUndoSnapshot();
+  } else {
+    clearActiveUndoTimerOnly();
   }
   stopSimulation();
   cancelPendingFlyTo();
@@ -575,38 +821,62 @@ export function loadMissionIntoEditor(nextMission: Mission, fly = true, recordUn
   }
   setTool('select');
   mission.value = cloneJson(nextMission);
+  lastKnownState = cloneJson(mission.value);
   selectedWaypointIndex.value = 0;
   scheduleCompile(true);
+  if (persistImmediately) {
+    void persistCurrentMissionLocally();
+  }
   if (fly) {
-    flyToMissionTimer = window.setTimeout(() => {
+    flyToMissionTimer = globalThis.setTimeout(() => {
       flyToMissionTimer = null;
       if (!fpvActive.value) {
         sceneCtrl?.flyToMission(activeWaypoints.value, mission.value.config.heightMode);
       }
-    }, 180);
+    }, 180) as unknown as number;
   }
 }
 
 export function switchMissionMode(nextType: MissionType): void {
   if (mission.value.type === nextType) return;
-  const preset = createCampusPresetMission(nextType, mission.value.droneId);
-  preset.id = mission.value.id;
+  const preset = createCampusPresetMission(nextType, mission.value.droneId, mission.value.id);
   preset.createdAt = mission.value.createdAt;
   preset.config.heightMode = mission.value.config.heightMode;
   loadMissionIntoEditor(preset, true, true);
 }
 
+/**
+ * Loads a 1-click Demo Campus preset using a deterministic preset ID (`preset_campus_<type>`)
+ * so clicking presets never floods IndexedDB with duplicate rows while preserving user missions (R1-UX-07).
+ */
 export function loadCampusSample(type: MissionType): void {
-  const sample = createCampusPresetMission(type, mission.value.droneId);
-  loadMissionIntoEditor(sample, true, true);
+  const sample = createCampusPresetMission(
+    type,
+    mission.value.droneId,
+    getDeterministicPresetId(type),
+  );
+  loadMissionIntoEditor(sample, true, true, true);
 }
 
 export function createNewMission(type: MissionType = 'waypoint'): void {
-  const fresh = createCampusPresetMission(type, mission.value.droneId);
+  const uniqueId = `mission_user_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const fresh = createCampusPresetMission(type, mission.value.droneId, uniqueId);
   const num = savedMissions.value.length + 1;
   fresh.name = locale.value === 'zh' ? `新建航线任务 ${num}` : `Mission ${num}`;
-  loadMissionIntoEditor(fresh, true, true);
+  loadMissionIntoEditor(fresh, true, true, true);
   pushToast('success', messages.value.toast.missionSaved);
+}
+
+export async function clearInactiveSavedMissions(): Promise<void> {
+  if (saveDebounceTimer !== null) {
+    globalThis.clearTimeout(saveDebounceTimer);
+    saveDebounceTimer = null;
+  }
+  const activeSnap = cloneJson(mission.value);
+  savedMissions.value = [activeSnap];
+  await clearAllMissionsFromDb();
+  await saveMissionToDb(activeSnap);
+  pushToast('info', messages.value.toast.savedCleared, 2400);
 }
 
 export async function removeSavedMission(id: string): Promise<void> {
@@ -623,14 +893,17 @@ export async function removeSavedMission(id: string): Promise<void> {
 
 // ---- Waypoint Manipulation & ENU Dragging ----
 export function selectWaypoint(index: number | null): void {
+  if (index !== selectedWaypointIndex.value) {
+    cancelActiveGizmoDrag(false);
+  }
   selectedWaypointIndex.value = index;
   // Incremental highlight + gizmo move WITHOUT full entity removeAll() rebuild!
   sceneCtrl?.updateSelectedWaypointVisual(index);
   sceneCtrl?.renderFrustum(activeFrustum.value);
-  if (fpvActive.value && selectedWaypoint.value) {
+  if (fpvActive.value && !simPlaying.value && selectedWaypoint.value) {
     sceneCtrl?.enterFpvView(
       selectedWaypoint.value,
-      activeFrustum.value?.vfovDeg ?? 48,
+      computeCurrentOpticalVfovDeg(),
       mission.value.config.heightMode,
     );
   }
@@ -639,7 +912,13 @@ export function selectWaypoint(index: number | null): void {
 export function addWaypointAt(pos: GeoPoint3D): void {
   commitUndoSnapshot();
   if (mission.value.type !== 'waypoint') {
-    switchMissionMode('waypoint');
+    const preset = createCampusPresetMission('waypoint', mission.value.droneId, mission.value.id);
+    preset.createdAt = mission.value.createdAt;
+    preset.config.heightMode = mission.value.config.heightMode;
+    stopSimulation();
+    cancelActiveGizmoDrag(false);
+    cancelPendingFlyTo();
+    mission.value = cloneJson(preset);
   }
   const idx = mission.value.waypoints.length;
   const alt = pos.alt > 5 ? Number((pos.alt + 12).toFixed(1)) : mission.value.config.globalAltitudeM;
@@ -661,16 +940,24 @@ export function addWaypointAt(pos: GeoPoint3D): void {
   scheduleCompile(true);
 }
 
-export function updateWaypointAt(index: number, patch: Partial<Waypoint>, immediate = false): void {
+export function updateWaypointAt(
+  index: number,
+  patch: Partial<Waypoint>,
+  immediate = false,
+  undoMode?: { coalescedKey?: string; discrete?: boolean },
+): void {
   if (mission.value.type !== 'waypoint') return;
   if (index < 0 || index >= mission.value.waypoints.length) return;
+  if (undoMode?.discrete) {
+    commitUndoSnapshot();
+  } else if (undoMode?.coalescedKey) {
+    beginCoalescedUndo(undoMode.coalescedKey);
+  }
   const next = [...mission.value.waypoints];
   next[index] = { ...next[index]!, ...patch };
   mission.value.waypoints = next;
   scheduleCompile(immediate);
 }
-
-let dragSnapshotCommitted = false;
 
 export function handleWaypointEnuDrag(
   index: number,
@@ -728,6 +1015,7 @@ export function handleWaypointEnuDrag(
 }
 
 export function reorderWaypoint(index: number, delta: -1 | 1): void {
+  cancelActiveGizmoDrag(false);
   const target = index + delta;
   const list = [...mission.value.waypoints];
   if (target < 0 || target >= list.length) return;
@@ -743,6 +1031,7 @@ export function reorderWaypoint(index: number, delta: -1 | 1): void {
 }
 
 export function deleteWaypoint(index: number): void {
+  cancelActiveGizmoDrag(false);
   if (index < 0 || index >= mission.value.waypoints.length) return;
   commitUndoSnapshot();
   const list = mission.value.waypoints.filter((_, i) => i !== index);
@@ -787,11 +1076,17 @@ export function updateWaypointAction(
   wpIndex: number,
   actionId: string,
   patch: Partial<WaypointAction>,
+  undoMode?: { coalescedKey?: string; discrete?: boolean },
 ): void {
   const wp = mission.value.waypoints[wpIndex];
   if (!wp) return;
+  if (undoMode?.discrete) {
+    commitUndoSnapshot();
+  } else if (undoMode?.coalescedKey) {
+    beginCoalescedUndo(undoMode.coalescedKey);
+  }
   const nextActions = wp.actions.map((a) => (a.id === actionId ? { ...a, ...patch } : a));
-  updateWaypointAt(wpIndex, { actions: nextActions }, false);
+  updateWaypointAt(wpIndex, { actions: nextActions }, Boolean(undoMode?.discrete));
 }
 
 export function removeWaypointAction(wpIndex: number, actionId: string): void {
@@ -905,6 +1200,9 @@ export function toggleDrawingTool(tool: 'drawPolygon' | 'drawPolyline' | 'drawNf
 
 // ---- Quick Campus Snaps for Mode Panels ----
 export function applyDemoGeometryForActiveMode(): void {
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
   commitUndoSnapshot();
   const t = mission.value.type;
   if ((t === 'mapping2d' || t === 'mapping3d') && mission.value.areaParams) {
@@ -931,6 +1229,7 @@ export function applyDemoGeometryForActiveMode(): void {
 
 export function applyGsdToAreaAltitude(targetGsdCm: number): void {
   if (!mission.value.areaParams || !Number.isFinite(targetGsdCm)) return;
+  beginCoalescedUndo('area:targetGsdCm');
   const alt = computeAltitudeForGsd(targetGsdCm, activeDrone.value.camera, 1);
   mission.value.areaParams.targetGsdCm = targetGsdCm;
   mission.value.areaParams.altitudeM = Math.max(15, Math.min(450, Math.round(alt)));
@@ -946,6 +1245,9 @@ export function setNoFlyZones(next: NoFlyZone[]): void {
 }
 
 export function addDemoNfzNearCampus(): void {
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
   const zone: NoFlyZone = {
     id: `nfz_demo_${Date.now().toString(36)}`,
     name: locale.value === 'zh' ? '东侧直升机坪禁飞区' : 'East Heliport Restricted Airspace',
@@ -1006,6 +1308,9 @@ export async function importNfzGeoJsonFile(file: File): Promise<boolean> {
       pushToast('error', messages.value.toast.nfzEmptyError);
       return false;
     }
+    if (interactionTool.value !== 'select') {
+      setTool('select');
+    }
     setNoFlyZones([...nfzs.value, ...added]);
     pushToast('success', `${messages.value.toast.nfzImported} (${added.length})`);
     return true;
@@ -1036,6 +1341,22 @@ export function loadLocalGltf(file: File): void {
   const item = sceneCtrl.loadLocalGltfFile(file, DEMO_CAMPUS_CENTER);
   loadedAssets.value = [...loadedAssets.value, item];
   pushToast('success', `${messages.value.toast.gltfLoaded}: ${file.name}`);
+}
+
+export function focusLoadedAsset(asset: LoadedAssetItem): void {
+  cancelPendingFlyTo();
+  exitFpvIfActive();
+  sceneCtrl?.flyToAsset(asset);
+}
+
+export function toggleLoadedAssetVisibility(assetId: string): void {
+  const next = loadedAssets.value.map((item) => {
+    if (item.id !== assetId) return item;
+    const updated = { ...item, visible: !item.visible };
+    sceneCtrl?.setAssetVisible(updated, updated.visible);
+    return updated;
+  });
+  loadedAssets.value = next;
 }
 
 export function removeLoadedAsset(asset: LoadedAssetItem): void {
@@ -1081,6 +1402,9 @@ export function loadSampleCampusDem(): void {
 export function stepFpvWaypoint(delta: -1 | 1): void {
   const count = activeWaypoints.value.length;
   if (count === 0) return;
+  if (simPlaying.value || simTelemetry.value) {
+    stopSimulation();
+  }
   const cur = selectedWaypointIndex.value ?? 0;
   const next = (cur + delta + count) % count;
   selectWaypoint(next);
@@ -1088,6 +1412,9 @@ export function stepFpvWaypoint(delta: -1 | 1): void {
 
 export function targetAllCampusVolumes(): void {
   if (mission.value.type !== 'surfaceInspect' || !mission.value.surfaceInspectParams) return;
+  if (interactionTool.value !== 'select') {
+    setTool('select');
+  }
   commitUndoSnapshot();
   mission.value.surfaceInspectParams.volumes = DEMO_CAMPUS_VOLUMES.map((v) => ({
     ...cloneJson(v),
@@ -1097,6 +1424,26 @@ export function targetAllCampusVolumes(): void {
 }
 
 // ---- KMZ Export & Import Round-Trip ----
+export function sanitizeKmzFileName(rawName: string | undefined | null): string {
+  const cleaned = (rawName ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 64)
+    .replace(/^[._-]+|[._-]+$/g, '');
+  return `${cleaned || 'openwayline-mission'}.kmz`;
+}
+
+export function ensureNonBlankMissionName(): string {
+  const trimmed = (mission.value.name ?? '').trim();
+  if (trimmed.length > 0) return trimmed;
+  const fallback = messages.value.right.untitledMission;
+  mission.value.name = fallback;
+  lastKnownState = cloneJson(mission.value);
+  scheduleAutoSave();
+  return fallback;
+}
+
 export function setDjiStrictMode(enabled: boolean): void {
   if (djiStrictMode.value === enabled) return;
   djiStrictMode.value = enabled;
@@ -1111,12 +1458,11 @@ export async function compileKmzSnapshot(options?: {
   templateKml: string;
   waylinesWpml: string;
   djiCompliance: DjiComplianceReport;
+  waypointCount: number;
+  distinctWaypointCount: number;
 }> {
   const strict = options?.djiStrictMode ?? djiStrictMode.value;
-  const safeName = (mission.value.name || 'openwayline-mission')
-    .replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]+/g, '_')
-    .slice(0, 64);
-  const fileName = `${safeName}.kmz`;
+  const fileName = sanitizeKmzFileName(mission.value.name);
 
   // Reuse already-compiled bytes when strict mode matches and artifacts are ready
   if (strict === djiStrictMode.value && kmzBytes.value && djiCompliance.value) {
@@ -1126,6 +1472,8 @@ export async function compileKmzSnapshot(options?: {
       templateKml: templateKml.value,
       waylinesWpml: waylinesWpml.value,
       djiCompliance: djiCompliance.value,
+      waypointCount: activeWaypoints.value.length,
+      distinctWaypointCount: executableWaypointCount.value,
     };
   }
 
@@ -1148,6 +1496,11 @@ export async function compileKmzSnapshot(options?: {
     templateKml: result.templateKml,
     waylinesWpml: result.waylinesWpml,
     djiCompliance: result.djiCompliance,
+    waypointCount: result.compiled.waypoints.length,
+    distinctWaypointCount: countDistinctExecutableWaypoints(
+      result.compiled.waypoints,
+      snapshot.config.heightMode,
+    ),
   };
 }
 
@@ -1159,8 +1512,30 @@ export async function exportCurrentKmz(options?: {
   templateKml: string;
   waylinesWpml: string;
   djiCompliance: DjiComplianceReport;
+  waypointCount: number;
+  distinctWaypointCount: number;
 }> {
+  if (activeWaypoints.value.length === 0) {
+    pushToast('error', messages.value.toast.kmzEmptyError);
+    throw new Error('EMPTY_WAYLINE: Cannot export KMZ when mission contains 0 waypoints');
+  }
+  if (executableWaypointCount.value < 2) {
+    pushToast('error', messages.value.toast.kmzInsufficientWaypointsError);
+    throw new Error(
+      'INSUFFICIENT_WAYPOINTS: Cannot export KMZ when mission has fewer than 2 distinct waypoints (>= 0.6m apart)',
+    );
+  }
   const result = await compileKmzSnapshot(options);
+  if (result.waypointCount === 0) {
+    pushToast('error', messages.value.toast.kmzEmptyError);
+    throw new Error('EMPTY_WAYLINE: Cannot export KMZ when mission contains 0 waypoints');
+  }
+  if (result.distinctWaypointCount < 2) {
+    pushToast('error', messages.value.toast.kmzInsufficientWaypointsError);
+    throw new Error(
+      'INSUFFICIENT_WAYPOINTS: Cannot export KMZ when mission has fewer than 2 distinct waypoints (>= 0.6m apart)',
+    );
+  }
 
   const blob = new Blob([new Uint8Array(result.kmzBytes)], {
     type: 'application/vnd.google-earth.kmz',
@@ -1179,6 +1554,15 @@ export async function exportCurrentKmz(options?: {
   return result;
 }
 
+export async function triggerUiKmzExport(): Promise<boolean> {
+  try {
+    await exportCurrentKmz();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function importKmzBytes(bytes: Uint8Array | ArrayBuffer): Promise<{
   mission: Mission;
   warnings: string[];
@@ -1190,9 +1574,23 @@ export async function importKmzBytes(bytes: Uint8Array | ArrayBuffer): Promise<{
     const compliance = await workerClient.validateDjiCompliance(rawBytes, {
       strictTemplate: djiStrictMode.value,
     });
+    if (mission.value.id !== parsed.mission.id) {
+      await flushPendingAutoSave();
+    }
+    stopSimulation();
+    cancelActiveGizmoDrag(false);
+    cancelPendingFlyTo();
+    if (fpvActive.value) {
+      fpvActive.value = false;
+      sceneCtrl?.exitFpvView();
+    }
+    if (interactionTool.value !== 'select') {
+      setTool('select');
+    }
     commitUndoSnapshot();
     parsed.mission.updatedAt = new Date().toISOString();
     mission.value = parsed.mission;
+    lastKnownState = cloneJson(parsed.mission);
     compiled.value = parsed.compiled;
     templateKml.value = parsed.templateKml;
     waylinesWpml.value = parsed.waylinesWpml;
@@ -1229,11 +1627,82 @@ export async function probeLocalServer(): Promise<boolean> {
 }
 
 export async function pushMissionToLocalServer(): Promise<void> {
+  ensureNonBlankMissionName();
   try {
     await saveMissionToServer(mission.value, serverUrl.value);
     serverConnected.value = true;
+    if (serverMissions.value.length > 0) {
+      const snap = cloneJson(mission.value);
+      const idx = serverMissions.value.findIndex((m) => m.id === snap.id);
+      if (idx >= 0) {
+        const next = [...serverMissions.value];
+        next[idx] = snap;
+        serverMissions.value = next;
+      } else {
+        serverMissions.value = [snap, ...serverMissions.value];
+      }
+    }
     pushToast('success', messages.value.toast.serverSaved);
-  } catch {
+  } catch (err) {
+    if (err instanceof ServerHttpError && err.status < 500) {
+      serverConnected.value = true;
+      pushToast('warning', `${messages.value.toast.serverRejected}: ${err.message}`);
+      return;
+    }
+    serverConnected.value = false;
+    pushToast('warning', messages.value.toast.serverError);
+  }
+}
+
+export function dismissServerMissions(): void {
+  serverMissions.value = [];
+}
+
+export async function selectServerMission(item: Mission): Promise<boolean> {
+  try {
+    const fresh = await fetchMissionByIdFromServer(item.id, serverUrl.value);
+    serverConnected.value = true;
+    serverMissions.value = serverMissions.value.map((m) => (m.id === fresh.id ? fresh : m));
+    loadMissionIntoEditor(fresh, true, true, true);
+    pushToast('success', `${messages.value.toast.serverLoaded}: ${fresh.name}`);
+    return true;
+  } catch (err) {
+    if (err instanceof ServerHttpError && err.status === 404) {
+      serverConnected.value = true;
+      serverMissions.value = serverMissions.value.filter((m) => m.id !== item.id);
+      pushToast('warning', `${messages.value.toast.serverMissionNotFound}: ${item.name}`);
+      return false;
+    }
+    if (err instanceof ServerHttpError && err.status < 500) {
+      serverConnected.value = true;
+      pushToast('warning', `${messages.value.toast.serverRejected}: ${err.message}`);
+      return false;
+    }
+    serverConnected.value = false;
+    pushToast('warning', messages.value.toast.serverError);
+    return false;
+  }
+}
+
+export async function saveAllServerMissionsLocally(): Promise<void> {
+  try {
+    const freshList = await fetchMissionsFromServer(serverUrl.value);
+    serverConnected.value = true;
+    serverMissions.value = freshList;
+    if (freshList.length === 0) {
+      pushToast('info', messages.value.toast.serverEmpty);
+      return;
+    }
+    for (const m of freshList) {
+      await persistMissionSnapshotLocally(m);
+    }
+    pushToast('success', `${messages.value.toast.serverLoaded} (${freshList.length})`);
+  } catch (err) {
+    if (err instanceof ServerHttpError && err.status < 500) {
+      serverConnected.value = true;
+      pushToast('warning', `${messages.value.toast.serverRejected}: ${err.message}`);
+      return;
+    }
     serverConnected.value = false;
     pushToast('warning', messages.value.toast.serverError);
   }
@@ -1243,15 +1712,27 @@ export async function pullMissionsFromLocalServer(): Promise<void> {
   try {
     const list = await fetchMissionsFromServer(serverUrl.value);
     serverConnected.value = true;
-    if (list.length > 0) {
-      for (const m of list) {
-        await saveMissionToDb(m);
-      }
-      savedMissions.value = await loadAllMissionsFromDb();
-      loadMissionIntoEditor(list[0]!, true);
+    serverMissions.value = list;
+
+    if (list.length === 0) {
+      pushToast('info', messages.value.toast.serverEmpty);
+      return;
     }
-    pushToast('success', `${messages.value.toast.serverLoaded} (${list.length})`);
-  } catch {
+
+    if (list.length === 1) {
+      loadMissionIntoEditor(list[0]!, true, true, true);
+      pushToast('success', `${messages.value.toast.serverLoaded}: ${list[0]!.name}`);
+      return;
+    }
+
+    // Multiple missions on server: present interactive picker instead of blindly overwriting active editor mission!
+    pushToast('info', `${messages.value.toast.serverCatalogFetched} (${list.length})`);
+  } catch (err) {
+    if (err instanceof ServerHttpError && err.status < 500) {
+      serverConnected.value = true;
+      pushToast('warning', `${messages.value.toast.serverRejected}: ${err.message}`);
+      return;
+    }
     serverConnected.value = false;
     pushToast('warning', messages.value.toast.serverError);
   }
@@ -1319,16 +1800,30 @@ export function setSimulationProgress(progress01: number): void {
     lat: a.lat + (b.lat - a.lat) * t,
     alt: altA + (altB - altA) * t,
   };
-  const hdg = a.headingDeg ?? bearingDeg(a, b);
+  const horizDist = haversineDistanceM(a, b);
+  let hdg: number;
+  if (typeof a.headingDeg === 'number' && typeof b.headingDeg === 'number') {
+    const deltaYaw = ((((b.headingDeg - a.headingDeg) % 360) + 540) % 360) - 180;
+    hdg = a.headingDeg + deltaYaw * t;
+  } else if (typeof a.headingDeg === 'number') {
+    hdg = a.headingDeg;
+  } else if (horizDist > 0.2) {
+    hdg = bearingDeg(a, b);
+  } else {
+    hdg = 0;
+  }
+  const normalizedHdg = ((hdg % 360) + 360) % 360;
   const speed = b.speedMs ?? mission.value.config.globalSpeedMs;
-  const gimbal = a.gimbalPitchDeg ?? -35;
+  const gimbalA = a.gimbalPitchDeg ?? -35;
+  const gimbalB = b.gimbalPitchDeg ?? gimbalA;
+  const gimbal = gimbalA + (gimbalB - gimbalA) * t;
   const totalPhotos = compiled.value?.stats.photoCount ?? wps.length;
 
   simTelemetry.value = {
     position: pos,
     altitudeM: pos.alt,
     speedMs: speed,
-    headingDeg: ((hdg % 360) + 360) % 360,
+    headingDeg: normalizedHdg,
     gimbalPitchDeg: gimbal,
     distanceTraveledM: targetDist,
     totalDistanceM: totalDist,
@@ -1337,7 +1832,10 @@ export function setSimulationProgress(progress01: number): void {
     currentWaypointIdx: segIdx,
   };
 
-  sceneCtrl?.updateSimulatedDrone(pos, hdg);
+  sceneCtrl?.updateSimulatedDrone(pos, normalizedHdg);
+  if (fpvActive.value) {
+    sceneCtrl?.updateFpvPose(pos, normalizedHdg, gimbal, computeCurrentOpticalVfovDeg());
+  }
 }
 
 function simulationTick(now: number): void {
@@ -1357,7 +1855,9 @@ function simulationTick(now: number): void {
   }
 
   setSimulationProgress(next);
-  simRafId = window.requestAnimationFrame(simulationTick);
+  if (typeof globalThis.requestAnimationFrame === 'function') {
+    simRafId = globalThis.requestAnimationFrame(simulationTick);
+  }
 }
 
 export function toggleSimulationPlayback(): void {
@@ -1365,10 +1865,15 @@ export function toggleSimulationPlayback(): void {
   if (simPlaying.value) {
     simPlaying.value = false;
     if (simRafId !== null) {
-      window.cancelAnimationFrame(simRafId);
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(simRafId);
+      }
       simRafId = null;
     }
     return;
+  }
+  if (interactionTool.value !== 'select') {
+    setTool('select');
   }
   if (simProgress.value >= 0.999) {
     simProgress.value = 0;
@@ -1376,7 +1881,9 @@ export function toggleSimulationPlayback(): void {
   simPlaying.value = true;
   simLastFrameTime = performance.now();
   setSimulationProgress(simProgress.value);
-  simRafId = window.requestAnimationFrame(simulationTick);
+  if (typeof globalThis.requestAnimationFrame === 'function') {
+    simRafId = globalThis.requestAnimationFrame(simulationTick);
+  }
 }
 
 export function stopSimulation(): void {
@@ -1384,11 +1891,27 @@ export function stopSimulation(): void {
   simProgress.value = 0;
   simTelemetry.value = null;
   if (simRafId !== null) {
-    window.cancelAnimationFrame(simRafId);
+    if (typeof globalThis.cancelAnimationFrame === 'function') {
+      globalThis.cancelAnimationFrame(simRafId);
+    }
     simRafId = null;
   }
   sceneCtrl?.updateSimulatedDrone(null);
+  if (fpvActive.value && selectedWaypoint.value) {
+    sceneCtrl?.enterFpvView(
+      selectedWaypoint.value,
+      computeCurrentOpticalVfovDeg(),
+      mission.value.config.heightMode,
+    );
+  }
 }
+
+// Cancel any active drawing tool cleanly if KMZ Inspector modal opens (R1-UX-03)
+watch(kmzModalOpen, (open) => {
+  if (open && interactionTool.value !== 'select') {
+    setTool('select');
+  }
+});
 
 // Keep FOV frustum updated whenever selected waypoint or drone changes
 watch([activeFrustum, showFov], () => {

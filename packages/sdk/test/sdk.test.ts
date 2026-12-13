@@ -729,4 +729,52 @@ describe('OpenWaylineEditor <-> attachChildBridge full end-to-end handshake & RP
     editor.destroy();
     childBridge.destroy();
   });
+
+  it('R1-S02: never emits spurious TIMEOUT error after ready handshake when iframe load precedes child bridge init', async () => {
+    vi.useFakeTimers();
+    try {
+      const hostOrigin = 'https://platform.example.com';
+      const editorOrigin = 'https://editor.openwayline.dev';
+      const { hostWin, childWin, iframeStub } = createMockWindowPair(hostOrigin, editorOrigin);
+
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+
+      const errorSpy = vi.fn();
+      const readySpy = vi.fn();
+      const editor = new OpenWaylineEditor({
+        editorUrl: editorOrigin,
+        hostWindow: hostWin,
+        onError: errorSpy,
+        onReady: readySpy,
+      });
+      editor.mount(container);
+
+      // t = 50ms: iframe 'load' fires BEFORE child bridge has attached its message listener
+      await vi.advanceTimersByTimeAsync(50);
+      iframeStub.dispatchEvent(new Event('load'));
+
+      // t = 70ms: child bridge initializes and emits `ready`
+      await vi.advanceTimersByTimeAsync(20);
+      const childBridge = attachChildBridge({
+        allowedParentOrigins: [hostOrigin],
+        targetWindow: childWin,
+        handlers: {},
+      });
+      childBridge.emitReady();
+      await vi.advanceTimersByTimeAsync(5);
+
+      expect(editor.isReady).toBe(true);
+      expect(readySpy).toHaveBeenCalledTimes(1);
+
+      // Advance well past the 3000ms internal ping probe window -> ZERO spurious onError calls
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      editor.destroy();
+      childBridge.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
