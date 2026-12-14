@@ -6,8 +6,8 @@ OpenWayline follows [Semantic Versioning](https://semver.org/). Security fixes a
 
 | Version | Supported |
 | :--- | :---: |
-| `1.2.x` | Yes |
-| `< 1.2.0` | No |
+| `1.3.x` | Yes |
+| `< 1.3.0` | No |
 
 ---
 

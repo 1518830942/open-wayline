@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import type {
-  HeightMode,
-  PatrolTargetType,
-  WaypointAction,
-  WaypointActionType,
-  WaypointTurnMode,
+import { computed, nextTick, ref, watch } from 'vue';
+import {
+  computeGsdCm,
+  type HeightMode,
+  type PatrolTargetType,
+  type WaypointAction,
+  type WaypointActionType,
+  type WaypointTurnMode,
 } from '@open-wayline/core';
 import { messages } from '../i18n';
 import {
   activeDrone,
   addWaypointAction,
+  applyAreaAltitudeM,
   applyDemoGeometryForActiveMode,
   applyGsdToAreaAltitude,
   canRedo,
@@ -45,6 +47,87 @@ import { getWaypointVisualAlt } from '../cesium/sceneController';
 import AppIcon from './AppIcon.vue';
 
 const newActionType = ref<WaypointActionType>('takePhoto');
+
+const WP_LIST_ROW_H = 32;
+const WP_LIST_GAP = 4;
+const WP_LIST_STEP = WP_LIST_ROW_H + WP_LIST_GAP;
+const WP_LIST_VIEWPORT_H = 185;
+const WP_LIST_OVERSCAN = 4;
+
+const wpListRef = ref<HTMLElement | null>(null);
+const wpListScrollTop = ref(0);
+
+function onWpListScroll(ev: Event): void {
+  wpListScrollTop.value = (ev.target as HTMLElement).scrollTop;
+}
+
+watch(
+  () => mission.value.id,
+  () => {
+    wpListScrollTop.value = 0;
+    if (wpListRef.value) {
+      wpListRef.value.scrollTop = 0;
+    }
+  },
+);
+
+watch(
+  () => mission.value.waypoints.length,
+  (len) => {
+    const maxScroll = Math.max(0, len * WP_LIST_STEP - WP_LIST_VIEWPORT_H);
+    if (wpListScrollTop.value > maxScroll) {
+      wpListScrollTop.value = maxScroll;
+      if (wpListRef.value) {
+        wpListRef.value.scrollTop = maxScroll;
+      }
+    }
+  },
+);
+
+watch(selectedWaypointIndex, (idx) => {
+  if (idx === null || mission.value.type !== 'waypoint') return;
+  void nextTick(() => {
+    const el = wpListRef.value;
+    if (!el) return;
+    const itemTop = idx * WP_LIST_STEP;
+    const itemBottom = itemTop + WP_LIST_ROW_H;
+    const viewTop = el.scrollTop;
+    const viewH = el.clientHeight > 0 ? el.clientHeight : WP_LIST_VIEWPORT_H;
+    const viewBottom = viewTop + viewH;
+    if (itemTop < viewTop) {
+      el.scrollTop = itemTop;
+      wpListScrollTop.value = itemTop;
+    } else if (itemBottom > viewBottom) {
+      const nextTop = Math.max(0, itemBottom - viewH);
+      el.scrollTop = nextTop;
+      wpListScrollTop.value = nextTop;
+    }
+  });
+});
+
+const virtualWpWindow = computed(() => {
+  const list = mission.value.waypoints;
+  const total = list.length;
+  const startIdx = Math.max(0, Math.floor(wpListScrollTop.value / WP_LIST_STEP) - WP_LIST_OVERSCAN);
+  const visibleCount = Math.ceil(WP_LIST_VIEWPORT_H / WP_LIST_STEP) + WP_LIST_OVERSCAN * 2;
+  const endIdx = Math.min(total, startIdx + visibleCount);
+  const items = new Array<{ wp: (typeof list)[number]; idx: number }>(Math.max(0, endIdx - startIdx));
+  for (let i = startIdx; i < endIdx; i += 1) {
+    items[i - startIdx] = { wp: list[i]!, idx: i };
+  }
+  return {
+    total,
+    totalHeightPx: total > 0 ? total * WP_LIST_STEP - WP_LIST_GAP : 0,
+    paddingTopPx: startIdx * WP_LIST_STEP,
+    items,
+  };
+});
+
+const effectiveAreaGsdCm = computed<number>(() => {
+  const ap = mission.value.areaParams;
+  if (!ap) return 2.7;
+  return computeGsdCm(ap.altitudeM, activeDrone.value.camera, 1);
+});
 
 const HEIGHT_MODES: HeightMode[] = [
   'relativeToStartPoint',
@@ -387,58 +470,66 @@ function patrolLabel(target: PatrolTargetType): string {
             </div>
           </div>
 
-          <div class="wp-list">
+          <div ref="wpListRef" class="wp-list" @scroll.passive="onWpListScroll">
             <div
-              v-for="(wp, idx) in mission.waypoints"
-              :key="wp.id"
-              class="wp-item"
-              :class="{ active: selectedWaypointIndex === idx }"
-              :data-testid="`wp-item-${idx}`"
-              @click="selectWaypoint(idx)"
+              class="wp-list-sizer"
+              :style="{
+                height: `${virtualWpWindow.totalHeightPx}px`,
+                paddingTop: `${virtualWpWindow.paddingTopPx}px`,
+              }"
             >
-              <span class="wp-num mono">#{{ idx + 1 }}</span>
-              <span class="wp-coords mono">
-                {{ wp.alt.toFixed(1) }}m · {{ wp.actions.length }}{{ messages.right.wpActionShort }}
-              </span>
-              <div class="wp-actions-mini" @click.stop>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-icon btn-sm"
-                  :disabled="idx === 0"
-                  :title="messages.right.moveUp"
-                  :aria-label="messages.right.moveUp"
-                  @click="reorderWaypoint(idx, -1)"
-                >
-                  <AppIcon name="chevronUp" :size="12" />
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-icon btn-sm"
-                  :disabled="idx === mission.waypoints.length - 1"
-                  :title="messages.right.moveDown"
-                  :aria-label="messages.right.moveDown"
-                  @click="reorderWaypoint(idx, 1)"
-                >
-                  <AppIcon name="chevronDown" :size="12" />
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-icon btn-sm"
-                  :title="messages.right.focusWp"
-                  :aria-label="messages.right.focusWp"
-                  @click="flyToWaypoint(idx)"
-                >
-                  <AppIcon name="target" :size="12" />
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-icon btn-sm"
-                  :title="messages.right.deleteWp"
-                  :aria-label="messages.right.deleteWp"
-                  @click="deleteWaypoint(idx)"
-                >
-                  <AppIcon name="trash" :size="12" />
-                </button>
+              <div
+                v-for="entry in virtualWpWindow.items"
+                :key="entry.wp.id"
+                class="wp-item"
+                :class="{ active: selectedWaypointIndex === entry.idx }"
+                :data-testid="`wp-item-${entry.idx}`"
+                @click="selectWaypoint(entry.idx)"
+              >
+                <span class="wp-num mono">#{{ entry.idx + 1 }}</span>
+                <span class="wp-coords mono">
+                  {{ entry.wp.alt.toFixed(1) }}m · {{ entry.wp.actions.length }}{{ messages.right.wpActionShort }}
+                </span>
+                <div class="wp-actions-mini" @click.stop>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-icon btn-sm"
+                    :disabled="entry.idx === 0"
+                    :title="messages.right.moveUp"
+                    :aria-label="messages.right.moveUp"
+                    @click="reorderWaypoint(entry.idx, -1)"
+                  >
+                    <AppIcon name="chevronUp" :size="12" />
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-icon btn-sm"
+                    :disabled="entry.idx === virtualWpWindow.total - 1"
+                    :title="messages.right.moveDown"
+                    :aria-label="messages.right.moveDown"
+                    @click="reorderWaypoint(entry.idx, 1)"
+                  >
+                    <AppIcon name="chevronDown" :size="12" />
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-icon btn-sm"
+                    :title="messages.right.focusWp"
+                    :aria-label="messages.right.focusWp"
+                    @click="flyToWaypoint(entry.idx)"
+                  >
+                    <AppIcon name="target" :size="12" />
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-icon btn-sm"
+                    :title="messages.right.deleteWp"
+                    :aria-label="messages.right.deleteWp"
+                    @click="deleteWaypoint(entry.idx)"
+                  >
+                    <AppIcon name="trash" :size="12" />
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -745,14 +836,14 @@ function patrolLabel(target: PatrolTargetType): string {
               <span class="mono">{{ mission.areaParams.altitudeM }} m</span>
             </div>
             <input
-              v-model.number="mission.areaParams.altitudeM"
               class="range-input"
               type="range"
               min="25"
               max="280"
               step="1"
               data-testid="slider-area-alt"
-              @input="recordCoalescedEdit('area.altitudeM')"
+              :value="mission.areaParams.altitudeM"
+              @input="applyAreaAltitudeM(Number(($event.target as HTMLInputElement).value))"
               @change="endCoalescedUndo"
             />
           </div>
@@ -760,7 +851,7 @@ function patrolLabel(target: PatrolTargetType): string {
           <div class="field-group">
             <div class="field-label">
               <span>{{ messages.right.gsdTarget }}</span>
-              <span class="mono">{{ (mission.areaParams.targetGsdCm ?? 2.7).toFixed(1) }} cm/px</span>
+              <span class="mono" data-testid="readout-area-gsd">{{ effectiveAreaGsdCm.toFixed(1) }} cm/px</span>
             </div>
             <input
               class="range-input"
@@ -768,7 +859,7 @@ function patrolLabel(target: PatrolTargetType): string {
               min="0.8"
               max="8"
               step="0.1"
-              :value="mission.areaParams.targetGsdCm ?? 2.7"
+              :value="Math.max(0.8, Math.min(8, Number(effectiveAreaGsdCm.toFixed(1))))"
               @input="applyGsdToAreaAltitude(Number(($event.target as HTMLInputElement).value))"
               @change="endCoalescedUndo"
             />
@@ -1577,11 +1668,12 @@ function patrolLabel(target: PatrolTargetType): string {
 }
 
 .wp-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
   max-height: 185px;
   overflow-y: auto;
+}
+
+.wp-list-sizer {
+  box-sizing: border-box;
 }
 
 .wp-item {
@@ -1589,11 +1681,18 @@ function patrolLabel(target: PatrolTargetType): string {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 7px;
+  height: 32px;
+  margin-bottom: 4px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
+  box-sizing: border-box;
   cursor: pointer;
+}
+
+.wp-item:last-child {
+  margin-bottom: 0;
 }
 
 .wp-item.active {

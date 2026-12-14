@@ -1,9 +1,8 @@
 import { computeCameraFootprintSize } from '../fov.js';
 import {
   bearingDeg,
-  enuToWgs84,
+  createEnuFrame,
   normalizeHeadingDeg,
-  wgs84ToEnu,
   type Point2D,
 } from '../geodesy.js';
 import type {
@@ -219,7 +218,8 @@ export function planStripMission(
     lat: polyline[0].lat,
     alt: 0,
   };
-  const enuLine = polyline.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+  const frame = createEnuFrame(origin);
+  const enuLine = polyline.map((p) => frame.toEnuXY(p.lng, p.lat));
   const { blocks, truncated: blocksTruncated } = splitPolylineEnu(enuLine, cuttingDistanceM);
 
   const waypoints: Waypoint[] = [];
@@ -237,6 +237,10 @@ export function planStripMission(
     : -90;
   const continuousCapture = !params.hoverAtWaypoints;
   const lensFormat = drone.camera.defaultImageFormat ?? 'wide';
+  const roundedAlt = Number(altitudeM.toFixed(2));
+  const turnMode = params.hoverAtWaypoints
+    ? 'toPointAndStopWithDiscontinuityCurvature'
+    : 'coordinateTurn';
   let truncated = blocksTruncated;
 
   for (let bIdx = 0; bIdx < blocks.length && !truncated; bIdx++) {
@@ -249,33 +253,28 @@ export function planStripMission(
       const offsetM = uniqueOffsets[oIdx];
       let shifted = offsetPolylineEnu(block, offsetM);
       if (!forward) {
-        shifted = [...shifted].reverse();
+        shifted = shifted.reverse();
       }
       forward = !forward;
 
       const trackStartIdx = waypoints.length;
+      const shiftedGeos = shifted.map((pt) =>
+        frame.toWgs84XY(pt.east, pt.north),
+      );
+      const trackLabel = `Strip Block ${bIdx + 1} Track ${oIdx + 1}`;
 
-      for (let i = 0; i < shifted.length; i++) {
+      for (let i = 0; i < shiftedGeos.length; i++) {
         if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
           truncated = true;
           break;
         }
-        const pt = shifted[i];
-        const geo = enuToWgs84({ east: pt.east, north: pt.north, up: 0 }, origin);
-        const nextPt = shifted[i + 1];
-        const prevPt = shifted[i - 1];
+        const geo = shiftedGeos[i];
+        const nextGeo = shiftedGeos[i + 1];
+        const prevGeo = shiftedGeos[i - 1];
         let headingDeg = 0;
-        if (nextPt) {
-          const nextGeo = enuToWgs84(
-            { east: nextPt.east, north: nextPt.north, up: 0 },
-            origin,
-          );
+        if (nextGeo) {
           headingDeg = bearingDeg(geo, nextGeo);
-        } else if (prevPt) {
-          const prevGeo = enuToWgs84(
-            { east: prevPt.east, north: prevPt.north, up: 0 },
-            origin,
-          );
+        } else if (prevGeo) {
           headingDeg = bearingDeg(prevGeo, geo);
         }
 
@@ -301,19 +300,17 @@ export function planStripMission(
           index: idx,
           lng: geo.lng,
           lat: geo.lat,
-          alt: Number(altitudeM.toFixed(2)),
+          alt: roundedAlt,
           speedMs,
           useGlobalSpeed: true,
           headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),
           headingMode: 'followWayline',
           gimbalPitchDeg,
-          turnMode: params.hoverAtWaypoints
-            ? 'toPointAndStopWithDiscontinuityCurvature'
-            : 'coordinateTurn',
+          turnMode,
           useStraightLine: true,
           actions,
           passIndex: bIdx,
-          label: `Strip Block ${bIdx + 1} Track ${oIdx + 1}`,
+          label: trackLabel,
         });
       }
 

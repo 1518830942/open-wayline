@@ -7,6 +7,7 @@ import {
 import type { Mission, MissionType, NoFlyZone } from '@open-wayline/core';
 import { setLocale } from '../i18n';
 import { createCampusPresetMission } from '../data/sampleMissions';
+import { cloneMissionFast } from '../utils/missionClone';
 import {
   applyTheme,
   compileKmzSnapshot,
@@ -182,12 +183,12 @@ export function initSdkBridge(): ChildBridgeHandle | null {
           return { loaded: true, missionId: normalized.id };
         },
         getMission: () => ({
-          mission: JSON.parse(JSON.stringify(mission.value)) as BridgeMissionPayload,
+          mission: cloneMissionFast(mission.value) as BridgeMissionPayload,
         }),
         importKmz: async ({ kmzBytes: bytes }) => {
           const res = await importKmzBytes(bytes);
           return {
-            mission: JSON.parse(JSON.stringify(res.mission)) as BridgeMissionPayload,
+            mission: cloneMissionFast(res.mission) as BridgeMissionPayload,
             warnings: res.warnings,
           };
         },
@@ -240,7 +241,7 @@ export function initSdkBridge(): ChildBridgeHandle | null {
     setBridgeObserver({
       onMissionCompiled: (m, c) => {
         bridge.emit('missionChange', {
-          mission: JSON.parse(JSON.stringify(m)) as BridgeMissionPayload,
+          mission: cloneMissionFast(m) as BridgeMissionPayload,
           stats: {
             totalDistanceM: c.stats.totalDistanceM,
             horizontalDistanceM: c.stats.horizontalDistanceM,
@@ -268,7 +269,7 @@ export function initSdkBridge(): ChildBridgeHandle | null {
       },
       onSaveRequested: (m, bytes) => {
         bridge.emit('saveRequest', {
-          mission: JSON.parse(JSON.stringify(m)) as BridgeMissionPayload,
+          mission: cloneMissionFast(m) as BridgeMissionPayload,
           kmzBytes: bytes ?? undefined,
           fileName: sanitizeKmzFileName(m.name),
         });

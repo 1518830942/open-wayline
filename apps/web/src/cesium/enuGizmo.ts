@@ -9,6 +9,8 @@ export interface EnuGizmoCallbacks {
   onDragEnd: (nextPos: GeoPoint3D, axis: EnuAxis) => void;
 }
 
+const ALL_AXES: readonly EnuAxis[] = ['east', 'north', 'up'];
+
 const AXIS_COLORS: Record<EnuAxis, string> = {
   east: '#ef4444', // Red = East
   north: '#22c55e', // Green = North
@@ -23,17 +25,29 @@ const AXIS_LABELS: Record<EnuAxis, string> = {
 
 const METERS_PER_DEG_LAT = 111_320;
 
+interface AxisPrimitiveSet {
+  shaft: Cesium.Polyline;
+  handle: Cesium.PointPrimitive;
+  label: Cesium.Label;
+  normalColor: Cesium.Color;
+  normalArrowMat: Cesium.Material;
+  activeArrowMat: Cesium.Material;
+}
+
 /**
  * Clean-room Procedural 3D ENU Manipulation Gizmo for CesiumJS.
  * Renders Red (East), Green (North), and Blue (Up) axis arrows with pickable
- * handles so users can drag any editable waypoint smoothly in 3D space.
- * Supports `setAllowedAxes` so parametric altitude-only modes expose ONLY the
- * vertical Blue (U) handle instead of non-editable horizontal axes.
+ * handles using persistent in-place low-level primitive collections (zero `entities.removeAll()`).
  */
 export class EnuGizmoController {
   private readonly viewer: Cesium.Viewer;
-  private readonly dataSource: Cesium.CustomDataSource;
   private readonly callbacks: EnuGizmoCallbacks;
+  private readonly polylines: Cesium.PolylineCollection;
+  private readonly points: Cesium.PointPrimitiveCollection;
+  private readonly labels: Cesium.LabelCollection;
+  private readonly dropLine: Cesium.Polyline;
+  private readonly axisPrims: Record<EnuAxis, AxisPrimitiveSet>;
+
   private handler: Cesium.ScreenSpaceEventHandler | null = null;
   private removeCameraListener: (() => void) | null = null;
   private removeMorphListener: (() => void) | null = null;
@@ -52,8 +66,83 @@ export class EnuGizmoController {
   constructor(viewer: Cesium.Viewer, callbacks: EnuGizmoCallbacks) {
     this.viewer = viewer;
     this.callbacks = callbacks;
-    this.dataSource = new Cesium.CustomDataSource('openwayline-enu-gizmo');
-    void viewer.dataSources.add(this.dataSource);
+
+    this.polylines = viewer.scene.primitives.add(new Cesium.PolylineCollection());
+    this.points = viewer.scene.primitives.add(new Cesium.PointPrimitiveCollection());
+    this.labels = viewer.scene.primitives.add(new Cesium.LabelCollection());
+
+    const zeroA = Cesium.Cartesian3.fromDegrees(0, 0, 0);
+    const zeroB = Cesium.Cartesian3.fromDegrees(0, 0, 1);
+
+    this.dropLine = this.polylines.add({
+      show: false,
+      positions: [zeroA, zeroB],
+      width: 1.5,
+      material: Cesium.Material.fromType('PolylineDash', {
+        color: Cesium.Color.fromCssColorString('#64748b').withAlpha(0.8),
+        dashLength: 8,
+      }),
+    });
+
+    const activeArrowShared = Cesium.Material.fromType('PolylineArrow', {
+      color: Cesium.Color.YELLOW,
+    });
+    const labelOutline = Cesium.Color.fromCssColorString('#090e17');
+    const labelOffset = new Cesium.Cartesian2(0, -16);
+
+    const prims = {} as Record<EnuAxis, AxisPrimitiveSet>;
+    for (const axis of ALL_AXES) {
+      const normalColor = Cesium.Color.fromCssColorString(AXIS_COLORS[axis]);
+      const normalArrowMat = Cesium.Material.fromType('PolylineArrow', {
+        color: normalColor,
+      });
+      const shaftId = { id: `enu-shaft:${axis}` };
+      const handleId = { id: `enu-handle:${axis}` };
+
+      const shaft = this.polylines.add({
+        show: false,
+        positions: [zeroA, zeroB],
+        width: 8,
+        material: normalArrowMat,
+        id: shaftId,
+      });
+
+      const handle = this.points.add({
+        show: false,
+        position: zeroB,
+        pixelSize: 12,
+        color: normalColor,
+        outlineColor: Cesium.Color.WHITE,
+        outlineWidth: 2,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        id: handleId,
+      });
+
+      const label = this.labels.add({
+        show: false,
+        position: zeroB,
+        text: AXIS_LABELS[axis],
+        font: '700 11px Inter, sans-serif',
+        fillColor: Cesium.Color.WHITE,
+        outlineColor: labelOutline,
+        outlineWidth: 3,
+        style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+        pixelOffset: labelOffset,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        id: handleId,
+      });
+
+      prims[axis] = {
+        shaft,
+        handle,
+        label,
+        normalColor,
+        normalArrowMat,
+        activeArrowMat: activeArrowShared,
+      };
+    }
+    this.axisPrims = prims;
+
     this.bindInputHandlers();
     this.removeCameraListener = this.viewer.camera.moveEnd.addEventListener(() => {
       if (this.visible && this.anchor && this.allowedAxes.length > 0 && !this.activeAxis) {
@@ -67,6 +156,23 @@ export class EnuGizmoController {
     });
   }
 
+  private requestRender(): void {
+    if (!this.viewer.isDestroyed()) {
+      this.viewer.scene.requestRender();
+    }
+  }
+
+  private hideAllPrimitives(): void {
+    this.dropLine.show = false;
+    for (const axis of ALL_AXES) {
+      const p = this.axisPrims[axis];
+      p.shaft.show = false;
+      p.handle.show = false;
+      p.label.show = false;
+    }
+    this.requestRender();
+  }
+
   private getEffectiveAxes(): EnuAxis[] {
     if (this.viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
       return this.allowedAxes.filter((axis) => axis !== 'up');
@@ -75,29 +181,36 @@ export class EnuGizmoController {
   }
 
   setAllowedAxes(axes: EnuAxis[]): void {
+    const same =
+      axes.length === this.allowedAxes.length &&
+      axes.every((a, i) => a === this.allowedAxes[i]);
+    if (same) return;
+
     this.allowedAxes = [...axes];
     if (this.allowedAxes.length === 0) {
       this.cancelDrag();
-      this.dataSource.entities.removeAll();
-      this.dataSource.show = false;
+      this.hideAllPrimitives();
       return;
     }
     if (this.activeAxis && !this.allowedAxes.includes(this.activeAxis)) {
       this.cancelDrag();
     }
-    this.dataSource.show = this.visible && this.anchor !== null;
     if (this.visible && this.anchor) {
       this.renderGizmo(this.anchor);
+    } else {
+      this.hideAllPrimitives();
     }
   }
 
   setVisible(visible: boolean): void {
+    if (this.visible === visible) return;
     this.visible = visible;
     if (!visible) {
       this.cancelDrag();
+      this.hideAllPrimitives();
+      return;
     }
-    this.dataSource.show = visible && this.anchor !== null && this.allowedAxes.length > 0;
-    if (this.dataSource.show && this.anchor) {
+    if (this.anchor && this.allowedAxes.length > 0) {
       this.renderGizmo(this.anchor);
     }
   }
@@ -106,11 +219,9 @@ export class EnuGizmoController {
     this.anchor = pos ? { ...pos } : null;
     if (!this.anchor || !this.visible || this.allowedAxes.length === 0) {
       this.cancelDrag();
-      this.dataSource.entities.removeAll();
-      this.dataSource.show = false;
+      this.hideAllPrimitives();
       return;
     }
-    this.dataSource.show = true;
     this.renderGizmo(this.anchor);
   }
 
@@ -132,6 +243,8 @@ export class EnuGizmoController {
     this.viewer.scene.screenSpaceCameraController.enableInputs = true;
     if (this.anchor && this.visible && this.allowedAxes.length > 0) {
       this.renderGizmo(this.anchor);
+    } else {
+      this.requestRender();
     }
     return true;
   }
@@ -148,17 +261,27 @@ export class EnuGizmoController {
         if (Number.isFinite(widthM) && widthM > 0) {
           return Math.max(6, Math.min(120, widthM * 0.085));
         }
-      } else if (frustum instanceof Cesium.OrthographicFrustum && typeof frustum.width === 'number') {
+      } else if (
+        frustum instanceof Cesium.OrthographicFrustum &&
+        typeof frustum.width === 'number'
+      ) {
         return Math.max(6, Math.min(120, frustum.width * 0.085));
       }
     }
-    const camDist = Cesium.Cartesian3.distance(this.viewer.camera.positionWC, originCartesian);
+    const camDist = Cesium.Cartesian3.distance(
+      this.viewer.camera.positionWC,
+      originCartesian,
+    );
     return Math.max(8, Math.min(48, camDist * 0.13));
   }
 
-  private enuEndpoint(origin: GeoPoint3D, axis: EnuAxis, lengthM: number): Cesium.Cartesian3 {
-    const originCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, origin.alt);
-    const enuMatrix = Cesium.Transforms.eastNorthUpToFixedFrame(originCar);
+  private enuEndpoint(
+    originCar: Cesium.Cartesian3,
+    enuMatrix: Cesium.Matrix4,
+    axis: EnuAxis,
+    lengthM: number,
+  ): Cesium.Cartesian3 {
+    void originCar;
     const localVec = new Cesium.Cartesian3(
       axis === 'east' ? lengthM : 0,
       axis === 'north' ? lengthM : 0,
@@ -168,70 +291,52 @@ export class EnuGizmoController {
   }
 
   private renderGizmo(origin: GeoPoint3D): void {
-    this.dataSource.entities.removeAll();
     const axes = this.getEffectiveAxes();
-    if (axes.length === 0) return;
+    if (axes.length === 0 || !this.visible) {
+      this.hideAllPrimitives();
+      return;
+    }
 
     const is2D = this.viewer.scene.mode === Cesium.SceneMode.SCENE2D;
     const originCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, origin.alt);
-    const groundCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, 0);
+    const enuMatrix = Cesium.Transforms.eastNorthUpToFixedFrame(originCar);
     const armLen = this.getArmLengthMeters(originCar);
 
-    // Vertical reference drop line to ground (3D only; collapses to 0px in 2D orthographic view)
-    if (!is2D) {
-      this.dataSource.entities.add({
-        id: 'enu-drop-line',
-        polyline: {
-          positions: [groundCar, originCar],
-          width: 1.5,
-          material: new Cesium.PolylineDashMaterialProperty({
-            color: Cesium.Color.fromCssColorString('#64748b').withAlpha(0.8),
-            dashLength: 8,
-          }),
-        },
-      });
+    if (!is2D && Math.abs(origin.alt) > 0.05) {
+      const groundCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, 0);
+      this.dropLine.positions = [groundCar, originCar];
+      this.dropLine.show = true;
+    } else {
+      this.dropLine.show = false;
     }
 
-    for (const axis of axes) {
-      const tipCar = this.enuEndpoint(origin, axis, armLen);
-      const color = Cesium.Color.fromCssColorString(AXIS_COLORS[axis]);
+    for (const axis of ALL_AXES) {
+      const p = this.axisPrims[axis];
+      if (!axes.includes(axis)) {
+        p.shaft.show = false;
+        p.handle.show = false;
+        p.label.show = false;
+        continue;
+      }
+
+      const tipCar = this.enuEndpoint(originCar, enuMatrix, axis, armLen);
       const isActive = this.activeAxis === axis;
 
-      // Axis shaft with arrow material
-      this.dataSource.entities.add({
-        id: `enu-shaft:${axis}`,
-        polyline: {
-          positions: [originCar, tipCar],
-          width: isActive ? 10 : 8,
-          material: new Cesium.PolylineArrowMaterialProperty(
-            isActive ? Cesium.Color.YELLOW : color,
-          ),
-        },
-      });
+      p.shaft.positions = [originCar, tipCar];
+      p.shaft.width = isActive ? 10 : 8;
+      p.shaft.material = isActive ? p.activeArrowMat : p.normalArrowMat;
+      p.shaft.show = true;
 
-      // Interactive draggable tip handle
-      this.dataSource.entities.add({
-        id: `enu-handle:${axis}`,
-        position: tipCar,
-        point: {
-          pixelSize: isActive ? 15 : 12,
-          color: isActive ? Cesium.Color.YELLOW : color,
-          outlineColor: Cesium.Color.WHITE,
-          outlineWidth: 2,
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        },
-        label: {
-          text: AXIS_LABELS[axis],
-          font: '700 11px Inter, sans-serif',
-          fillColor: Cesium.Color.WHITE,
-          outlineColor: Cesium.Color.fromCssColorString('#090e17'),
-          outlineWidth: 3,
-          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
-          pixelOffset: new Cesium.Cartesian2(0, -16),
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        },
-      });
+      p.handle.position = tipCar;
+      p.handle.pixelSize = isActive ? 15 : 12;
+      p.handle.color = isActive ? Cesium.Color.YELLOW : p.normalColor;
+      p.handle.show = true;
+
+      p.label.position = tipCar;
+      p.label.show = true;
     }
+
+    this.requestRender();
   }
 
   private extractAxisFromPickList(picks: unknown[]): EnuAxis | null {
@@ -264,7 +369,11 @@ export class EnuGizmoController {
 
   private projectWorldToScreen(pos: Cesium.Cartesian3): Cesium.Cartesian2 | null {
     const out = new Cesium.Cartesian2();
-    const result = Cesium.SceneTransforms.worldToWindowCoordinates(this.viewer.scene, pos, out);
+    const result = Cesium.SceneTransforms.worldToWindowCoordinates(
+      this.viewer.scene,
+      pos,
+      out,
+    );
     return result ?? null;
   }
 
@@ -284,8 +393,9 @@ export class EnuGizmoController {
         this.anchor.lat,
         this.anchor.alt,
       );
+      const enuMatrix = Cesium.Transforms.eastNorthUpToFixedFrame(originCar);
       const armLen = this.getArmLengthMeters(originCar);
-      const tipCar = this.enuEndpoint(this.anchor, axis, armLen);
+      const tipCar = this.enuEndpoint(originCar, enuMatrix, axis, armLen);
 
       const sOrigin = this.projectWorldToScreen(originCar);
       const sTip = this.projectWorldToScreen(tipCar);
@@ -330,7 +440,10 @@ export class EnuGizmoController {
       } else if (this.activeAxis === 'north') {
         next.lat = this.dragStartAnchor.lat + deltaMeters / METERS_PER_DEG_LAT;
       } else if (this.activeAxis === 'up') {
-        next.alt = Math.max(2, Math.round((this.dragStartAnchor.alt + deltaMeters) * 10) / 10);
+        next.alt = Math.max(
+          2,
+          Math.round((this.dragStartAnchor.alt + deltaMeters) * 10) / 10,
+        );
       }
 
       this.anchor = next;
@@ -371,6 +484,10 @@ export class EnuGizmoController {
       this.handler.destroy();
       this.handler = null;
     }
-    this.viewer.dataSources.remove(this.dataSource, true);
+    if (!this.viewer.isDestroyed()) {
+      this.viewer.scene.primitives.remove(this.polylines);
+      this.viewer.scene.primitives.remove(this.points);
+      this.viewer.scene.primitives.remove(this.labels);
+    }
   }
 }

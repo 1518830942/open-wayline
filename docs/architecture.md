@@ -205,3 +205,23 @@ Built with **Vue 3 + TypeScript + Vite + CesiumJS (Apache-2.0)**:
 
 - **`@open-wayline/sdk`**: Publishes both ESM and UMD (`window.OpenWayline`) bundles so any web app (Vue, React, Angular, or server-rendered Java Spring Boot / Go portals) can embed the full 3D workbench inside an origin-verified `iframe` with typed methods and event callbacks. See [`docs/sdk-embedding.md`](./sdk-embedding.md).
 - **`@open-wayline/server`**: A zero-external-database, dual-stack (`[::1]` + `127.0.0.1`) Node.js TypeScript service using `@open-wayline/core` for authoritative server-side `.kmz` safety + DJI hardware compliance validation (`POST /api/kmz/validate?strictTemplate=true`), strict DJI `.kmz` compilation (`GET /api/missions/:id/kmz?djiStrict=true` with `X-OpenWayline-Dji-Compliant` & `X-OpenWayline-Dji-Score` headers and `400 EMPTY_WAYLINE` rejection on 0-waypoint drafts), corrupt-JSON-resilient mission CRUD, NFZ storage, and 3D model catalog metadata. Ships with a local JSON/file `StorageAdapter` (`.openwayline-data/`), a keyed per-ID write/delete concurrency mutex, an RFC 3986 AWS SigV4 S3-compatible presigned URL adapter, publishable `npm pack` metadata (`dist/` + `openapi.yaml`), and an **OpenAPI 3.1** specification (`apps/server/openapi.yaml`).
+
+---
+
+## 8. Performance Architecture (`v1.3.0`)
+
+`v1.3.0` speeds up large missions by an order of magnitude without changing any output byte, compliance rule, safety rule, or geodetic result. Equivalence tests in `packages/core/tests/perf-equivalence.test.ts` compare each fast path against the reference implementation.
+
+```mermaid
+flowchart LR
+    Edit["User edit (slider / gizmo / form)"] --> Plan["Worker: plan only (single in-flight, latest wins)"]
+    Plan --> Scene["Pooled Cesium primitives + on-demand render"]
+    Plan --> Lists["Virtualized waypoint list / table / chart"]
+    Open["Open KMZ inspector or Export"] --> Compile["Worker: streaming WPML build + byte-level compliance + KMZ zip"]
+    Server["Server request"] --> Index["Write-through index (inode/size/ns-mtime checks)"]
+    Server --> Lru["Bounded LRU KMZ cache (128 entries / 64 MiB)"]
+```
+
+- **Core engine**: no-fly-zone polygons are prepared once (`preparePolygon2D`) and filtered by bounding box, altitude envelope, and antimeridian-safe longitude before exact segment tests. `ecefToWgs84` uses a closed-form solution (max error `< 3e-9 m` up to 100 km), and planners reuse a per-origin ENU frame (`createEnuFrame`). `wpml/fastXml.ts` builds and validates WPML directly from UTF-8 bytes (`validateDjiWpmlXmlCompliance`), so `compileMissionToKmz` no longer zips, unzips, and re-parses its own output. `wpml/fastZip.ts` uses Node's native zlib when available and falls back to `fflate` in browsers and workers.
+- **Worker & web app**: interactive edits call the lightweight `plan` path; the full KMZ is materialized lazily when the inspector opens or on export. Only one worker request is in flight and the newest edit wins. The 3D scene uses pooled `PolylineCollection` / `PointPrimitiveCollection` / `BillboardCollection` objects with `requestRenderMode: true`, so a stationary scene draws no frames while playback, FPV, gizmo drags, and view morphs still render at 60 FPS. Long lists, tables, and the elevation chart render only visible rows/points, and mission copies use typed field-by-field cloning (`apps/web/src/utils/missionClone.ts`) instead of JSON round-trips.
+- **Server & SDK**: listings are served from a write-through in-memory index with pre-serialized buffers; each request checks file inode, size, and nanosecond timestamps so out-of-band disk edits are still detected. Compiled KMZ responses are cached in a bounded LRU keyed by mission state, no-fly-zone revision, and strict mode. The SDK validates message origins against a pre-built set and copies KMZ bytes once without detaching caller buffers.

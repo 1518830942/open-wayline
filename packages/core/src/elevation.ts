@@ -575,26 +575,58 @@ export function sampleElevation(
   const fx = u - x0;
   const fy = v - y0;
 
-  const isValid = (val: number): boolean =>
-    Number.isFinite(val) &&
-    (grid.noDataValue === undefined || Math.abs(val - grid.noDataValue) > 1e-4);
+  const width = grid.width;
+  const v00 = grid.data[y0 * width + x0];
+  const v10 = grid.data[y0 * width + x1];
+  const v01 = grid.data[y1 * width + x0];
+  const v11 = grid.data[y1 * width + x1];
 
-  const v00 = grid.data[y0 * grid.width + x0];
-  const v10 = grid.data[y0 * grid.width + x1];
-  const v01 = grid.data[y1 * grid.width + x0];
-  const v11 = grid.data[y1 * grid.width + x1];
+  const noData = grid.noDataValue;
+  const hasNoData = noData !== undefined;
+  const ok00 =
+    Number.isFinite(v00) && (!hasNoData || Math.abs(v00 - noData) > 1e-4);
+  const ok10 =
+    Number.isFinite(v10) && (!hasNoData || Math.abs(v10 - noData) > 1e-4);
+  const ok01 =
+    Number.isFinite(v01) && (!hasNoData || Math.abs(v01 - noData) > 1e-4);
+  const ok11 =
+    Number.isFinite(v11) && (!hasNoData || Math.abs(v11 - noData) > 1e-4);
 
-  const samples: Array<{ val: number; w: number }> = [
-    { val: v00, w: (1 - fx) * (1 - fy) },
-    { val: v10, w: fx * (1 - fy) },
-    { val: v01, w: (1 - fx) * fy },
-    { val: v11, w: fx * fy },
-  ].filter((s) => isValid(s.val));
+  if (ok00 && ok10 && ok01 && ok11) {
+    const top = v00 * (1 - fx) + v10 * fx;
+    const bot = v01 * (1 - fx) + v11 * fx;
+    return top * (1 - fy) + bot * fy;
+  }
 
-  if (samples.length === 0) return undefined;
-  const wSum = samples.reduce((acc, s) => acc + s.w, 0);
-  if (wSum <= 0) return samples[0].val;
-  return samples.reduce((acc, s) => acc + s.val * s.w, 0) / wSum;
+  let wSum = 0;
+  let vSum = 0;
+  let firstVal: number | undefined;
+  if (ok00) {
+    const w = (1 - fx) * (1 - fy);
+    wSum += w;
+    vSum += v00 * w;
+    firstVal = v00;
+  }
+  if (ok10) {
+    const w = fx * (1 - fy);
+    wSum += w;
+    vSum += v10 * w;
+    if (firstVal === undefined) firstVal = v10;
+  }
+  if (ok01) {
+    const w = (1 - fx) * fy;
+    wSum += w;
+    vSum += v01 * w;
+    if (firstVal === undefined) firstVal = v01;
+  }
+  if (ok11) {
+    const w = fx * fy;
+    wSum += w;
+    vSum += v11 * w;
+    if (firstVal === undefined) firstVal = v11;
+  }
+  if (firstVal === undefined) return undefined;
+  return wSum <= 0 ? firstVal : vSum / wSum;
 }
 
 /**
@@ -745,7 +777,8 @@ export function applyElevationAndTerrainFollowWithMap(
     }
   }
 
-  const enriched = densified.map((wp, idx) => {
+  for (let idx = 0; idx < densified.length; idx++) {
+    const wp = densified[idx];
     const groundEgm96 =
       sampleElevationEgm96(elevationGrid, wp.lng, wp.lat) ??
       (Number.isFinite(wp.groundAlt) ? wp.groundAlt : undefined);
@@ -755,20 +788,17 @@ export function applyElevationAndTerrainFollowWithMap(
       takeoffEgm96AltM: takeoffEgm96,
       groundEgm96AltM: groundEgm96,
     });
-    return {
-      ...wp,
-      index: idx,
-      groundAlt: groundEgm96,
-      egm96Alt: Number.isFinite(resolved.egm96AltM)
-        ? Number(resolved.egm96AltM.toFixed(3))
-        : undefined,
-      ellipsoidAlt: Number.isFinite(resolved.wgs84AltM)
-        ? Number(resolved.wgs84AltM.toFixed(3))
-        : undefined,
-    };
-  });
+    wp.index = idx;
+    wp.groundAlt = groundEgm96;
+    wp.egm96Alt = Number.isFinite(resolved.egm96AltM)
+      ? Math.round(resolved.egm96AltM * 1000) / 1000
+      : undefined;
+    wp.ellipsoidAlt = Number.isFinite(resolved.wgs84AltM)
+      ? Math.round(resolved.wgs84AltM * 1000) / 1000
+      : undefined;
+  }
 
-  return { waypoints: enriched, origToNewIndex };
+  return { waypoints: densified, origToNewIndex };
 }
 
 /**

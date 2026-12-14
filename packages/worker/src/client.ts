@@ -16,13 +16,23 @@ import type {
 } from '@open-wayline/core';
 import {
   WorkerCancelledError,
+  type WorkerContextPayload,
   type WorkerMethod,
   type WorkerRequest,
   type WorkerRequestMap,
   type WorkerResponse,
   type WorkerResultMap,
 } from './protocol.js';
-import { executeWorkerTask } from './worker.js';
+
+type ExecuteWorkerTaskFn = typeof import('./executor.js').executeWorkerTask;
+let lazyExecuteTaskPromise: Promise<ExecuteWorkerTaskFn> | null = null;
+
+function getExecuteWorkerTask(): Promise<ExecuteWorkerTaskFn> {
+  if (!lazyExecuteTaskPromise) {
+    lazyExecuteTaskPromise = import('./executor.js').then((mod) => mod.executeWorkerTask);
+  }
+  return lazyExecuteTaskPromise;
+}
 
 export interface WaylineWorkerClientOptions {
   /** Custom worker constructor (useful for bundler-specific worker URLs) */
@@ -38,6 +48,11 @@ export interface RequestCallOptions {
    * Pass `null` to disable cancellation for this call.
    */
   channel?: string | null;
+  /**
+   * When true, instructs the Worker to merge any DEM/NFZ previously stored via `setContext()`
+   * so large `Float32Array` DEM grids do not need to be structured-cloned on every slider tick.
+   */
+  useCachedContext?: boolean;
 }
 
 interface PendingEntry<M extends WorkerMethod = WorkerMethod> {
@@ -50,6 +65,8 @@ interface PendingEntry<M extends WorkerMethod = WorkerMethod> {
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
 }
+
+let nextGlobalContextRevision = 0;
 
 function toDedicatedArrayBuffer(input: Uint8Array | ArrayBuffer): ArrayBuffer {
   if (input instanceof ArrayBuffer) {
@@ -73,6 +90,15 @@ export class WaylineWorkerClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingEntry>();
   private readonly latestByChannel = new Map<string, number>();
+  /** Tracks at most 1 currently executing Worker message ID per channel (prevents Worker queue pileup). */
+  private readonly inFlightByChannel = new Map<string, number>();
+  private readonly inFlightIdToChannel = new Map<number, string>();
+  /** Holds at most 1 newest deferred dispatch callback per channel while the Worker is busy on that channel. */
+  private readonly queuedDispatchByChannel = new Map<string, () => void>();
+  private contextRevision = 0;
+  private hasCachedContext = false;
+  private lastContext: WorkerContextPayload = {};
+  private stagedContextUpdate: WorkerContextPayload | null = null;
 
   constructor(options?: WaylineWorkerClientOptions) {
     if (!options?.useFallback && typeof Worker !== 'undefined') {
@@ -112,8 +138,16 @@ export class WaylineWorkerClient {
       }
     }
     this.usingWorker = false;
+    this.inFlightByChannel.clear();
+    this.inFlightIdToChannel.clear();
+    this.queuedDispatchByChannel.clear();
 
     if (this.disposed) return;
+
+    if (this.hasCachedContext) {
+      const snapshot = { ...this.lastContext };
+      void getExecuteWorkerTask().then((exec) => exec('setContext', snapshot)).catch(() => {});
+    }
 
     // Replay all non-cancelled in-flight requests in-thread so promises never hang or leak (C-09)
     const inflight = Array.from(this.pending.values());
@@ -139,6 +173,20 @@ export class WaylineWorkerClient {
     if (!msg || typeof msg !== 'object') return;
     const response = msg as Partial<WorkerResponse>;
     if (typeof response.id !== 'number') return;
+
+    // Release per-channel single-in-flight gate and immediately flush the single newest queued request (if any)
+    const finishedChannel = this.inFlightIdToChannel.get(response.id);
+    if (finishedChannel !== undefined) {
+      this.inFlightIdToChannel.delete(response.id);
+      if (this.inFlightByChannel.get(finishedChannel) === response.id) {
+        this.inFlightByChannel.delete(finishedChannel);
+      }
+      const queuedNext = this.queuedDispatchByChannel.get(finishedChannel);
+      if (queuedNext && !this.disposed && this.usingWorker && this.worker) {
+        this.queuedDispatchByChannel.delete(finishedChannel);
+        queuedNext();
+      }
+    }
 
     const entry = this.pending.get(response.id);
     if (!entry) return;
@@ -196,7 +244,7 @@ export class WaylineWorkerClient {
       this.pending.set(id, entry as PendingEntry);
 
       if (this.usingWorker && this.worker) {
-        const dispatchToWorker = () => {
+        const postNow = () => {
           if (entry.cancelled || this.disposed) {
             this.cleanupEntry(entry as PendingEntry);
             return;
@@ -207,22 +255,67 @@ export class WaylineWorkerClient {
             }
             return;
           }
-          const req: WorkerRequest<M> = { id, method, payload };
+          if (channel !== null) {
+            this.inFlightByChannel.set(channel, id);
+            this.inFlightIdToChannel.set(id, channel);
+          }
+          let finalPayload = payload;
+          let attachedContextUpdate = false;
+          if (
+            this.stagedContextUpdate &&
+            (method === 'plan' || method === 'compileKmz' || method === 'validate') &&
+            (payload as { useCachedContext?: boolean }).useCachedContext
+          ) {
+            finalPayload = {
+              ...(payload as object),
+              contextUpdate: this.stagedContextUpdate,
+            } as WorkerRequestMap[M];
+            attachedContextUpdate = true;
+          }
+          const req: WorkerRequest<M> = { id, method, payload: finalPayload };
           try {
             this.worker.postMessage(req, transferables);
+            if (attachedContextUpdate) {
+              this.stagedContextUpdate = null;
+            }
           } catch {
-            // Non-clonable proxy or detached buffer: fall back cleanly in-thread
+            if (channel !== null) {
+              this.inFlightByChannel.delete(channel);
+              this.inFlightIdToChannel.delete(id);
+            }
+            // Non-clonable proxy or detached buffer: fall back cleanly in-thread while
+            // keeping stagedContextUpdate intact for future Worker posts
             if (!entry.dispatchedInThread) {
               this.runInThread(entry as PendingEntry);
+            }
+            if (channel !== null) {
+              const queued = this.queuedDispatchByChannel.get(channel);
+              if (queued) {
+                this.queuedDispatchByChannel.delete(channel);
+                queued();
+              }
             }
           }
         };
 
+        const scheduleDispatch = () => {
+          if (entry.cancelled || this.disposed) {
+            this.cleanupEntry(entry as PendingEntry);
+            return;
+          }
+          if (channel !== null && this.inFlightByChannel.has(channel)) {
+            // Worker is currently busy on this channel: hold newest request on main thread (zero queue pileup!)
+            this.queuedDispatchByChannel.set(channel, postNow);
+            return;
+          }
+          postNow();
+        };
+
         // Microtask-coalesce Latest-Wins channels so rapid synchronous bursts post only the latest request (C-14)
         if (channel !== null) {
-          Promise.resolve().then(dispatchToWorker);
+          Promise.resolve().then(scheduleDispatch);
         } else {
-          dispatchToWorker();
+          postNow();
         }
       } else {
         this.runInThread(entry as PendingEntry);
@@ -239,7 +332,34 @@ export class WaylineWorkerClient {
         return;
       }
       try {
-        const { result } = await executeWorkerTask(entry.method, entry.payload);
+        const executeTask = await getExecuteWorkerTask();
+        if (entry.cancelled || this.disposed) {
+          this.cleanupEntry(entry);
+          return;
+        }
+        let finalPayload = entry.payload;
+        if (
+          this.hasCachedContext &&
+          (entry.method === 'plan' ||
+            entry.method === 'compileKmz' ||
+            entry.method === 'validate') &&
+          (entry.payload as { useCachedContext?: boolean }).useCachedContext
+        ) {
+          const rev = ++nextGlobalContextRevision;
+          this.contextRevision = rev;
+          finalPayload = {
+            ...(entry.payload as object),
+            contextUpdate: {
+              elevationGrid: this.lastContext.elevationGrid,
+              noFlyZones: this.lastContext.noFlyZones,
+              revision: rev,
+            },
+          } as typeof entry.payload;
+          if (!this.usingWorker) {
+            this.stagedContextUpdate = null;
+          }
+        }
+        const { result } = await executeTask(entry.method, finalPayload);
         if (entry.cancelled || this.disposed) {
           this.cleanupEntry(entry);
           return;
@@ -257,6 +377,46 @@ export class WaylineWorkerClient {
     });
   }
 
+  /**
+   * Stages DEM / NFZ context updates to piggyback inline onto the next outgoing
+   * `plan` / `compileKmz` / `validate` request with `{ useCachedContext: true }`.
+   * Eliminates both extra `setContext` RPC round-trips and repeated DEM structured clones!
+   */
+  stageContext(context: WorkerContextPayload): number {
+    const revision =
+      typeof context.revision === 'number'
+        ? Math.max(context.revision, ++nextGlobalContextRevision)
+        : ++nextGlobalContextRevision;
+    if (revision >= this.contextRevision) {
+      this.contextRevision = revision;
+    }
+    this.hasCachedContext = true;
+    if ('elevationGrid' in context) {
+      this.lastContext.elevationGrid = context.elevationGrid;
+    }
+    if ('noFlyZones' in context) {
+      this.lastContext.noFlyZones = context.noFlyZones;
+    }
+    this.lastContext.revision = revision;
+    this.stagedContextUpdate = {
+      ...(this.stagedContextUpdate ?? {}),
+      ...context,
+      revision,
+    };
+    return revision;
+  }
+
+  setContext(
+    context: WorkerContextPayload,
+    callOptions?: RequestCallOptions,
+  ): Promise<{ cachedDem: boolean; cachedNfzCount: number; revision: number }> {
+    const revision = this.stageContext(context);
+    this.stagedContextUpdate = null;
+    const payload: WorkerContextPayload = { ...context, revision };
+    const channel = callOptions?.channel === undefined ? null : callOptions.channel;
+    return this.call('setContext', payload, channel);
+  }
+
   plan(
     mission: Mission,
     options?: PlanMissionOptions,
@@ -264,7 +424,23 @@ export class WaylineWorkerClient {
   ): Promise<CompiledWayline> {
     const channel =
       callOptions?.channel === undefined ? 'plan' : callOptions.channel;
-    return this.call('plan', { mission, options }, channel);
+    return this.call(
+      'plan',
+      {
+        mission,
+        options,
+        ...(callOptions?.useCachedContext ? { useCachedContext: true } : {}),
+      },
+      channel,
+    );
+  }
+
+  planMission(
+    mission: Mission,
+    options?: PlanMissionOptions,
+    callOptions?: RequestCallOptions,
+  ): Promise<CompiledWayline> {
+    return this.plan(mission, options, callOptions);
   }
 
   compileKmz(
@@ -274,7 +450,15 @@ export class WaylineWorkerClient {
   ): Promise<CompileKmzResult> {
     const channel =
       callOptions?.channel === undefined ? 'compileKmz' : callOptions.channel;
-    return this.call('compileKmz', { mission, options }, channel);
+    return this.call(
+      'compileKmz',
+      {
+        mission,
+        options,
+        ...(callOptions?.useCachedContext ? { useCachedContext: true } : {}),
+      },
+      channel,
+    );
   }
 
   parseKmz(
@@ -294,7 +478,15 @@ export class WaylineWorkerClient {
   ): Promise<SafetyReport> {
     const channel =
       callOptions?.channel === undefined ? 'validate' : callOptions.channel;
-    return this.call('validate', { mission, options }, channel);
+    return this.call(
+      'validate',
+      {
+        mission,
+        options,
+        ...(callOptions?.useCachedContext ? { useCachedContext: true } : {}),
+      },
+      channel,
+    );
   }
 
   validateDjiCompliance(
@@ -350,8 +542,10 @@ export class WaylineWorkerClient {
     }
     if (channel === undefined) {
       this.latestByChannel.clear();
+      this.queuedDispatchByChannel.clear();
     } else {
       this.latestByChannel.delete(channel);
+      this.queuedDispatchByChannel.delete(channel);
     }
   }
 
@@ -370,5 +564,8 @@ export class WaylineWorkerClient {
     } else {
       this.usingWorker = false;
     }
+    this.inFlightByChannel.clear();
+    this.inFlightIdToChannel.clear();
+    this.queuedDispatchByChannel.clear();
   }
 }

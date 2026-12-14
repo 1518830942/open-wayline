@@ -12,9 +12,12 @@ import {
   haversineDistanceM,
   isValidWgs84Coord,
   normalizeSignedAngleDeg,
-  pointInPolygon,
+  pointInPreparedPolygon,
+  pointInPreparedPolygonAligned,
+  preparePolygon2D,
+  preparedPolygonSegmentIntervals,
+  preparedPolygonSegmentIntervalsAligned,
   resolveAltitude,
-  segmentPolygonIntersectionIntervals,
   wrapDeltaLngDeg,
   wrapLng180,
 } from './geodesy.js';
@@ -69,13 +72,27 @@ export function validateMissionSafety(
     options?.shutterSpeedSec ?? mission.config.shutterSpeedSec ?? 0.001;
   const batteryReservePct = options?.batteryReservePct ?? 20;
 
-  // O(N) lookup map for waypoint elevation samples (replaces O(N^2) .find(), C-14)
-  const profileByWpIndex = new Map<number, ElevationSample>();
-  for (const sample of stats.elevationProfile) {
-    if (sample.waypointIndex !== undefined) {
-      profileByWpIndex.set(sample.waypointIndex, sample);
+  // O(N) direct array lookup for waypoint elevation samples (fallback Map only for non-canonical indices, C-14)
+  const wpLen = waypoints.length;
+  const profileByWpArray = new Array<ElevationSample | undefined>(wpLen);
+  let profileOverflowMap: Map<number, ElevationSample> | null = null;
+  const elevProfile = stats.elevationProfile;
+  for (let i = 0; i < elevProfile.length; i++) {
+    const sample = elevProfile[i];
+    const wIdx = sample.waypointIndex;
+    if (wIdx !== undefined) {
+      if (wIdx >= 0 && wIdx < wpLen) {
+        profileByWpArray[wIdx] = sample;
+      } else {
+        if (profileOverflowMap === null) profileOverflowMap = new Map();
+        profileOverflowMap.set(wIdx, sample);
+      }
     }
   }
+  const getProfileSample = (wIdx: number): ElevationSample | undefined =>
+    wIdx >= 0 && wIdx < wpLen
+      ? profileByWpArray[wIdx]
+      : profileOverflowMap?.get(wIdx);
 
   // 1. ALTITUDE_LIMIT (plus empty/insufficient-wayline, coordinate & global config sanity checks, C-07, R3-01, D2)
   if (waypoints.length === 0) {
@@ -96,6 +113,7 @@ export function validateMissionSafety(
     const distinctWpCount = countDistinctExecutableWaypoints(
       waypoints,
       mission.config.heightMode,
+      2,
     );
     if (distinctWpCount < 2) {
       pushIssue({
@@ -164,7 +182,7 @@ export function validateMissionSafety(
       continue;
     }
 
-    const profilePt = profileByWpIndex.get(wp.index);
+    const profilePt = getProfileSample(wp.index);
     const effectiveAgl = profilePt ? profilePt.aglM : wp.alt;
     if (effectiveAgl > maxAltitudeM) {
       pushIssue({
@@ -511,9 +529,9 @@ export function validateMissionSafety(
     }
   }
 
-  // 5. NFZ_CONFLICT (exact 3D normalized AGL altitude check along 2D polygon intersection span, C-10, R1-C06)
+  // 5. NFZ_CONFLICT (unwrapped spatial index + pre-resolved wpAgl + exact 3D normalized AGL check, C-10, R1-C06)
   const resolveWaypointAglAltM = (wp: Waypoint): number => {
-    const profilePt = profileByWpIndex.get(wp.index);
+    const profilePt = getProfileSample(wp.index);
     if (profilePt && Number.isFinite(profilePt.aglM)) {
       return profilePt.aglM;
     }
@@ -536,92 +554,241 @@ export function validateMissionSafety(
   for (const n of options?.noFlyZones ?? []) nfzMap.set(n.id, n);
   const nfzs = Array.from(nfzMap.values());
 
-  for (const nfz of nfzs) {
-    if (!nfz.polygon || nfz.polygon.length < 3) continue;
-    const minAlt = nfz.minAltM ?? -Infinity;
-    const maxAlt = nfz.maxAltM ?? Infinity;
-    const sev = nfz.severity === 'warning' ? 'warning' : 'error';
+  const nWp = waypoints.length;
+  if (nfzs.length > 0 && nWp > 0) {
+    const wpValid = new Uint8Array(nWp);
+    const wpLat = new Float64Array(nWp);
+    const wpUnwrappedLng = new Float64Array(nWp);
+    const wpAglArr = new Float64Array(nWp);
 
-    for (let i = 0; i < waypoints.length; i++) {
+    let missionMinLat = Infinity;
+    let missionMaxLat = -Infinity;
+    let missionMinUnwrappedLng = Infinity;
+    let missionMaxUnwrappedLng = -Infinity;
+    let missionMinAgl = Infinity;
+    let missionMaxAgl = -Infinity;
+    let validWpCount = 0;
+    let prevRawLng = 0;
+    let runningUnwrappedLng = 0;
+
+    for (let i = 0; i < nWp; i++) {
       const wp = waypoints[i];
-      if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) continue;
-
-      const wpAgl = resolveWaypointAglAltM(wp);
-      const altConflict = wpAgl >= minAlt && wpAgl <= maxAlt;
-      if (altConflict && pointInPolygon(wp, nfz.polygon)) {
-        pushIssue({
-          domain: 'NFZ_CONFLICT',
-          severity: sev,
-          code: 'WAYPOINT_IN_NFZ',
-          title: `No-Fly Zone Intrusion: ${nfz.name}`,
-          message: `Waypoint #${wp.index + 1} falls inside No-Fly Zone "${nfz.name}".`,
-          waypointIndex: wp.index,
-          position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
-          suggestion:
-            'Relocate waypoint or adjust polygon boundary outside the restricted airspace.',
-        });
-        break;
+      if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) {
+        continue;
       }
+      wpValid[i] = 1;
+      const lng = wp.lng;
+      const lat = wp.lat;
+      wpLat[i] = lat;
 
-      if (i < waypoints.length - 1) {
-        const next = waypoints[i + 1];
-        if (!isValidWgs84Coord(next.lng, next.lat) || !Number.isFinite(next.alt)) {
+      if (validWpCount === 0) {
+        prevRawLng = lng;
+        runningUnwrappedLng = lng;
+      } else {
+        runningUnwrappedLng += wrapDeltaLngDeg(lng - prevRawLng);
+        prevRawLng = lng;
+      }
+      validWpCount++;
+      wpUnwrappedLng[i] = runningUnwrappedLng;
+
+      const agl = resolveWaypointAglAltM(wp);
+      wpAglArr[i] = agl;
+
+      if (lat < missionMinLat) missionMinLat = lat;
+      if (lat > missionMaxLat) missionMaxLat = lat;
+      if (runningUnwrappedLng < missionMinUnwrappedLng) {
+        missionMinUnwrappedLng = runningUnwrappedLng;
+      }
+      if (runningUnwrappedLng > missionMaxUnwrappedLng) {
+        missionMaxUnwrappedLng = runningUnwrappedLng;
+      }
+      if (agl < missionMinAgl) missionMinAgl = agl;
+      if (agl > missionMaxAgl) missionMaxAgl = agl;
+    }
+
+    if (validWpCount > 0) {
+      const missionMidUnwrapped =
+        (missionMinUnwrappedLng + missionMaxUnwrappedLng) * 0.5;
+      const missionLngSpan = missionMaxUnwrappedLng - missionMinUnwrappedLng;
+      const allWpsValid = validWpCount === nWp;
+
+      for (const nfz of nfzs) {
+        if (!nfz.polygon || nfz.polygon.length < 3) continue;
+        const minAlt = nfz.minAltM ?? -Infinity;
+        const maxAlt = nfz.maxAltM ?? Infinity;
+
+        // O(1) mission-level 3D altitude envelope cull when no DEM terrain relief can shift segment midpoints
+        if (!dem && (missionMaxAgl < minAlt || missionMinAgl > maxAlt)) {
           continue;
         }
-        const nextAgl = resolveWaypointAglAltM(next);
-        const intervals = segmentPolygonIntersectionIntervals(wp, next, nfz.polygon);
-        let hitInterval: [number, number] | null = null;
-        for (const [t0, t1] of intervals) {
-          const alt0 = wpAgl + (nextAgl - wpAgl) * t0;
-          const alt1 = wpAgl + (nextAgl - wpAgl) * t1;
-          let spanMinAlt = Math.min(alt0, alt1);
-          let spanMaxAlt = Math.max(alt0, alt1);
-          if (dem && t1 > t0) {
-            const tSample = (t0 + t1) / 2;
-            const midLng = wrapLng180(
-              wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tSample,
-            );
-            const midLat = wp.lat + (next.lat - wp.lat) * tSample;
-            const midGround = sampleElevationEgm96(dem, midLng, midLat);
-            if (midGround !== undefined) {
-              const midAgl = resolveAltitude(
-                wp.alt + (next.alt - wp.alt) * tSample,
-                mission.config.heightMode,
-                {
-                  lat: midLat,
-                  lng: midLng,
-                  takeoffEgm96AltM: takeoffEgm96,
-                  groundEgm96AltM: midGround,
-                },
-              ).aglAltM;
-              if (midAgl < spanMinAlt) spanMinAlt = midAgl;
-              if (midAgl > spanMaxAlt) spanMaxAlt = midAgl;
+
+        const prep = preparePolygon2D(nfz.polygon);
+        // O(1) latitude AABB cull
+        if (
+          prep.maxLat < missionMinLat - 1e-9 ||
+          prep.minLat > missionMaxLat + 1e-9
+        ) {
+          continue;
+        }
+
+        // O(1) circular S^1 longitude metric cull (exact across ±180° antimeridian for any span)
+        const nfzLngSpan = prep.maxLng - prep.minLng;
+        if (
+          Math.abs(wrapDeltaLngDeg(missionMidUnwrapped - prep.centerLng)) >
+          (missionLngSpan + nfzLngSpan) * 0.5 + 1e-7
+        ) {
+          continue;
+        }
+
+        const sev = nfz.severity === 'warning' ? 'warning' : 'error';
+        const pMinLatPt = prep.minLat - 1e-12;
+        const pMaxLatPt = prep.maxLat + 1e-12;
+        const pMinLngPt = prep.minLng - 1e-12;
+        const pMaxLngPt = prep.maxLng + 1e-12;
+        const pMinLatSeg = prep.minLat - 1e-9;
+        const pMaxLatSeg = prep.maxLat + 1e-9;
+        const pMinLngSeg = prep.minLng - 1e-9;
+        const pMaxLngSeg = prep.maxLng + 1e-9;
+
+        const useFastUnwrappedShift =
+          allWpsValid && missionLngSpan + nfzLngSpan < 180;
+        const lngShift = useFastUnwrappedShift
+          ? Math.round((prep.centerLng - missionMidUnwrapped) / 360) * 360
+          : 0;
+
+        for (let i = 0; i < nWp; i++) {
+          if (wpValid[i] === 0) continue;
+          const wp = waypoints[i];
+          const wpAgl = wpAglArr[i];
+          const ay = wpLat[i];
+          const altConflict = wpAgl >= minAlt && wpAgl <= maxAlt;
+
+          if (altConflict && ay >= pMinLatPt && ay <= pMaxLatPt) {
+            const ptHit = useFastUnwrappedShift
+              ? (() => {
+                  const ax = wpUnwrappedLng[i] + lngShift;
+                  return (
+                    ax >= pMinLngPt &&
+                    ax <= pMaxLngPt &&
+                    pointInPreparedPolygonAligned(ax, ay, prep)
+                  );
+                })()
+              : pointInPreparedPolygon(wp.lng, ay, prep);
+
+            if (ptHit) {
+              pushIssue({
+                domain: 'NFZ_CONFLICT',
+                severity: sev,
+                code: 'WAYPOINT_IN_NFZ',
+                title: `No-Fly Zone Intrusion: ${nfz.name}`,
+                message: `Waypoint #${wp.index + 1} falls inside No-Fly Zone "${nfz.name}".`,
+                waypointIndex: wp.index,
+                position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
+                suggestion:
+                  'Relocate waypoint or adjust polygon boundary outside the restricted airspace.',
+              });
+              break;
             }
           }
-          if (spanMaxAlt >= minAlt && spanMinAlt <= maxAlt) {
-            hitInterval = [t0, t1];
-            break;
+
+          if (i < nWp - 1 && wpValid[i + 1] === 1) {
+            const by = wpLat[i + 1];
+            const segMinY = ay < by ? ay : by;
+            const segMaxY = ay > by ? ay : by;
+            if (segMaxY < pMinLatSeg || segMinY > pMaxLatSeg) {
+              continue;
+            }
+
+            const nextAgl = wpAglArr[i + 1];
+            if (!dem) {
+              const segMinAgl = wpAgl < nextAgl ? wpAgl : nextAgl;
+              const segMaxAgl = wpAgl > nextAgl ? wpAgl : nextAgl;
+              if (segMaxAgl < minAlt || segMinAgl > maxAlt) {
+                continue;
+              }
+            }
+
+            const next = waypoints[i + 1];
+            let intervals: Array<[number, number]>;
+            if (useFastUnwrappedShift) {
+              const ax = wpUnwrappedLng[i] + lngShift;
+              const bx = wpUnwrappedLng[i + 1] + lngShift;
+              const segMinX = ax < bx ? ax : bx;
+              const segMaxX = ax > bx ? ax : bx;
+              if (segMaxX < pMinLngSeg || segMinX > pMaxLngSeg) {
+                continue;
+              }
+              intervals = preparedPolygonSegmentIntervalsAligned(
+                ax,
+                ay,
+                bx,
+                by,
+                prep,
+              );
+            } else {
+              intervals = preparedPolygonSegmentIntervals(wp, next, prep);
+            }
+
+            if (intervals.length === 0) continue;
+
+            let hitInterval: [number, number] | null = null;
+            for (let k = 0; k < intervals.length; k++) {
+              const t0 = intervals[k][0];
+              const t1 = intervals[k][1];
+              const alt0 = wpAgl + (nextAgl - wpAgl) * t0;
+              const alt1 = wpAgl + (nextAgl - wpAgl) * t1;
+              let spanMinAlt = alt0 < alt1 ? alt0 : alt1;
+              let spanMaxAlt = alt0 > alt1 ? alt0 : alt1;
+              if (dem && t1 > t0) {
+                const tSample = (t0 + t1) * 0.5;
+                const midLng = wrapLng180(
+                  wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tSample,
+                );
+                const midLat = ay + (by - ay) * tSample;
+                const midGround = sampleElevationEgm96(dem, midLng, midLat);
+                if (midGround !== undefined) {
+                  const midAgl = resolveAltitude(
+                    wp.alt + (next.alt - wp.alt) * tSample,
+                    mission.config.heightMode,
+                    {
+                      lat: midLat,
+                      lng: midLng,
+                      takeoffEgm96AltM: takeoffEgm96,
+                      groundEgm96AltM: midGround,
+                    },
+                  ).aglAltM;
+                  if (midAgl < spanMinAlt) spanMinAlt = midAgl;
+                  if (midAgl > spanMaxAlt) spanMaxAlt = midAgl;
+                }
+              }
+              if (spanMaxAlt >= minAlt && spanMinAlt <= maxAlt) {
+                hitInterval = intervals[k];
+                break;
+              }
+            }
+
+            if (hitInterval) {
+              const tMid = (hitInterval[0] + hitInterval[1]) * 0.5;
+              pushIssue({
+                domain: 'NFZ_CONFLICT',
+                severity: sev,
+                code: 'SEGMENT_CROSSES_NFZ',
+                title: `Flight Leg Crosses NFZ: ${nfz.name}`,
+                message: `Flight leg from WP #${wp.index + 1} to WP #${next.index + 1} intersects No-Fly Zone "${nfz.name}".`,
+                waypointIndex: wp.index,
+                position: {
+                  lng: wrapLng180(
+                    wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tMid,
+                  ),
+                  lat: ay + (by - ay) * tMid,
+                  alt: wp.alt + (next.alt - wp.alt) * tMid,
+                },
+                suggestion:
+                  'Insert detour waypoints or adjust altitude above/below the restricted zone.',
+              });
+              break;
+            }
           }
-        }
-        if (hitInterval) {
-          const tMid = (hitInterval[0] + hitInterval[1]) / 2;
-          pushIssue({
-            domain: 'NFZ_CONFLICT',
-            severity: sev,
-            code: 'SEGMENT_CROSSES_NFZ',
-            title: `Flight Leg Crosses NFZ: ${nfz.name}`,
-            message: `Flight leg from WP #${wp.index + 1} to WP #${next.index + 1} intersects No-Fly Zone "${nfz.name}".`,
-            waypointIndex: wp.index,
-            position: {
-              lng: wrapLng180(
-                wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tMid,
-              ),
-              lat: wp.lat + (next.lat - wp.lat) * tMid,
-              alt: wp.alt + (next.alt - wp.alt) * tMid,
-            },
-            suggestion: 'Insert detour waypoints or adjust altitude above/below the restricted zone.',
-          });
-          break;
         }
       }
     }

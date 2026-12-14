@@ -269,13 +269,13 @@ export function computeFlightStats(
     if (aglM < minAglM) minAglM = aglM;
 
     return {
-      distanceM: Number(distM.toFixed(1)),
+      distanceM: Math.round(distM * 10) / 10,
       lng,
       lat,
-      flightAltM: Number(flightMsl.toFixed(2)),
-      flightEllipsoidAltM: Number(resolved.wgs84AltM.toFixed(2)),
-      groundAltM: Number(groundEgm96.toFixed(2)),
-      aglM: Number(aglM.toFixed(2)),
+      flightAltM: Math.round(flightMsl * 100) / 100,
+      flightEllipsoidAltM: Math.round(resolved.wgs84AltM * 100) / 100,
+      groundAltM: Math.round(groundEgm96 * 100) / 100,
+      aglM: Math.round(aglM * 100) / 100,
       waypointIndex,
     };
   };
@@ -288,6 +288,18 @@ export function computeFlightStats(
   legAccumulatorSec += firstActSec;
 
   const profileSampleStepM = 25;
+  const hasActionTriggers = Boolean(actionTriggers && actionTriggers.length > 0);
+  const cumTriggerDist3d = hasActionTriggers
+    ? new Float64Array(waypoints.length)
+    : null;
+  const cumTriggerDurSec = hasActionTriggers
+    ? new Float64Array(waypoints.length)
+    : null;
+  const fallbackGlobalTriggerSpeed =
+    Number.isFinite(mission.config.globalSpeedMs) &&
+    mission.config.globalSpeedMs > 0
+      ? mission.config.globalSpeedMs
+      : drone.flight.defaultSpeedMs;
 
   for (let i = 0; i < waypoints.length - 1; i++) {
     const a = waypoints[i];
@@ -303,6 +315,16 @@ export function computeFlightStats(
     horizontalDistanceM += horiz;
     verticalDistanceM += Math.abs(dz);
     totalDistanceM += dist3d;
+
+    if (cumTriggerDist3d && cumTriggerDurSec) {
+      const trigRawSpd =
+        Number.isFinite(a.speedMs) && a.speedMs! > 0
+          ? a.speedMs!
+          : fallbackGlobalTriggerSpeed;
+      const trigSpd = Math.max(0.5, trigRawSpd);
+      cumTriggerDist3d[i + 1] = cumTriggerDist3d[i] + dist3d;
+      cumTriggerDurSec[i + 1] = cumTriggerDurSec[i] + dist3d / trigSpd;
+    }
 
     const rawSpeed =
       a.speedMs ?? mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs;
@@ -397,7 +419,7 @@ export function computeFlightStats(
   let photogrammetryPhotos = explicitPhotos;
 
   // Compute exact hardware captures from WPML multipleDistance / multipleTiming triggers (v1.1.0)
-  if (actionTriggers && actionTriggers.length > 0) {
+  if (actionTriggers && actionTriggers.length > 0 && cumTriggerDist3d && cumTriggerDurSec) {
     let triggerPhotos = 0;
     for (const trig of actionTriggers) {
       if (
@@ -410,30 +432,8 @@ export function computeFlightStats(
       }
       const s = Math.max(0, Math.min(waypoints.length - 1, trig.startIndex));
       const e = Math.max(s, Math.min(waypoints.length - 1, trig.endIndex));
-      let legDistM = 0;
-      let legDurSec = 0;
-      for (let i = s; i < e; i++) {
-        const a = waypoints[i];
-        const b = waypoints[i + 1];
-        const h =
-          isValidWgs84Coord(a.lng, a.lat) && isValidWgs84Coord(b.lng, b.lat)
-            ? haversineDistanceM(a, b)
-            : 0;
-        const dz =
-          (b.egm96Alt ?? (Number.isFinite(b.alt) ? b.alt : 0)) -
-          (a.egm96Alt ?? (Number.isFinite(a.alt) ? a.alt : 0));
-        const d3 = Math.hypot(h, dz);
-        legDistM += d3;
-        const rawSpd =
-          Number.isFinite(a.speedMs) && a.speedMs! > 0
-            ? a.speedMs!
-            : Number.isFinite(mission.config.globalSpeedMs) &&
-                mission.config.globalSpeedMs > 0
-              ? mission.config.globalSpeedMs
-              : drone.flight.defaultSpeedMs;
-        const spd = Math.max(0.5, rawSpd);
-        legDurSec += d3 / spd;
-      }
+      const legDistM = cumTriggerDist3d[e] - cumTriggerDist3d[s];
+      const legDurSec = cumTriggerDurSec[e] - cumTriggerDurSec[s];
       const param = Math.max(
         0.1,
         Number.isFinite(trig.triggerParam) && trig.triggerParam > 0

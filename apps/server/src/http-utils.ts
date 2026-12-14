@@ -56,12 +56,15 @@ export function applyCorsHeaders(
   );
 }
 
-export function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
-  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+export function sendJsonBuffer(res: ServerResponse, statusCode: number, body: Buffer): void {
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', String(body.byteLength));
   res.end(body);
+}
+
+export function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
+  sendJsonBuffer(res, statusCode, Buffer.from(JSON.stringify(payload), 'utf8'));
 }
 
 export function sendError(res: ServerResponse, err: unknown): void {

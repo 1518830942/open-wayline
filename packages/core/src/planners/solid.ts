@@ -2,13 +2,12 @@ import { computeCameraFootprintSize } from '../fov.js';
 import {
   bearingDeg,
   bufferPolygonEnu,
-  enuToWgs84,
+  createEnuFrame,
   isValidWgs84Coord,
   normalizeHeadingDeg,
   polygonCentroid,
   polygonSignedAreaEnu,
   radToDeg,
-  wgs84ToEnu,
   type Point2D,
 } from '../geodesy.js';
 import type {
@@ -88,6 +87,7 @@ export function planSolidOrbitMission(
       ? polygonCentroid(validFootprint)
       : (hasValidCenter ? params.center : polygonCentroid(validFootprint));
   const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
+  const frame = createEnuFrame(origin);
 
   interface RingStation {
     pt: Point2D;
@@ -121,7 +121,7 @@ export function planSolidOrbitMission(
       });
     }
   } else {
-    const baseEnu = validFootprint.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+    const baseEnu = validFootprint.map((p) => frame.toEnuXY(p.lng, p.lat));
     roofPolygonEnu = baseEnu;
     const buffered = bufferPolygonEnu(baseEnu, standoffM);
     // Normalize buffered ring to canonical CCW before applying params.clockwise (C-11)
@@ -150,8 +150,18 @@ export function planSolidOrbitMission(
   const segments: WaylineSegment[] = [];
   let truncated = false;
 
+  const stationGeos = ringStations.map((st) =>
+    frame.toWgs84XY(st.pt.east, st.pt.north),
+  );
+  const stationHeadings = ringStations.map((st) =>
+    Number(st.headingDeg.toFixed(2)),
+  );
+  const ringLabelPrefix = shape === 'cylinder' ? 'Cylinder Ring ' : 'Prism Ring ';
+
   for (let lIdx = 0; lIdx < numLayers && !truncated; lIdx++) {
     const altM = bottomH + (lIdx / (numLayers - 1)) * heightSpan;
+    const roundedAlt = Number(altM.toFixed(2));
+    const ringLabel = `${ringLabelPrefix}${lIdx + 1}`;
     const segStart = waypoints.length;
 
     for (let sIdx = 0; sIdx < ringStations.length; sIdx++) {
@@ -159,8 +169,7 @@ export function planSolidOrbitMission(
         truncated = true;
         break;
       }
-      const st = ringStations[sIdx];
-      const geo = enuToWgs84({ east: st.pt.east, north: st.pt.north, up: 0 }, origin);
+      const geo = stationGeos[sIdx];
       const idx = waypoints.length;
 
       waypoints.push({
@@ -168,18 +177,18 @@ export function planSolidOrbitMission(
         index: idx,
         lng: geo.lng,
         lat: geo.lat,
-        alt: Number(altM.toFixed(2)),
+        alt: roundedAlt,
         speedMs,
         useGlobalSpeed: false,
-        headingDeg: Number(st.headingDeg.toFixed(2)),
+        headingDeg: stationHeadings[sIdx],
         headingMode: 'smoothTransition',
         gimbalPitchDeg,
         turnMode: 'toPointAndStopWithDiscontinuityCurvature',
         useStraightLine: true,
-        poiPoint: { lng: center.lng, lat: center.lat, alt: Number(altM.toFixed(2)) },
+        poiPoint: { lng: center.lng, lat: center.lat, alt: roundedAlt },
         actions: [{ id: `act_solid_${idx}`, type: 'takePhoto' }],
         passIndex: lIdx,
-        label: `${shape === 'cylinder' ? 'Cylinder' : 'Prism'} Ring ${lIdx + 1}`,
+        label: ringLabel,
       });
     }
 
@@ -211,29 +220,24 @@ export function planSolidOrbitMission(
     );
     if (capTrunc) truncated = true;
     const capStart = waypoints.length;
+    const roundedCapAlt = Number(capAlt.toFixed(2));
 
     for (let lIdx = 0; lIdx < legs.length; lIdx++) {
       const leg = legs[lIdx];
-      for (let ptIdx = 0; ptIdx < leg.length; ptIdx++) {
+      const legGeos = leg.map((pt) => frame.toWgs84XY(pt.east, pt.north));
+      for (let ptIdx = 0; ptIdx < legGeos.length; ptIdx++) {
         if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
           truncated = true;
           break;
         }
-        const pt = leg[ptIdx];
-        const geo = enuToWgs84({ east: pt.east, north: pt.north, up: 0 }, origin);
-        const nextPt = leg[ptIdx + 1];
-        const prevPt = leg[ptIdx - 1];
+        const geo = legGeos[ptIdx];
+        const nextGeo = legGeos[ptIdx + 1];
+        const prevGeo = legGeos[ptIdx - 1];
         let headingDeg = 0;
-        if (nextPt) {
-          headingDeg = bearingDeg(
-            geo,
-            enuToWgs84({ east: nextPt.east, north: nextPt.north, up: 0 }, origin),
-          );
-        } else if (prevPt) {
-          headingDeg = bearingDeg(
-            enuToWgs84({ east: prevPt.east, north: prevPt.north, up: 0 }, origin),
-            geo,
-          );
+        if (nextGeo) {
+          headingDeg = bearingDeg(geo, nextGeo);
+        } else if (prevGeo) {
+          headingDeg = bearingDeg(prevGeo, geo);
         }
 
         const idx = waypoints.length;
@@ -242,7 +246,7 @@ export function planSolidOrbitMission(
           index: idx,
           lng: geo.lng,
           lat: geo.lat,
-          alt: Number(capAlt.toFixed(2)),
+          alt: roundedCapAlt,
           speedMs,
           useGlobalSpeed: false,
           headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),

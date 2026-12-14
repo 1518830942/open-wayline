@@ -1,3 +1,4 @@
+import { reactive } from 'vue';
 import { describe, expect, it } from 'vitest';
 import {
   DRONE_CATALOG,
@@ -20,9 +21,11 @@ import {
   resolveBridgeAllowedParentOrigins,
   resolveBridgeExportStrictMode,
 } from '../bridge/sdkBridge';
+import { cloneMissionFast } from '../utils/missionClone';
 import {
   addWaypointAction,
   addWaypointAt,
+  applyAreaAltitudeM,
   applyDemoGeometryForActiveMode,
   canExportKmz,
   canUndo,
@@ -43,8 +46,11 @@ import {
   handleWaypointEnuDrag,
   importKmzBytes,
   interactionTool,
+  kmzBytes,
+  kmzModalOpen,
   loadCampusSample,
   loadMissionIntoEditor,
+  materializeKmzArtifacts,
   mission,
   recordCoalescedEdit,
   redoMission,
@@ -53,6 +59,7 @@ import {
   setTool,
   switchMissionMode,
   targetAllCampusVolumes,
+  templateKml,
   triggerUiKmzExport,
   undoMission,
   updateWaypointAction,
@@ -512,5 +519,116 @@ describe('OpenWayline Web Studio helpers & hardening', () => {
     expect(interactionTool.value).toBe('drawPolygon');
     expect(mission.value.type).toBe('mapping2d');
     setTool('select');
+  });
+
+  it('uses fast plan-only interactive compilation when KMZ modal is closed, lazily materializes KMZ on open/export, and deep-clones 5,000 WPs without JSON serialization', async () => {
+    kmzModalOpen.value = false;
+    loadMissionIntoEditor(createCampusPresetMission('mapping3d'), false, false);
+    await compileCurrentMission();
+
+    // Interactive edit with KMZ modal closed skips multi-MB XML/ZIP build
+    expect(compiled.value?.waypoints.length).toBeGreaterThan(20);
+    expect(canExportKmz.value).toBe(true);
+    expect(kmzBytes.value).toBeNull();
+    expect(templateKml.value).toBe('');
+
+    // Opening KMZ modal / calling materializeKmzArtifacts lazily builds valid KMZ + compliance
+    await materializeKmzArtifacts();
+    expect(kmzBytes.value?.byteLength).toBeGreaterThan(200);
+    expect(templateKml.value).toContain('<kml');
+    expect(djiCompliance.value?.compliant).toBe(true);
+
+    // 5,000-WP cloneMissionFast benchmark & deep-isolation check (zero JSON.stringify/parse)
+    const big = createCampusPresetMission('waypoint');
+    const baseWp = big.waypoints[0]!;
+    big.waypoints = Array.from({ length: 5000 }, (_, i) => ({
+      ...baseWp,
+      id: `wp_${i}`,
+      index: i,
+      lng: baseWp.lng + i * 1e-5,
+      actions: [{ id: `a_${i}`, type: 'takePhoto' as const }],
+    }));
+    const cloned = cloneMissionFast(big);
+    expect(cloned.waypoints).toHaveLength(5000);
+    cloned.waypoints[0]!.alt = 333;
+    cloned.waypoints[0]!.actions[0]!.fileSuffix = 'mutated';
+    expect(big.waypoints[0]!.alt).not.toBe(333);
+    expect(big.waypoints[0]!.actions[0]!.fileSuffix).toBeUndefined();
+  });
+
+  it('deep-clones and unwraps reactive poiPoint, actionTriggers, samplePoints, and metadata, and keeps canExportKmz & area GSD synced', () => {
+    const base = createCampusPresetMission('surfaceInspect');
+    base.waypoints = [
+      {
+        id: 'wp_poi_0',
+        index: 0,
+        lng: 113.94,
+        lat: 22.53,
+        alt: 50,
+        headingMode: 'towardPOI',
+        poiPoint: { lng: 113.941, lat: 22.531, alt: 12 },
+        actions: [{ id: 'a0', type: 'takePhoto' }],
+      },
+      {
+        id: 'wp_poi_1',
+        index: 1,
+        lng: 113.942,
+        lat: 22.532,
+        alt: 55,
+        actions: [],
+      },
+    ];
+    base.actionTriggers = [
+      {
+        startIndex: 0,
+        endIndex: 1,
+        triggerType: 'multipleDistance',
+        triggerParam: 10,
+        action: { id: 'tr0', type: 'takePhoto', fileSuffix: 'orig' },
+      },
+    ];
+    base.surfaceInspectParams!.samplePoints = [
+      {
+        position: { lng: 113.94, lat: 22.53, alt: 20 },
+        normal: { east: 1, north: 0, up: 0 },
+      },
+    ];
+    base.metadata = { tag: 'v1', nested: { flags: ['a', 'b'] } };
+
+    const reactiveMission = reactive(base);
+    const cloned = cloneMissionFast(reactiveMission);
+
+    // Must be 100% structuredClone-safe (zero leaked Vue Proxies)
+    expect(() => structuredClone(cloned)).not.toThrow();
+
+    // Mutating cloned nested fields must NEVER alias back into original
+    cloned.waypoints[0]!.poiPoint!.alt = 999;
+    cloned.actionTriggers![0]!.action.fileSuffix = 'changed';
+    cloned.surfaceInspectParams!.samplePoints![0]!.position.alt = 888;
+    cloned.surfaceInspectParams!.samplePoints![0]!.normal.east = -1;
+    (cloned.metadata!.nested as { flags: string[] }).flags.push('c');
+
+    expect(reactiveMission.waypoints[0]!.poiPoint!.alt).toBe(12);
+    expect(reactiveMission.actionTriggers![0]!.action.fileSuffix).toBe('orig');
+    expect(reactiveMission.surfaceInspectParams!.samplePoints![0]!.position.alt).toBe(20);
+    expect(reactiveMission.surfaceInspectParams!.samplePoints![0]!.normal.east).toBe(1);
+    expect((reactiveMission.metadata!.nested as { flags: string[] }).flags).toEqual(['a', 'b']);
+
+    // canExportKmz must match compiler executeHeightMode (realTimeFollowSurface uses wp.alt, NOT groundAlt + alt)
+    const followMission = createCampusPresetMission('waypoint');
+    followMission.config.heightMode = 'realTimeFollowSurface';
+    followMission.waypoints = [
+      { id: 'f0', index: 0, lng: 113.94, lat: 22.53, alt: 50, groundAlt: 0, actions: [] },
+      { id: 'f1', index: 1, lng: 113.94, lat: 22.53, alt: 50, groundAlt: 20, actions: [] },
+    ];
+    loadMissionIntoEditor(followMission, false, false);
+    compiled.value = null;
+    expect(canExportKmz.value).toBe(false);
+
+    // applyAreaAltitudeM syncs targetGsdCm with altitudeM
+    loadMissionIntoEditor(createCampusPresetMission('mapping2d'), false, false);
+    applyAreaAltitudeM(25);
+    expect(mission.value.areaParams?.altitudeM).toBe(25);
+    expect(mission.value.areaParams?.targetGsdCm).toBeLessThan(1.5);
   });
 });

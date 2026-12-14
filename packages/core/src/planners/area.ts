@@ -2,11 +2,10 @@ import { computeAltitudeForGsd, computeCameraFootprintSize } from '../fov.js';
 import {
   bearingDeg,
   bufferPolygonEnu,
+  createEnuFrame,
   degToRad,
-  enuToWgs84,
   normalizeHeadingDeg,
   polygonCentroid,
-  wgs84ToEnu,
   type Point2D,
 } from '../geodesy.js';
 import type {
@@ -25,15 +24,6 @@ import {
   sanitizePositiveSpeed,
 } from './limits.js';
 import type { PlannerOutput } from './waypoint.js';
-
-function rotatePoint(p: Point2D, angleRad: number): Point2D {
-  const c = Math.cos(angleRad);
-  const s = Math.sin(angleRad);
-  return {
-    east: p.east * c - p.north * s,
-    north: p.east * s + p.north * c,
-  };
-}
 
 /**
  * Generates a boustrophedon (serpentine) sweep path across an ENU polygon
@@ -61,7 +51,12 @@ export function generatePolygonSweepEnu(
   const safePhotoStep = Math.max(2, Number.isFinite(photoSpacingM) ? photoSpacingM : 20);
 
   const theta = degToRad(Number.isFinite(flightAngleDeg) ? flightAngleDeg : 0);
-  const rotated = polygonEnu.map((p) => rotatePoint(p, theta));
+  const cosT = Math.cos(theta);
+  const sinT = Math.sin(theta);
+  const rotated = polygonEnu.map((p) => ({
+    east: p.east * cosT - p.north * sinT,
+    north: p.east * sinT + p.north * cosT,
+  }));
 
   let minX = Infinity;
   let maxX = -Infinity;
@@ -131,8 +126,10 @@ export function generatePolygonSweepEnu(
       const legPts: Point2D[] = [];
       if (continuousMode) {
         // Clean geometric leg endpoints for continuous multipleDistance / multipleTiming capture
-        legPts.push(rotatePoint({ east: x, north: yA }, -theta));
-        legPts.push(rotatePoint({ east: x, north: yB }, -theta));
+        legPts.push(
+          { east: x * cosT + yA * sinT, north: -x * sinT + yA * cosT },
+          { east: x * cosT + yB * sinT, north: -x * sinT + yB * cosT },
+        );
       } else {
         // Discrete hover-and-shoot stations spaced by photoSpacingM
         const legLen = Math.abs(yB - yA);
@@ -141,7 +138,10 @@ export function generatePolygonSweepEnu(
         for (let s = 0; s <= desiredSteps; s++) {
           const frac = s / desiredSteps;
           const y = yA + (yB - yA) * frac;
-          legPts.push(rotatePoint({ east: x, north: y }, -theta));
+          legPts.push({
+            east: x * cosT + y * sinT,
+            north: -x * sinT + y * cosT,
+          });
         }
       }
 
@@ -193,7 +193,8 @@ export function planAreaMission(
 
   const center = polygonCentroid(polygon);
   const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
-  const baseEnu = polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+  const frame = createEnuFrame(origin);
+  const baseEnu = polygon.map((p) => frame.toEnuXY(p.lng, p.lat));
   const marginM = Number.isFinite(params.marginM) ? params.marginM : 0;
   const bufferedEnu =
     Math.abs(marginM) > 1e-3 ? bufferPolygonEnu(baseEnu, marginM) : baseEnu;
@@ -292,6 +293,10 @@ export function planAreaMission(
   const waypoints: Waypoint[] = [];
   const segments: WaylineSegment[] = [];
   const allTriggers: SegmentActionTrigger[] = [];
+  const roundedAlt = Number(altitudeM.toFixed(2));
+  const turnMode = params.hoverAtWaypoints
+    ? 'toPointAndStopWithDiscontinuityCurvature'
+    : 'coordinateTurn';
   let anyTruncated = false;
 
   for (let pIdx = 0; pIdx < passes.length; pIdx++) {
@@ -320,34 +325,28 @@ export function planAreaMission(
 
     const segStartIdx = waypoints.length;
     const passTriggers: SegmentActionTrigger[] = [];
+    const useGlobalSpd = pass.speedMs === baseSpeed;
 
     for (let lIdx = 0; lIdx < legs.length; lIdx++) {
       const leg = legs[lIdx];
       const legStartIdx = waypoints.length;
+      const legGeos = leg.map((pt) => frame.toWgs84XY(pt.east, pt.north));
+      const legLabel = `${pass.label} L${lIdx + 1}`;
 
-      for (let ptIdx = 0; ptIdx < leg.length; ptIdx++) {
+      for (let ptIdx = 0; ptIdx < legGeos.length; ptIdx++) {
         if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
           anyTruncated = true;
           break;
         }
-        const pt = leg[ptIdx];
-        const geo = enuToWgs84({ east: pt.east, north: pt.north, up: 0 }, origin);
+        const geo = legGeos[ptIdx];
         const idx = waypoints.length;
 
-        const nextPt = leg[ptIdx + 1];
-        const prevPt = leg[ptIdx - 1];
+        const nextGeo = legGeos[ptIdx + 1];
+        const prevGeo = legGeos[ptIdx - 1];
         let legHeading = pass.angleDeg;
-        if (nextPt) {
-          const nextGeo = enuToWgs84(
-            { east: nextPt.east, north: nextPt.north, up: 0 },
-            origin,
-          );
+        if (nextGeo) {
           legHeading = bearingDeg(geo, nextGeo);
-        } else if (prevPt) {
-          const prevGeo = enuToWgs84(
-            { east: prevPt.east, north: prevPt.north, up: 0 },
-            origin,
-          );
+        } else if (prevGeo) {
           legHeading = bearingDeg(prevGeo, geo);
         }
 
@@ -373,19 +372,17 @@ export function planAreaMission(
           index: idx,
           lng: geo.lng,
           lat: geo.lat,
-          alt: Number(altitudeM.toFixed(2)),
+          alt: roundedAlt,
           speedMs: pass.speedMs,
-          useGlobalSpeed: pass.speedMs === baseSpeed,
+          useGlobalSpeed: useGlobalSpd,
           headingDeg: Number(normalizeHeadingDeg(legHeading).toFixed(2)),
           headingMode: 'followWayline',
           gimbalPitchDeg: pass.pitchDeg,
-          turnMode: params.hoverAtWaypoints
-            ? 'toPointAndStopWithDiscontinuityCurvature'
-            : 'coordinateTurn',
+          turnMode,
           useStraightLine: true,
           actions,
           passIndex: pIdx,
-          label: `${pass.label} L${lIdx + 1}`,
+          label: legLabel,
         });
       }
 
@@ -437,10 +434,7 @@ export function planAreaMission(
     const calStartIdx = waypoints.length;
     const calPts = [bufferedEnu[0], bufferedEnu[Math.floor(bufferedEnu.length / 2)]];
     for (let i = 0; i < calPts.length; i++) {
-      const geo = enuToWgs84(
-        { east: calPts[i].east, north: calPts[i].north, up: 0 },
-        origin,
-      );
+      const geo = frame.toWgs84XY(calPts[i].east, calPts[i].north);
       const headingToCenter = bearingDeg(geo, center);
       const idx = waypoints.length;
       const calActions: WaypointAction[] = [];

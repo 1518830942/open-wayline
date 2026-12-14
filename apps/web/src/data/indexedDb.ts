@@ -1,4 +1,5 @@
 import type { Mission, NoFlyZone } from '@open-wayline/core';
+import { cloneMissionFast, cloneNfzListFast } from '../utils/missionClone';
 
 const DB_NAME = 'openwayline_db';
 const DB_VERSION = 1;
@@ -64,10 +65,6 @@ function openDb(): Promise<IDBDatabase | null> {
   return dbPromise;
 }
 
-function clonePlain<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
-}
-
 export async function loadAllMissionsFromDb(): Promise<Mission[]> {
   const db = await openDb();
   if (!db) {
@@ -95,7 +92,7 @@ export async function loadAllMissionsFromDb(): Promise<Mission[]> {
 }
 
 export async function saveMissionToDb(mission: Mission): Promise<void> {
-  const plain = clonePlain(mission);
+  const plain = cloneMissionFast(mission);
   const db = await openDb();
   if (!db) {
     try {
@@ -187,7 +184,7 @@ export async function loadNfzsFromDb(): Promise<NoFlyZone[]> {
 }
 
 export async function saveNfzsToDb(nfzs: NoFlyZone[]): Promise<void> {
-  const plain = clonePlain(nfzs);
+  const plain = cloneNfzListFast(nfzs);
   const db = await openDb();
   if (!db) {
     try {

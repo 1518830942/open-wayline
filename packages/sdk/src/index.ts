@@ -49,6 +49,7 @@ export {
   isBridgeEvent,
   normalizeOrigin,
   isOriginAllowed,
+  asReceivedUint8Array,
   toUint8Array,
   toTransferableArrayBuffer,
   createRequestMessage,

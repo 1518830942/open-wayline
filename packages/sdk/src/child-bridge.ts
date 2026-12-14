@@ -17,6 +17,7 @@ import {
   type HostCommandPayloads,
   type HostCommandResults,
   type HostCommandType,
+  asReceivedUint8Array,
   createErrorResponse,
   createEventMessage,
   createSuccessResponse,
@@ -24,7 +25,6 @@ import {
   isOriginAllowed,
   normalizeOrigin,
   toTransferableArrayBuffer,
-  toUint8Array,
 } from './protocol.js';
 
 export type ChildCommandHandlers = {
@@ -86,15 +86,19 @@ function resolveAllowedOrigins(
   );
 }
 
-function resolveInitialParentOrigin(allowedOrigins: readonly string[], win: Window): string {
-  // If ?parentOrigin=... is present AND already permitted by allowedOrigins, target it first
+function resolveInitialParentOrigin(
+  allowedOrigins: readonly string[],
+  allowedOriginSet: ReadonlySet<string>,
+  win: Window,
+): string {
+  // If ?parentOrigin=... is present AND already permitted by allowedOriginSet, target it first
   if (win.location?.search) {
     const params = new URLSearchParams(win.location.search);
     const hint = params.get('parentOrigin');
     if (hint) {
       try {
         const normalizedHint = normalizeOrigin(hint);
-        if (isOriginAllowed(normalizedHint, allowedOrigins)) {
+        if (isOriginAllowed(normalizedHint, allowedOriginSet)) {
           return normalizedHint;
         }
       } catch {
@@ -112,7 +116,8 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
   }
 
   const allowedOrigins = resolveAllowedOrigins(options.allowedParentOrigins, win);
-  let activeParentOrigin = resolveInitialParentOrigin(allowedOrigins, win);
+  const allowedOriginSet: ReadonlySet<string> = new Set(allowedOrigins);
+  let activeParentOrigin = resolveInitialParentOrigin(allowedOrigins, allowedOriginSet, win);
   let destroyed = false;
 
   const postToParent = (message: BridgeMessage, transfer?: Transferable[]): void => {
@@ -128,7 +133,7 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
 
   const onMessage = async (event: MessageEvent): Promise<void> => {
     if (destroyed) return;
-    if (!isOriginAllowed(event.origin, allowedOrigins)) {
+    if (!isOriginAllowed(event.origin, allowedOriginSet)) {
       return;
     }
     if (event.source !== win.parent) {
@@ -175,7 +180,7 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
         const importPayload = request.payload as HostCommandPayloads['importKmz'];
         normalizedPayload = {
           ...importPayload,
-          kmzBytes: toUint8Array(importPayload.kmzBytes),
+          kmzBytes: asReceivedUint8Array(importPayload.kmzBytes),
         };
       }
 
@@ -184,12 +189,12 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
 
       if (request.command === 'exportKmz') {
         const exportResult = result as HostCommandResults['exportKmz'];
-        const bytes = toUint8Array(exportResult.kmzBytes);
-        const transferable = toTransferableArrayBuffer(bytes);
+        // Single isolated copy into transferable ArrayBuffer (never detaches editor's store buffer)
+        const transferable = toTransferableArrayBuffer(exportResult.kmzBytes);
         const response = createSuccessResponse(request.id, 'exportKmz', {
           ...exportResult,
           kmzBytes: new Uint8Array(transferable),
-          sizeBytes: bytes.byteLength,
+          sizeBytes: transferable.byteLength,
         });
         postToParent(response, [transferable]);
         return;

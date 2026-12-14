@@ -10,12 +10,14 @@ import type {
   ElevationGrid,
   GeoPoint3D,
   Mission,
+  NoFlyZone,
   ParseKmzResult,
   PlanMissionOptions,
   SafetyReport,
 } from '@open-wayline/core';
 
 export type WorkerMethod =
+  | 'setContext'
   | 'plan'
   | 'compileKmz'
   | 'parseKmz'
@@ -24,11 +26,33 @@ export type WorkerMethod =
   | 'computeFrustum'
   | 'parseGeoTiff';
 
+export interface WorkerContextPayload {
+  elevationGrid?: ElevationGrid | null;
+  noFlyZones?: NoFlyZone[];
+  revision?: number;
+}
+
 export interface WorkerRequestMap {
-  plan: { mission: Mission; options?: PlanMissionOptions };
-  compileKmz: { mission: Mission; options?: CompileKmzOptions };
+  setContext: WorkerContextPayload;
+  plan: {
+    mission: Mission;
+    options?: PlanMissionOptions;
+    useCachedContext?: boolean;
+    contextUpdate?: WorkerContextPayload;
+  };
+  compileKmz: {
+    mission: Mission;
+    options?: CompileKmzOptions;
+    useCachedContext?: boolean;
+    contextUpdate?: WorkerContextPayload;
+  };
   parseKmz: { kmzBuffer: ArrayBuffer };
-  validate: { mission: Mission; options?: PlanMissionOptions };
+  validate: {
+    mission: Mission;
+    options?: PlanMissionOptions;
+    useCachedContext?: boolean;
+    contextUpdate?: WorkerContextPayload;
+  };
   validateDjiCompliance: {
     kmzBuffer: ArrayBuffer;
     options?: DjiComplianceOptions;
@@ -44,6 +68,7 @@ export interface WorkerRequestMap {
 }
 
 export interface WorkerResultMap {
+  setContext: { cachedDem: boolean; cachedNfzCount: number; revision: number };
   plan: CompiledWayline;
   compileKmz: CompileKmzResult;
   parseKmz: ParseKmzResult;

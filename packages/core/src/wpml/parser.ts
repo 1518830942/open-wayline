@@ -1,16 +1,9 @@
-import { XMLParser, XMLValidator } from 'fast-xml-parser';
-import {
-  Unzip,
-  UnzipInflate,
-  UnzipPassThrough,
-  strFromU8,
-} from 'fflate';
 import { findDroneByWpmlEnum, getDroneProfile } from '../drones.js';
 import {
+  createEnuFrame,
   getEgm96UndulationM,
   isValidWgs84Coord,
   radToDeg,
-  wgs84ToEnu,
 } from '../geodesy.js';
 import { planMission } from '../planners/index.js';
 import { computeFlightStats } from '../stats.js';
@@ -36,6 +29,19 @@ import type {
   WaypointTurnMode,
 } from '../types.js';
 import { stripIllegalXml10Chars } from './compiler.js';
+import {
+  hasIllegalXml10Chars,
+  hasIllegalXml10Utf8Bytes,
+  parseWpmlBytes,
+  parseWpmlXml,
+  utf8Decoder,
+  utf8Encoder,
+  validateWpmlBytesWellFormed,
+  type ParsedWpmlActionGroup,
+  type ParsedWpmlFolder,
+  type ParsedWpmlRoot,
+} from './fastXml.js';
+import { fastSafeUnzipKmz } from './fastZip.js';
 
 /** Hard security limits against ZIP bombs and malformed archives (C-01) */
 export const MAX_KMZ_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MiB
@@ -43,53 +49,15 @@ export const MAX_KMZ_UNCOMPRESSED_BYTES = 32 * 1024 * 1024; // 32 MiB
 export const MAX_KMZ_ENTRIES = 256;
 export const MAX_KMZ_COMPRESSION_RATIO = 200;
 
-/** String-typed WPML/KML tags that must NEVER be coerced into JS numbers (e.g. "001" -> 1, C-08) */
-const STRING_ONLY_TAGS = new Set([
-  'name',
-  'value',
-  'wpml:author',
-  'wpml:fileSuffix',
-  'wpml:directoryName',
-  'wpml:actionUUID',
-  'wpml:orientedFilePath',
-  'wpml:orientedFileMD5',
-  'wpml:payloadLensIndex',
-  'wpml:targetDetectionTypes',
-  'wpml:takeOffRefPoint',
-  'wpml:waypointPoiPoint',
-  'coordinates',
-]);
-
-const xmlParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  parseTagValue: true,
-  trimValues: true,
-  tagValueProcessor: (tagName, tagValue) => {
-    if (STRING_ONLY_TAGS.has(tagName)) {
-      return undefined; // Preserve raw string untouched
-    }
-    return tagValue;
-  },
-  isArray: (tagName) =>
-    tagName === 'Folder' ||
-    tagName === 'Placemark' ||
-    tagName === 'Data' ||
-    tagName === 'wpml:actionGroup' ||
-    tagName === 'wpml:action',
-});
-
-function asArray<T>(val: T | T[] | undefined | null): T[] {
-  if (val === undefined || val === null) return [];
-  return Array.isArray(val) ? val : [val];
-}
-
-function num(val: unknown, fallback: number): number {
-  const n = Number(val);
+function num(val: string | number | undefined, fallback: number): number {
+  if (val === undefined) return fallback;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : fallback;
+  if (val.length === 0) return fallback;
+  const n = +val;
   return Number.isFinite(n) ? n : fallback;
 }
 
-function safeIsoFromUnixMs(raw: unknown, fallbackIso: string): string {
+function safeIsoFromUnixMs(raw: string | undefined, fallbackIso: string): string {
   const ms = Number(raw);
   if (!Number.isFinite(ms) || ms < -8.64e15 || ms > 8.64e15) {
     return fallbackIso;
@@ -98,17 +66,56 @@ function safeIsoFromUnixMs(raw: unknown, fallbackIso: string): string {
   return Number.isFinite(d.getTime()) ? d.toISOString() : fallbackIso;
 }
 
-function parseLatLngAltTriplet(raw: unknown): GeoPoint3D | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const parts = raw.split(',').map((s) => Number(s.trim()));
-  if (parts.length >= 2 && isValidWgs84Coord(parts[1], parts[0])) {
-    return {
-      lat: parts[0],
-      lng: parts[1],
-      alt: Number.isFinite(parts[2]) ? parts[2] : 0,
-    };
+function parseLatLngAltTriplet(raw: string | undefined): GeoPoint3D | undefined {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  const c1 = raw.indexOf(',');
+  if (c1 === -1) return undefined;
+  const c2 = raw.indexOf(',', c1 + 1);
+  const sLat = raw.slice(0, c1).trim();
+  const sLng = (c2 === -1 ? raw.slice(c1 + 1) : raw.slice(c1 + 1, c2)).trim();
+  if (!sLat || !sLng) return undefined;
+  const lat = +sLat;
+  const lng = +sLng;
+  if (!isValidWgs84Coord(lng, lat)) return undefined;
+  let alt = 0;
+  if (c2 !== -1) {
+    const c3 = raw.indexOf(',', c2 + 1);
+    const sAlt = (c3 === -1 ? raw.slice(c2 + 1) : raw.slice(c2 + 1, c3)).trim();
+    if (sAlt) {
+      const parsedAlt = +sAlt;
+      if (Number.isFinite(parsedAlt)) alt = parsedAlt;
+    }
   }
-  return undefined;
+  return { lat, lng, alt };
+}
+
+let scratchCoordLng = 0;
+let scratchCoordLat = 0;
+
+function parseFirstKmlCoordScratch(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const rawLen = raw.length;
+  let start = 0;
+  while (start < rawLen && raw.charCodeAt(start) <= 32) start++;
+  if (start >= rawLen) return false;
+  let tokenEnd = rawLen;
+  for (let i = start; i < rawLen; i++) {
+    if (raw.charCodeAt(i) <= 32) {
+      tokenEnd = i;
+      break;
+    }
+  }
+  const c1 = raw.indexOf(',', start);
+  if (c1 === -1 || c1 >= tokenEnd) return false;
+  const c2 = raw.indexOf(',', c1 + 1);
+  const latEnd = c2 !== -1 && c2 < tokenEnd ? c2 : tokenEnd;
+  if (c1 === start || latEnd === c1 + 1) return false;
+  const lng = +raw.slice(start, c1);
+  const lat = +raw.slice(c1 + 1, latEnd);
+  if (!isValidWgs84Coord(lng, lat)) return false;
+  scratchCoordLng = lng;
+  scratchCoordLat = lat;
+  return true;
 }
 
 /**
@@ -117,16 +124,20 @@ function parseLatLngAltTriplet(raw: unknown): GeoPoint3D | undefined {
  * preserving closed LineString routes (C-08).
  */
 function parseKmlCoordinatesList(
-  raw: unknown,
+  raw: string | undefined,
   isClosedRing = false,
 ): GeoPoint2D[] {
-  if (typeof raw !== 'string') return [];
+  if (typeof raw !== 'string' || raw.length === 0) return [];
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
   const pts: GeoPoint2D[] = [];
   for (const token of tokens) {
-    const parts = token.split(',').map((s) => Number(s.trim()));
-    if (parts.length >= 2 && isValidWgs84Coord(parts[0], parts[1])) {
-      pts.push({ lng: parts[0], lat: parts[1] });
+    const c1 = token.indexOf(',');
+    if (c1 === -1) continue;
+    const c2 = token.indexOf(',', c1 + 1);
+    const lng = +token.slice(0, c1).trim();
+    const lat = +(c2 === -1 ? token.slice(c1 + 1) : token.slice(c1 + 1, c2)).trim();
+    if (isValidWgs84Coord(lng, lat)) {
+      pts.push({ lng, lat });
     }
   }
   if (
@@ -141,77 +152,70 @@ function parseKmlCoordinatesList(
 }
 
 function parseSingleActionGroup(
-  grp: Record<string, unknown>,
+  grp: ParsedWpmlActionGroup,
   offset: number,
 ): WaypointAction[] {
   const actions: WaypointAction[] = [];
-  for (const act of asArray<Record<string, unknown>>(
-    grp['wpml:action'] as Record<string, unknown>[],
-  )) {
-    const func = String(act['wpml:actionActuatorFunc'] ?? '') as WaypointActionType;
-    const param = (act['wpml:actionActuatorFuncParam'] ?? {}) as Record<
-      string,
-      unknown
-    >;
+  const rawActions = grp.actions;
+  for (let i = 0; i < rawActions.length; i++) {
+    const act = rawActions[i];
+    const func = (act.func ?? '') as WaypointActionType;
     if (!func) continue;
 
     const parsed: WaypointAction = {
-      id: String(param['wpml:actionUUID'] ?? `parsed_act_${offset + actions.length}`),
+      id: act.actionUUID ?? `parsed_act_${offset + actions.length}`,
       type: func,
     };
 
     const pitchEnabled =
-      param['wpml:gimbalPitchRotateEnable'] === undefined ||
-      num(param['wpml:gimbalPitchRotateEnable'], 1) !== 0;
+      act.gimbalPitchRotateEnable === undefined ||
+      num(act.gimbalPitchRotateEnable, 1) !== 0;
     const yawEnabled =
-      param['wpml:gimbalYawRotateEnable'] === undefined ||
-      num(param['wpml:gimbalYawRotateEnable'], 1) !== 0;
+      act.gimbalYawRotateEnable === undefined ||
+      num(act.gimbalYawRotateEnable, 1) !== 0;
     const rollEnabled =
-      param['wpml:gimbalRollRotateEnable'] === undefined ||
-      num(param['wpml:gimbalRollRotateEnable'], 1) !== 0;
+      act.gimbalRollRotateEnable === undefined ||
+      num(act.gimbalRollRotateEnable, 1) !== 0;
 
-    if (param['wpml:gimbalPitchRotateAngle'] !== undefined && pitchEnabled) {
-      parsed.gimbalPitchDeg = num(param['wpml:gimbalPitchRotateAngle'], 0);
+    if (act.gimbalPitchRotateAngle !== undefined && pitchEnabled) {
+      parsed.gimbalPitchDeg = num(act.gimbalPitchRotateAngle, 0);
     }
-    if (param['wpml:gimbalYawRotateAngle'] !== undefined && yawEnabled) {
-      parsed.gimbalYawDeg = num(param['wpml:gimbalYawRotateAngle'], 0);
+    if (act.gimbalYawRotateAngle !== undefined && yawEnabled) {
+      parsed.gimbalYawDeg = num(act.gimbalYawRotateAngle, 0);
     }
-    if (param['wpml:gimbalRollRotateAngle'] !== undefined && rollEnabled) {
-      parsed.gimbalRollDeg = num(param['wpml:gimbalRollRotateAngle'], 0);
+    if (act.gimbalRollRotateAngle !== undefined && rollEnabled) {
+      parsed.gimbalRollDeg = num(act.gimbalRollRotateAngle, 0);
     }
-    if (param['wpml:aircraftHeading'] !== undefined) {
-      parsed.aircraftHeadingDeg = num(param['wpml:aircraftHeading'], 0);
+    if (act.aircraftHeading !== undefined) {
+      parsed.aircraftHeadingDeg = num(act.aircraftHeading, 0);
     }
-    if (param['wpml:focalLength'] !== undefined) {
-      parsed.focalLengthMm = num(param['wpml:focalLength'], 0);
+    if (act.focalLength !== undefined) {
+      parsed.focalLengthMm = num(act.focalLength, 0);
     }
-    if (param['wpml:isUseFocalFactor'] !== undefined) {
-      parsed.useFocalFactor = num(param['wpml:isUseFocalFactor'], 0) === 1;
+    if (act.isUseFocalFactor !== undefined) {
+      parsed.useFocalFactor = num(act.isUseFocalFactor, 0) === 1;
       if (parsed.useFocalFactor && parsed.focalLengthMm !== undefined) {
         parsed.zoomRatio = parsed.focalLengthMm;
       }
     }
-    if (param['wpml:hoverTime'] !== undefined) {
-      parsed.hoverTimeSec = num(param['wpml:hoverTime'], 2);
+    if (act.hoverTime !== undefined) {
+      parsed.hoverTimeSec = num(act.hoverTime, 2);
     }
-    if (param['wpml:fileSuffix'] !== undefined) {
-      parsed.fileSuffix = String(param['wpml:fileSuffix']);
+    if (act.fileSuffix !== undefined) {
+      parsed.fileSuffix = act.fileSuffix;
     }
-    if (param['wpml:directoryName'] !== undefined) {
-      parsed.directoryName = String(param['wpml:directoryName']);
+    if (act.directoryName !== undefined) {
+      parsed.directoryName = act.directoryName;
     }
-    if (param['wpml:payloadLensIndex'] !== undefined) {
-      parsed.payloadLensIndex = String(param['wpml:payloadLensIndex']);
+    if (act.payloadLensIndex !== undefined) {
+      parsed.payloadLensIndex = act.payloadLensIndex;
     }
-    if (param['wpml:panoShotSubMode'] !== undefined) {
-      parsed.panoMode = String(
-        param['wpml:panoShotSubMode'],
-      ) as WaypointAction['panoMode'];
+    if (act.panoShotSubMode !== undefined) {
+      parsed.panoMode = act.panoShotSubMode as WaypointAction['panoMode'];
     }
-    if (param['wpml:orientedPhotoMode'] !== undefined) {
-      parsed.orientedPhotoMode = String(
-        param['wpml:orientedPhotoMode'],
-      ) as WaypointAction['orientedPhotoMode'];
+    if (act.orientedPhotoMode !== undefined) {
+      parsed.orientedPhotoMode =
+        act.orientedPhotoMode as WaypointAction['orientedPhotoMode'];
     }
 
     actions.push(parsed);
@@ -220,17 +224,18 @@ function parseSingleActionGroup(
 }
 
 function parseActionGroups(
-  rawGroups: unknown,
+  rawGroups: ParsedWpmlActionGroup[],
   folderStartIdx: number,
   passIndex: number,
 ): { actions: WaypointAction[]; triggers: SegmentActionTrigger[] } {
+  if (rawGroups.length === 0) {
+    return { actions: [], triggers: [] };
+  }
   const actions: WaypointAction[] = [];
   const triggers: SegmentActionTrigger[] = [];
-  for (const grp of asArray<Record<string, unknown>>(
-    rawGroups as Record<string, unknown>[],
-  )) {
-    const trigger = (grp['wpml:actionTrigger'] ?? {}) as Record<string, unknown>;
-    const triggerType = String(trigger['wpml:actionTriggerType'] ?? '');
+  for (let i = 0; i < rawGroups.length; i++) {
+    const grp = rawGroups[i];
+    const triggerType = grp.actionTriggerType ?? '';
     const parsed = parseSingleActionGroup(grp, actions.length);
 
     if (
@@ -238,22 +243,28 @@ function parseActionGroups(
       parsed.length > 0
     ) {
       triggers.push({
-        startIndex: folderStartIdx + Math.max(0, Math.floor(num(grp['wpml:actionGroupStartIndex'], 0))),
-        endIndex: folderStartIdx + Math.max(0, Math.floor(num(grp['wpml:actionGroupEndIndex'], 0))),
+        startIndex:
+          folderStartIdx +
+          Math.max(0, Math.floor(num(grp.actionGroupStartIndex, 0))),
+        endIndex:
+          folderStartIdx +
+          Math.max(0, Math.floor(num(grp.actionGroupEndIndex, 0))),
         triggerType,
-        triggerParam: Math.max(0.1, num(trigger['wpml:actionTriggerParam'], 10)),
+        triggerParam: Math.max(0.1, num(grp.actionTriggerParam, 10)),
         action: parsed[0],
         passIndex,
       });
     } else {
-      actions.push(...parsed);
+      for (let a = 0; a < parsed.length; a++) {
+        actions.push(parsed[a]);
+      }
     }
   }
   return { actions, triggers };
 }
 
 function parseWaypointsFromFolders(
-  folders: Array<Record<string, unknown>>,
+  folders: ParsedWpmlFolder[],
   defaultSpeed: number,
   defaultTurnMode: WaypointTurnMode,
 ): { waypoints: Waypoint[]; actionTriggers: SegmentActionTrigger[] } {
@@ -263,88 +274,74 @@ function parseWaypointsFromFolders(
   for (let fIdx = 0; fIdx < folders.length; fIdx++) {
     const folder = folders[fIdx];
     const folderTurnMode =
-      (folder['wpml:globalWaypointTurnMode'] as WaypointTurnMode) ??
+      (folder.globalWaypointTurnMode as WaypointTurnMode | undefined) ??
       defaultTurnMode;
-    const placemarks = asArray<Record<string, unknown>>(
-      folder['Placemark'] as Record<string, unknown>[],
-    );
+    const placemarks = folder.placemarks;
     const folderStartIdx = waypoints.length;
 
-    for (const pm of placemarks) {
-      const pointObj = pm['Point'] as Record<string, unknown> | undefined;
-      if (!pointObj || !pointObj['coordinates']) continue;
-      const coords = parseKmlCoordinatesList(String(pointObj['coordinates']), false);
-      if (coords.length === 0) continue;
-
-      const headingParam = (pm['wpml:waypointHeadingParam'] ?? {}) as Record<
-        string,
-        unknown
-      >;
-      const turnParam = (pm['wpml:waypointTurnParam'] ?? {}) as Record<
-        string,
-        unknown
-      >;
-      const gimbalParam = (pm['wpml:waypointGimbalHeadingParam'] ?? {}) as Record<
-        string,
-        unknown
-      >;
+    for (let pIdx = 0; pIdx < placemarks.length; pIdx++) {
+      const pm = placemarks[pIdx];
+      if (!parseFirstKmlCoordScratch(pm.pointCoordinates)) continue;
+      const ptLng = scratchCoordLng;
+      const ptLat = scratchCoordLat;
 
       const alt =
-        pm['wpml:height'] !== undefined
-          ? num(pm['wpml:height'], 50)
-          : num(pm['wpml:executeHeight'], 50);
+        pm.height !== undefined
+          ? num(pm.height, 50)
+          : num(pm.executeHeight, 50);
 
       const gimbalPitch =
-        pm['wpml:gimbalPitchAngle'] !== undefined
-          ? num(pm['wpml:gimbalPitchAngle'], -45)
-          : gimbalParam['wpml:waypointGimbalPitchAngle'] !== undefined
-            ? num(gimbalParam['wpml:waypointGimbalPitchAngle'], -45)
+        pm.gimbalPitchAngleDirect !== undefined
+          ? num(pm.gimbalPitchAngleDirect, -45)
+          : pm.gimbalPitchAngle !== undefined
+            ? num(pm.gimbalPitchAngle, -45)
             : undefined;
 
       const gimbalYaw =
-        gimbalParam['wpml:waypointGimbalYawAngle'] !== undefined
-          ? num(gimbalParam['wpml:waypointGimbalYawAngle'], 0)
+        pm.gimbalYawAngle !== undefined
+          ? num(pm.gimbalYawAngle, 0)
           : undefined;
 
-      const poiPoint = parseLatLngAltTriplet(headingParam['wpml:waypointPoiPoint']);
-      const rawHeadingMode = String(
-        headingParam['wpml:waypointHeadingMode'] ?? 'followWayline',
-      );
+      const poiPoint = parseLatLngAltTriplet(pm.poiPoint);
+      const rawHeadingMode = pm.headingMode || 'followWayline';
       const headingMode: WaypointHeadingMode =
         rawHeadingMode === 'towardsPOI'
           ? 'towardPOI'
           : (rawHeadingMode as WaypointHeadingMode);
 
-      const pmGroups = parseActionGroups(pm['wpml:actionGroup'], folderStartIdx, fIdx);
-      actionTriggers.push(...pmGroups.triggers);
+      const pmGroups = parseActionGroups(pm.actionGroups, folderStartIdx, fIdx);
+      for (let t = 0; t < pmGroups.triggers.length; t++) {
+        actionTriggers.push(pmGroups.triggers[t]);
+      }
 
       const idx = waypoints.length;
       waypoints.push({
         id: `wp_imported_${idx}`,
         index: idx,
-        lng: coords[0].lng,
-        lat: coords[0].lat,
+        lng: ptLng,
+        lat: ptLat,
         alt,
         ellipsoidAlt:
-          pm['wpml:ellipsoidHeight'] !== undefined
-            ? num(pm['wpml:ellipsoidHeight'], alt)
+          pm.ellipsoidHeight !== undefined
+            ? num(pm.ellipsoidHeight, alt)
             : undefined,
-        speedMs: num(pm['wpml:waypointSpeed'], defaultSpeed),
-        useGlobalSpeed: pm['wpml:useGlobalSpeed'] === 1,
+        speedMs: num(pm.waypointSpeed, defaultSpeed),
+        useGlobalSpeed:
+          pm.useGlobalSpeed !== undefined && num(pm.useGlobalSpeed, 0) === 1,
         headingDeg:
-          headingParam['wpml:waypointHeadingAngle'] !== undefined
-            ? num(headingParam['wpml:waypointHeadingAngle'], 0)
+          pm.headingAngle !== undefined
+            ? num(pm.headingAngle, 0)
             : undefined,
         headingMode,
         poiPoint,
         turnMode:
-          (turnParam['wpml:waypointTurnMode'] as WaypointTurnMode) ??
-          folderTurnMode,
+          (pm.turnMode as WaypointTurnMode | undefined) ?? folderTurnMode,
         turnDampingDistM:
-          turnParam['wpml:waypointTurnDampingDist'] !== undefined
-            ? num(turnParam['wpml:waypointTurnDampingDist'], 0)
+          pm.turnDampingDist !== undefined
+            ? num(pm.turnDampingDist, 0)
             : undefined,
-        useStraightLine: pm['wpml:useStraightLine'] !== 0,
+        useStraightLine:
+          pm.useStraightLine === undefined || num(pm.useStraightLine, 1) !== 0,
         gimbalPitchDeg: gimbalPitch,
         gimbalYawDeg: gimbalYaw,
         actions: pmGroups.actions,
@@ -354,15 +351,13 @@ function parseWaypointsFromFolders(
 
     // Also attach Folder-level `<wpml:actionGroup>` definitions (both discrete and continuous triggers)
     const folderCount = waypoints.length - folderStartIdx;
-    if (folderCount > 0 && folder['wpml:actionGroup']) {
-      for (const grp of asArray<Record<string, unknown>>(
-        folder['wpml:actionGroup'] as Record<string, unknown>[],
-      )) {
-        const trigger = (grp['wpml:actionTrigger'] ?? {}) as Record<string, unknown>;
-        const triggerType = String(trigger['wpml:actionTriggerType'] ?? '');
+    if (folderCount > 0 && folder.folderActionGroups.length > 0) {
+      for (const grp of folder.folderActionGroups) {
+        const triggerType = grp.actionTriggerType ?? '';
         const parsedActs = parseSingleActionGroup(grp, 0);
         if (
-          (triggerType === 'multipleDistance' || triggerType === 'multipleTiming') &&
+          (triggerType === 'multipleDistance' ||
+            triggerType === 'multipleTiming') &&
           parsedActs.length > 0
         ) {
           actionTriggers.push({
@@ -370,16 +365,22 @@ function parseWaypointsFromFolders(
               folderStartIdx +
               Math.max(
                 0,
-                Math.min(folderCount - 1, Math.floor(num(grp['wpml:actionGroupStartIndex'], 0))),
+                Math.min(
+                  folderCount - 1,
+                  Math.floor(num(grp.actionGroupStartIndex, 0)),
+                ),
               ),
             endIndex:
               folderStartIdx +
               Math.max(
                 0,
-                Math.min(folderCount - 1, Math.floor(num(grp['wpml:actionGroupEndIndex'], 0))),
+                Math.min(
+                  folderCount - 1,
+                  Math.floor(num(grp.actionGroupEndIndex, 0)),
+                ),
               ),
             triggerType,
-            triggerParam: Math.max(0.1, num(trigger['wpml:actionTriggerParam'], 10)),
+            triggerParam: Math.max(0.1, num(grp.actionTriggerParam, 10)),
             action: parsedActs[0],
             passIndex: fIdx,
           });
@@ -387,7 +388,10 @@ function parseWaypointsFromFolders(
         }
         const startLocal = Math.max(
           0,
-          Math.min(folderCount - 1, Math.floor(num(grp['wpml:actionGroupStartIndex'], 0))),
+          Math.min(
+            folderCount - 1,
+            Math.floor(num(grp.actionGroupStartIndex, 0)),
+          ),
         );
         const targetWp = waypoints[folderStartIdx + startLocal];
         if (targetWp) {
@@ -429,103 +433,12 @@ function validateSafeArchiveEntryPath(rawName: string): string {
  * - cumulative uncompressed bytes & extreme zip-bomb expansion ratio (C-01)
  */
 export function safeUnzipKmz(bytes: Uint8Array): Record<string, Uint8Array> {
-  if (bytes.byteLength === 0) {
-    throw new Error('Failed to unzip KMZ archive: empty buffer');
-  }
-  if (bytes.byteLength > MAX_KMZ_COMPRESSED_BYTES) {
-    throw new Error(
-      `KMZ archive exceeds maximum compressed size (${MAX_KMZ_COMPRESSED_BYTES} bytes).`,
-    );
-  }
-
-  const entries: Record<string, Uint8Array> = {};
-  let entryCount = 0;
-  let totalUncompressedBytes = 0;
-
-  const unzip = new Unzip();
-  unzip.register(UnzipInflate);
-  unzip.register(UnzipPassThrough);
-
-  unzip.onfile = (file) => {
-    entryCount += 1;
-    if (entryCount > MAX_KMZ_ENTRIES) {
-      throw new Error(
-        `KMZ archive rejected: exceeds maximum entry count (${MAX_KMZ_ENTRIES}).`,
-      );
-    }
-
-    const safeName = validateSafeArchiveEntryPath(file.name);
-    if (safeName.endsWith('/')) {
-      return; // Directory entry
-    }
-
-    if (
-      typeof file.originalSize === 'number' &&
-      file.originalSize > MAX_KMZ_UNCOMPRESSED_BYTES
-    ) {
-      throw new Error(
-        `KMZ archive rejected: entry "${safeName}" exceeds uncompressed limit (${MAX_KMZ_UNCOMPRESSED_BYTES} bytes).`,
-      );
-    }
-
-    const chunks: Uint8Array[] = [];
-    let fileBytes = 0;
-
-    file.ondata = (err, chunk, final) => {
-      if (err) {
-        throw new Error(`Failed to decompress KMZ entry "${safeName}": ${err.message}`);
-      }
-      fileBytes += chunk.byteLength;
-      totalUncompressedBytes += chunk.byteLength;
-
-      if (totalUncompressedBytes > MAX_KMZ_UNCOMPRESSED_BYTES) {
-        throw new Error(
-          `KMZ archive rejected: uncompressed size exceeds limit (${MAX_KMZ_UNCOMPRESSED_BYTES} bytes).`,
-        );
-      }
-      if (
-        totalUncompressedBytes > 1024 * 1024 &&
-        totalUncompressedBytes / Math.max(1, bytes.byteLength) >
-          MAX_KMZ_COMPRESSION_RATIO
-      ) {
-        throw new Error(
-          `KMZ archive rejected: suspicious compression ratio (possible ZIP bomb).`,
-        );
-      }
-
-      if (chunk.byteLength > 0) {
-        chunks.push(chunk);
-      }
-      if (final) {
-        const merged = new Uint8Array(fileBytes);
-        let offset = 0;
-        for (const c of chunks) {
-          merged.set(c, offset);
-          offset += c.byteLength;
-        }
-        entries[safeName] = merged;
-      }
-    };
-
-    file.start();
-  };
-
-  try {
-    unzip.push(bytes, true);
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.message.startsWith('KMZ archive rejected:') ||
-        err.message.startsWith('Invalid KMZ archive:'))
-    ) {
-      throw err;
-    }
-    throw new Error(
-      `Failed to unzip KMZ archive: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-
-  return entries;
+  return fastSafeUnzipKmz(bytes, validateSafeArchiveEntryPath, {
+    maxCompressedBytes: MAX_KMZ_COMPRESSED_BYTES,
+    maxUncompressedBytes: MAX_KMZ_UNCOMPRESSED_BYTES,
+    maxEntries: MAX_KMZ_ENTRIES,
+    maxCompressionRatio: MAX_KMZ_COMPRESSION_RATIO,
+  });
 }
 
 function findStrictWpmlEntry(
@@ -544,15 +457,41 @@ function findStrictWpmlEntry(
   return undefined;
 }
 
-function parseValidatedXml(xml: string, label: string): Record<string, unknown> {
-  const cleanedXml = stripIllegalXml10Chars(xml);
-  const validation = XMLValidator.validate(cleanedXml);
-  if (validation !== true) {
-    throw new Error(
-      `Malformed XML in ${label}: ${validation.err.msg} (line ${validation.err.line})`,
-    );
+function sanitizeUtf8BytesForXml10(
+  rawBytes: Uint8Array,
+  decodedXml: string,
+): Uint8Array {
+  if (!hasIllegalXml10Chars(decodedXml)) {
+    return rawBytes;
   }
-  return xmlParser.parse(cleanedXml) as Record<string, unknown>;
+  return utf8Encoder.encode(stripIllegalXml10Chars(decodedXml));
+}
+
+function parseValidatedWpmlBytes(
+  rawBytes: Uint8Array,
+  decodedXml: string,
+  label: string,
+  skipPlacemarks = false,
+): ParsedWpmlRoot {
+  const cleanBytes = sanitizeUtf8BytesForXml10(rawBytes, decodedXml);
+  const parsed = parseWpmlBytes(
+    cleanBytes,
+    skipPlacemarks ? { skipPlacemarks: true } : undefined,
+  );
+  if (!parsed.ok) {
+    throw new Error(`Malformed XML in ${label}: ${parsed.error}`);
+  }
+  if (!parsed.doc && decodedXml) {
+    const fallback = parseWpmlXml(
+      stripIllegalXml10Chars(decodedXml),
+      skipPlacemarks ? { skipPlacemarks: true } : undefined,
+    );
+    if (!fallback.ok) {
+      throw new Error(`Malformed XML in ${label}: ${fallback.error}`);
+    }
+    return fallback.doc;
+  }
+  return parsed.doc;
 }
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -638,32 +577,58 @@ function isFiniteNum(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val);
 }
 
-function sanitizeJsonTree(value: unknown, depth = 0): unknown {
+const HAS_OWN = Object.prototype.hasOwnProperty;
+const SUSPECT_PROTO_KEY_RE = /__proto__|constructor|prototype|\\u/i;
+
+function sanitizeJsonTreeInPlace(
+  value: unknown,
+  needStripChars: boolean,
+  checkProtoKeys: boolean,
+  depth = 0,
+): unknown {
   if (depth > 32) {
     throw new Error('ExtendedData JSON exceeds maximum nesting depth.');
   }
   if (typeof value === 'string') {
-    return stripIllegalXml10Chars(value);
+    return needStripChars ? stripIllegalXml10Chars(value) : value;
   }
   if (value === null || typeof value !== 'object') {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeJsonTree(item, depth + 1));
-  }
-  const clean: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (FORBIDDEN_PROTO_KEYS.has(k)) {
-      throw new Error(`Forbidden prototype key "${k}" in ExtendedData JSON.`);
+    for (let i = 0; i < value.length; i++) {
+      const el = value[i];
+      if (typeof el === 'string') {
+        if (needStripChars) value[i] = stripIllegalXml10Chars(el);
+      } else if (el !== null && typeof el === 'object') {
+        sanitizeJsonTreeInPlace(el, needStripChars, checkProtoKeys, depth + 1);
+      }
     }
-    Object.defineProperty(clean, k, {
-      value: sanitizeJsonTree(v, depth + 1),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    return value;
   }
-  return clean;
+  const obj = value as Record<string, unknown>;
+  if (
+    checkProtoKeys &&
+    (HAS_OWN.call(obj, '__proto__') ||
+      HAS_OWN.call(obj, 'constructor') ||
+      HAS_OWN.call(obj, 'prototype'))
+  ) {
+    const badKey = HAS_OWN.call(obj, '__proto__')
+      ? '__proto__'
+      : HAS_OWN.call(obj, 'constructor')
+        ? 'constructor'
+        : 'prototype';
+    throw new Error(`Forbidden prototype key "${badKey}" in ExtendedData JSON.`);
+  }
+  for (const k in obj) {
+    const v = obj[k];
+    if (typeof v === 'string') {
+      if (needStripChars) obj[k] = stripIllegalXml10Chars(v);
+    } else if (v !== null && typeof v === 'object') {
+      sanitizeJsonTreeInPlace(v, needStripChars, checkProtoKeys, depth + 1);
+    }
+  }
+  return obj;
 }
 
 function checkEnumOrDefault<T extends string>(
@@ -700,7 +665,13 @@ function assertGeo2DArray(val: unknown, field: string): void {
  * numeric, and enum invariants on `<ExtendedData>` `openwayline:mission` JSON (R4-C01).
  */
 function parseAndValidateExtendedMission(rawJson: string): Mission {
-  const parsed = sanitizeJsonTree(JSON.parse(rawJson));
+  const needStripChars = hasIllegalXml10Chars(rawJson);
+  const checkProtoKeys = SUSPECT_PROTO_KEY_RE.test(rawJson);
+  const parsed = sanitizeJsonTreeInPlace(
+    JSON.parse(rawJson),
+    needStripChars,
+    checkProtoKeys,
+  );
   if (!isPlainObject(parsed)) {
     throw new Error('ExtendedData mission root must be an object.');
   }
@@ -1112,6 +1083,12 @@ function parseAndValidateExtendedMission(rawJson: string): Mission {
   return parsed as unknown as Mission;
 }
 
+const EMPTY_PARSED_FOLDER: ParsedWpmlFolder = {
+  hasExtendedData: false,
+  placemarks: [],
+  folderActionGroups: [],
+};
+
 /**
  * Parses a WPML 1.0.6 `.kmz` archive back into a canonical OpenWayline `Mission`.
  * Restores OpenWayline missions losslessly via KML `<ExtendedData>`, and cleanly
@@ -1119,38 +1096,41 @@ function parseAndValidateExtendedMission(rawJson: string): Mission {
  */
 function inferFacadeParamsFromWaypoints(
   baseline: GeoPoint2D[],
-  primaryFolder: Record<string, unknown>,
-  overlap: Record<string, unknown>,
+  primaryFolder: ParsedWpmlFolder,
   waylineWaypoints: Waypoint[],
   importedTriggers: SegmentActionTrigger[],
 ): FacadeParams {
-  const hasStandoffTag = primaryFolder['wpml:standoffDistance'] !== undefined;
-  const hasBottomTag = primaryFolder['wpml:bottomHeight'] !== undefined;
-  const hasTopTag = primaryFolder['wpml:topHeight'] !== undefined;
-  const hasIncTag = primaryFolder['wpml:inclinationAngle'] !== undefined;
+  const hasStandoffTag = primaryFolder.standoffDistance !== undefined;
+  const hasBottomTag = primaryFolder.bottomHeight !== undefined;
+  const hasTopTag = primaryFolder.topHeight !== undefined;
+  const hasIncTag = primaryFolder.inclinationAngle !== undefined;
 
-  let standoffDistanceM = num(primaryFolder['wpml:standoffDistance'], 15);
+  let standoffDistanceM = num(primaryFolder.standoffDistance, 15);
   let side: 'left' | 'right' = 'right';
-  let bottomHeightM = num(primaryFolder['wpml:bottomHeight'], 10);
-  let topHeightM = num(primaryFolder['wpml:topHeight'], 50);
-  let inclinationDeg = num(primaryFolder['wpml:inclinationAngle'], 0);
+  let bottomHeightM = num(primaryFolder.bottomHeight, 10);
+  let topHeightM = num(primaryFolder.topHeight, 50);
+  let inclinationDeg = num(primaryFolder.inclinationAngle, 0);
   let scanPattern: 'horizontal' | 'vertical' = 'horizontal';
   let gimbalPitchDeg = 0;
   let extendEndsM: number | undefined;
   let hoverAtWaypoints: boolean | undefined;
 
   if (waylineWaypoints.length > 0 && baseline.length >= 2) {
-    const alts = waylineWaypoints
-      .map((w) => w.alt)
-      .filter((a) => Number.isFinite(a));
-    if (alts.length > 0) {
+    let minAlt = Infinity;
+    let maxAlt = -Infinity;
+    for (let i = 0; i < waylineWaypoints.length; i++) {
+      const a = waylineWaypoints[i].alt;
+      if (Number.isFinite(a)) {
+        if (a < minAlt) minAlt = a;
+        if (a > maxAlt) maxAlt = a;
+      }
+    }
+    if (Number.isFinite(minAlt) && Number.isFinite(maxAlt)) {
       if (!hasBottomTag) {
-        bottomHeightM = Number(Math.min(...alts).toFixed(2));
+        bottomHeightM = Number(minAlt.toFixed(2));
       }
       if (!hasTopTag) {
-        topHeightM = Number(
-          Math.max(bottomHeightM + 2, Math.max(...alts)).toFixed(2),
-        );
+        topHeightM = Number(Math.max(bottomHeightM + 2, maxAlt).toFixed(2));
       }
     }
 
@@ -1159,7 +1139,8 @@ function inferFacadeParamsFromWaypoints(
       lat: baseline[0].lat,
       alt: 0,
     };
-    const enuBase = baseline.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+    const frame = createEnuFrame(origin);
+    const enuBase = baseline.map((p) => frame.toEnuXY(p.lng, p.lat));
 
     let validSegIdx = -1;
     let pA = enuBase[0];
@@ -1192,7 +1173,7 @@ function inferFacadeParamsFromWaypoints(
         faceCandidates.length > 0 ? faceCandidates : waylineWaypoints;
       const enuFace = faceWps.map((w) => ({
         w,
-        e: wgs84ToEnu({ lng: w.lng, lat: w.lat, alt: 0 }, origin),
+        e: frame.toEnuXY(w.lng, w.lat),
       }));
 
       const avgRight =
@@ -1254,7 +1235,10 @@ function inferFacadeParamsFromWaypoints(
         standoffDistanceM = Number(Math.max(3, dBottom * cosInc).toFixed(2));
       }
 
-      const minU = Math.min(...projected.map((p) => p.u));
+      let minU = Infinity;
+      for (let i = 0; i < projected.length; i++) {
+        if (projected[i].u < minU) minU = projected[i].u;
+      }
       if (minU < -0.1) {
         extendEndsM = Number((-minU).toFixed(2));
       }
@@ -1289,8 +1273,8 @@ function inferFacadeParamsFromWaypoints(
     bottomHeightM,
     topHeightM,
     inclinationDeg,
-    frontOverlapPct: num(overlap['wpml:orthoCameraOverlapH'], 75),
-    sideOverlapPct: num(overlap['wpml:orthoCameraOverlapW'], 70),
+    frontOverlapPct: num(primaryFolder.orthoCameraOverlapH, 75),
+    sideOverlapPct: num(primaryFolder.orthoCameraOverlapW, 70),
     scanPattern,
     gimbalPitchDeg,
     ...(extendEndsM !== undefined ? { extendEndsM } : {}),
@@ -1299,24 +1283,15 @@ function inferFacadeParamsFromWaypoints(
 }
 
 /**
- * Reconciles the authoritative survey flight altitude across `waylines.wpml` and `template.kml`.
- *
- * OpenWayline v1.0.0 / v1.1.0 strict-mode exports (no `<ExtendedData>`) and certain external
- * WPML generators write the global waypoint fallback height (e.g. `60.00`) into `<wpml:globalHeight>`
- * while writing the true executed survey altitude (e.g. `80.00` / `75.00` / GSD-derived height)
- * onto `<Placemark><wpml:executeHeight>` in `waylines.wpml`. Using the median datum-reconciled
- * altitude of the primary survey pass recovers the exact executed flight height (immune to
- * 0.01 m XML quantization jitter) and falls back cleanly to `template.kml` when no executable
- * waypoints are present.
+ * Reconciles the authoritative survey flight altitude across `waylines.wpml` and `template.kml` (D1).
  */
 function resolveAuthoritativeSurveyAltitudeM(
   waylineWaypoints: Waypoint[],
-  coordSys: Record<string, unknown>,
-  primaryFolder: Record<string, unknown>,
+  primaryFolder: ParsedWpmlFolder,
   fallbackGlobalAltM: number,
 ): number {
   const templateShootAltM = num(
-    coordSys['wpml:globalShootHeight'] ?? primaryFolder['wpml:globalHeight'],
+    primaryFolder.globalShootHeight ?? primaryFolder.globalHeight,
     fallbackGlobalAltM,
   );
   if (waylineWaypoints.length === 0) {
@@ -1324,19 +1299,25 @@ function resolveAuthoritativeSurveyAltitudeM(
   }
 
   const firstPass = waylineWaypoints[0]?.passIndex ?? 0;
-  let candidates = waylineWaypoints
-    .filter(
-      (w) =>
-        (w.passIndex ?? 0) === firstPass &&
-        Number.isFinite(w.alt) &&
-        w.alt >= 5,
-    )
-    .map((w) => w.alt);
+  const candidates: number[] = [];
+  for (let i = 0; i < waylineWaypoints.length; i++) {
+    const w = waylineWaypoints[i];
+    if (
+      (w.passIndex ?? 0) === firstPass &&
+      Number.isFinite(w.alt) &&
+      w.alt >= 5
+    ) {
+      candidates.push(w.alt);
+    }
+  }
 
   if (candidates.length === 0) {
-    candidates = waylineWaypoints
-      .filter((w) => Number.isFinite(w.alt) && w.alt >= 5)
-      .map((w) => w.alt);
+    for (let i = 0; i < waylineWaypoints.length; i++) {
+      const w = waylineWaypoints[i];
+      if (Number.isFinite(w.alt) && w.alt >= 5) {
+        candidates.push(w.alt);
+      }
+    }
   }
   if (candidates.length === 0) {
     return templateShootAltM;
@@ -1372,8 +1353,12 @@ export function parseKmzToMission(
     );
   }
 
-  const templateKml = templateEntry ? strFromU8(templateEntry.bytes) : '';
-  const waylinesWpml = waylinesEntry ? strFromU8(waylinesEntry.bytes) : '';
+  const templateKml = templateEntry
+    ? utf8Decoder.decode(templateEntry.bytes)
+    : '';
+  const waylinesWpml = waylinesEntry
+    ? utf8Decoder.decode(waylinesEntry.bytes)
+    : '';
 
   if (!templateEntry) {
     warnings.push(
@@ -1386,36 +1371,42 @@ export function parseKmzToMission(
     );
   }
 
-  const parsedTemplate = templateKml
-    ? parseValidatedXml(templateKml, 'wpmz/template.kml')
-    : null;
-  const parsedWaylines = waylinesWpml
-    ? parseValidatedXml(waylinesWpml, 'wpmz/waylines.wpml')
-    : null;
-
-  const tplDoc = (parsedTemplate?.kml as Record<string, unknown> | undefined)
-    ?.Document as Record<string, unknown> | undefined;
-  const wlDoc = (parsedWaylines?.kml as Record<string, unknown> | undefined)
-    ?.Document as Record<string, unknown> | undefined;
-
-  if (!tplDoc && !wlDoc) {
-    throw new Error(
-      'Invalid WPML XML: missing <kml><Document> root structure.',
+  // 1. Zero-DOM fast path for lossless OpenWayline <ExtendedData> missions:
+  // Validates full W3C XML 1.0 well-formedness & <kml><Document> directly on UTF-8
+  // Uint8Array bytes without allocating thousands of Placemark/ActionGroup objects.
+  if (templateEntry && templateKml.includes('openwayline:mission')) {
+    const cleanTplBytes = sanitizeUtf8BytesForXml10(
+      templateEntry.bytes,
+      templateKml,
     );
-  }
-
-  // 1. Check for lossless OpenWayline ExtendedData envelope
-  const extData = tplDoc?.ExtendedData as Record<string, unknown> | undefined;
-  if (extData) {
-    const dataItems = asArray<Record<string, unknown>>(
-      extData.Data as Record<string, unknown>[],
-    );
-    const missionData = dataItems.find(
-      (d) => d['@_name'] === 'openwayline:mission',
-    );
-    if (missionData && typeof missionData.value === 'string') {
+    const tplCheck = validateWpmlBytesWellFormed(cleanTplBytes, true);
+    if (!tplCheck.ok) {
+      throw new Error(`Malformed XML in wpmz/template.kml: ${tplCheck.error}`);
+    }
+    let wlHasDoc = false;
+    if (waylinesEntry) {
+      const cleanWlBytes = sanitizeUtf8BytesForXml10(
+        waylinesEntry.bytes,
+        waylinesWpml,
+      );
+      const wlCheck = validateWpmlBytesWellFormed(cleanWlBytes, false);
+      if (!wlCheck.ok) {
+        throw new Error(
+          `Malformed XML in wpmz/waylines.wpml: ${wlCheck.error}`,
+        );
+      }
+      wlHasDoc = wlCheck.hasKmlDocument;
+    }
+    if (!tplCheck.hasKmlDocument && !wlHasDoc) {
+      throw new Error(
+        'Invalid WPML XML: missing <kml><Document> root structure.',
+      );
+    }
+    if (tplCheck.hasKmlDocument && tplCheck.extendedMissionJson !== undefined) {
       try {
-        const restored = parseAndValidateExtendedMission(missionData.value);
+        const restored = parseAndValidateExtendedMission(
+          tplCheck.extendedMissionJson,
+        );
         const compiled = planMission(restored);
         return {
           mission: restored,
@@ -1432,48 +1423,143 @@ export function parseKmzToMission(
     }
   }
 
+  const parsedTemplate = templateEntry
+    ? parseValidatedWpmlBytes(
+        templateEntry.bytes,
+        templateKml,
+        'wpmz/template.kml',
+      )
+    : null;
+
+  // Determine whether template.kml already carries complete waypoint Placemarks + actions,
+  // allowing waylines.wpml to skip duplicate Placemark/ActionGroup object allocation while
+  // still validating 100% of W3C XML 1.0 well-formedness, missionConfig, and Folder headers.
+  let canSkipWaylinesPlacemarks = false;
+  if (
+    parsedTemplate &&
+    parsedTemplate.rootTag === 'kml' &&
+    parsedTemplate.hasDocument &&
+    parsedTemplate.folders.length > 0 &&
+    waylinesEntry
+  ) {
+    const pf = parsedTemplate.folders[0];
+    if (
+      (pf.templateType ?? 'waypoint') === 'waypoint' &&
+      num(pf.facadeWaylineEnable, 0) !== 1 &&
+      pf.coordHeightMode !== 'aboveGroundLevel' &&
+      pf.placemarks.length >= 2 &&
+      !waylinesWpml.includes('waypointGimbalYawAngle') &&
+      !waylinesWpml.includes('waypointPoiPoint') &&
+      !waylinesWpml.includes('multipleDistance') &&
+      !waylinesWpml.includes('multipleTiming')
+    ) {
+      const wlHasActionGroup = waylinesWpml.includes('<wpml:actionGroup>');
+      let tplComplete = true;
+      for (let f = 0; f < parsedTemplate.folders.length && tplComplete; f++) {
+        const pms = parsedTemplate.folders[f].placemarks;
+        if (pms.length === 0) {
+          tplComplete = false;
+          break;
+        }
+        for (let i = 0; i < pms.length; i++) {
+          const pm = pms[i];
+          if (
+            pm.pointCoordinates === undefined ||
+            pm.headingAngle === undefined ||
+            (pm.gimbalPitchAngleDirect === undefined &&
+              pm.gimbalPitchAngle === undefined) ||
+            (wlHasActionGroup && pm.actionGroups.length === 0)
+          ) {
+            tplComplete = false;
+            break;
+          }
+        }
+      }
+      canSkipWaylinesPlacemarks = tplComplete;
+    }
+  }
+
+  const parsedWaylines = waylinesEntry
+    ? parseValidatedWpmlBytes(
+        waylinesEntry.bytes,
+        waylinesWpml,
+        'wpmz/waylines.wpml',
+        canSkipWaylinesPlacemarks,
+      )
+    : null;
+
+  const tplHasDoc = Boolean(
+    parsedTemplate &&
+      parsedTemplate.rootTag === 'kml' &&
+      parsedTemplate.hasDocument,
+  );
+  const wlHasDoc = Boolean(
+    parsedWaylines &&
+      parsedWaylines.rootTag === 'kml' &&
+      parsedWaylines.hasDocument,
+  );
+
+  if (!tplHasDoc && !wlHasDoc) {
+    throw new Error(
+      'Invalid WPML XML: missing <kml><Document> root structure.',
+    );
+  }
+
+  const tplDoc = tplHasDoc ? parsedTemplate : null;
+  const wlDoc = wlHasDoc ? parsedWaylines : null;
+
+  // Handle entity-encoded ExtendedData attribute names if not matched by .includes()
+  if (
+    tplDoc?.extendedMissionJson !== undefined &&
+    !warnings.some((w) => w.includes('openwayline:mission'))
+  ) {
+    try {
+      const restored = parseAndValidateExtendedMission(
+        tplDoc.extendedMissionJson,
+      );
+      const compiled = planMission(restored);
+      return {
+        mission: restored,
+        templateKml,
+        waylinesWpml,
+        compiled,
+        warnings,
+      };
+    } catch {
+      warnings.push(
+        'Found openwayline:mission ExtendedData but failed JSON or schema validation; falling back to WPML XML reconstruction.',
+      );
+    }
+  }
+
   // 2. Clean external WPML 1.0.6 XML reconstruction (no ExtendedData required)
-  const doc = tplDoc ?? wlDoc ?? {};
-  const missionCfg = (doc['wpml:missionConfig'] ??
-    wlDoc?.['wpml:missionConfig'] ??
-    {}) as Record<string, unknown>;
-  const droneInfo = (missionCfg['wpml:droneInfo'] ?? {}) as Record<
-    string,
-    unknown
-  >;
-  const payloadInfo = (missionCfg['wpml:payloadInfo'] ?? {}) as Record<
-    string,
-    unknown
-  >;
+  const doc = tplDoc ?? wlDoc!;
+  const missionCfg =
+    tplDoc && Object.keys(tplDoc.missionConfig).length > 0
+      ? tplDoc.missionConfig
+      : (wlDoc?.missionConfig ?? doc.missionConfig);
 
   const drone =
-    droneInfo['wpml:droneEnumValue'] !== undefined
+    missionCfg.droneEnumValue !== undefined
       ? findDroneByWpmlEnum(
-          num(droneInfo['wpml:droneEnumValue'], 0),
-          num(droneInfo['wpml:droneSubEnumValue'], 0),
-          payloadInfo['wpml:payloadEnumValue'] !== undefined
-            ? num(payloadInfo['wpml:payloadEnumValue'], 0)
+          num(missionCfg.droneEnumValue, 0),
+          num(missionCfg.droneSubEnumValue, 0),
+          missionCfg.payloadEnumValue !== undefined
+            ? num(missionCfg.payloadEnumValue, 0)
             : undefined,
         )
       : getDroneProfile('generic');
 
-  const tplFolders = asArray<Record<string, unknown>>(
-    tplDoc?.Folder as Record<string, unknown>[],
-  );
-  const wlFolders = asArray<Record<string, unknown>>(
-    wlDoc?.Folder as Record<string, unknown>[],
-  );
-  const primaryFolder = tplFolders[0] ?? wlFolders[0] ?? {};
-  const primaryWlFolder = wlFolders[0] ?? {};
+  const tplFolders = tplDoc?.folders ?? [];
+  const wlFolders = wlDoc?.folders ?? [];
+  const primaryFolder = tplFolders[0] ?? wlFolders[0] ?? EMPTY_PARSED_FOLDER;
+  const primaryWlFolder = wlFolders[0] ?? EMPTY_PARSED_FOLDER;
 
-  const coordSys = (primaryFolder['wpml:waylineCoordinateSysParam'] ??
-    {}) as Record<string, unknown>;
-
-  let rawTemplateType = String(primaryFolder['wpml:templateType'] ?? 'waypoint');
+  let rawTemplateType = primaryFolder.templateType ?? 'waypoint';
   // External DJI facade missions may use templateType=mapping2d + facadeWaylineEnable=1 (C-08)
   if (
     rawTemplateType === 'mapping2d' &&
-    num(primaryFolder['wpml:facadeWaylineEnable'], 0) === 1
+    num(primaryFolder.facadeWaylineEnable, 0) === 1
   ) {
     rawTemplateType = 'facade';
   }
@@ -1502,12 +1588,9 @@ export function parseKmzToMission(
     'realTimeFollowSurface',
   ];
 
-  const tplHeightModeRaw = String(coordSys['wpml:heightMode'] ?? '');
-  const execHeightModeRaw = String(
-    primaryWlFolder['wpml:executeHeightMode'] ??
-      primaryFolder['wpml:executeHeightMode'] ??
-      '',
-  );
+  const tplHeightModeRaw = primaryFolder.coordHeightMode ?? '';
+  const execHeightModeRaw =
+    primaryWlFolder.executeHeightMode ?? primaryFolder.executeHeightMode ?? '';
 
   const tplHeightMode: HeightMode | undefined = allowedHeights.includes(
     tplHeightModeRaw as HeightMode,
@@ -1524,15 +1607,15 @@ export function parseKmzToMission(
     tplHeightMode ?? execHeightMode ?? 'relativeToStartPoint';
 
   const globalSpeedMs = num(
-    primaryFolder['wpml:autoFlightSpeed'],
+    primaryFolder.autoFlightSpeed,
     drone.flight.defaultSpeedMs,
   );
   const globalAltitudeM = num(
-    primaryFolder['wpml:globalHeight'] ?? coordSys['wpml:globalShootHeight'],
+    primaryFolder.globalHeight ?? primaryFolder.globalShootHeight,
     60,
   );
   const globalTurnMode: WaypointTurnMode =
-    (primaryFolder['wpml:globalWaypointTurnMode'] as WaypointTurnMode) ??
+    (primaryFolder.globalWaypointTurnMode as WaypointTurnMode | undefined) ??
     'toPointAndStopWithDiscontinuityCurvature';
 
   const tplParsed =
@@ -1551,9 +1634,6 @@ export function parseKmzToMission(
       : tplParsed.actionTriggers;
 
   // Reconcile altitude datum between template.kml and waylines.wpml (C-04, R1-C01)
-  // When template heightMode is `aboveGroundLevel` with baked 3D `WGS84` execution heights
-  // (or non-waypoint `relativeToStartPoint` with baked `WGS84` execution heights) and no
-  // embedded DEM raster exists in KMZ, preserve exact 3D executable WGS84 altitudes & waypoints.
   const hasBakedAglWgs84 =
     tplHeightMode === 'aboveGroundLevel' &&
     (execHeightMode === 'WGS84' ||
@@ -1602,19 +1682,21 @@ export function parseKmzToMission(
     tplWaypoints.length > 0 &&
     (missionType === 'waypoint' || wlWaypoints.length === 0)
   ) {
-    // Prefer template.kml heights (already expressed in tplHeightMode) and merge executable actions if missing
-    waylineWaypoints = tplWaypoints.map((tw, i) => {
-      const ww = wlWaypoints[i];
-      if (!ww) return tw;
-      return {
-        ...tw,
-        actions: tw.actions.length > 0 ? tw.actions : ww.actions,
-        poiPoint: tw.poiPoint ?? ww.poiPoint,
-        headingDeg: tw.headingDeg ?? ww.headingDeg,
-        gimbalPitchDeg: tw.gimbalPitchDeg ?? ww.gimbalPitchDeg,
-        gimbalYawDeg: tw.gimbalYawDeg ?? ww.gimbalYawDeg,
-      };
-    });
+    waylineWaypoints =
+      wlWaypoints.length === 0
+        ? tplWaypoints
+        : tplWaypoints.map((tw, i) => {
+            const ww = wlWaypoints[i];
+            if (!ww) return tw;
+            return {
+              ...tw,
+              actions: tw.actions.length > 0 ? tw.actions : ww.actions,
+              poiPoint: tw.poiPoint ?? ww.poiPoint,
+              headingDeg: tw.headingDeg ?? ww.headingDeg,
+              gimbalPitchDeg: tw.gimbalPitchDeg ?? ww.gimbalPitchDeg,
+              gimbalYawDeg: tw.gimbalYawDeg ?? ww.gimbalYawDeg,
+            };
+          });
   } else {
     waylineWaypoints = wlWaypoints;
     if (
@@ -1624,7 +1706,6 @@ export function parseKmzToMission(
       tplHeightMode !== execHeightMode
     ) {
       if (tplHeightMode === 'EGM96' && execHeightMode === 'WGS84') {
-        // Convert WGS84 executeHeight back to EGM96 orthometric height to prevent double geoid shift
         waylineWaypoints = waylineWaypoints.map((wp) => ({
           ...wp,
           ellipsoidAlt: wp.alt,
@@ -1634,7 +1715,6 @@ export function parseKmzToMission(
         tplHeightMode === 'relativeToStartPoint' &&
         execHeightMode === 'WGS84'
       ) {
-        // Preserve exact 3D WGS84 execution trajectory instead of re-planning globalAltitudeM as flat WGS84
         heightMode = 'WGS84';
         if (missionType !== 'waypoint') {
           missionType = 'waypoint';
@@ -1651,7 +1731,7 @@ export function parseKmzToMission(
     lat: waylineWaypoints[0]?.lat ?? 0,
     alt: 0,
   };
-  const parsedTakeoff = parseLatLngAltTriplet(missionCfg['wpml:takeOffRefPoint']);
+  const parsedTakeoff = parseLatLngAltTriplet(missionCfg.takeOffRefPoint);
   if (parsedTakeoff) {
     takeoffPoint = parsedTakeoff;
   }
@@ -1661,50 +1741,51 @@ export function parseKmzToMission(
     heightMode,
     globalAltitudeM,
     globalSpeedMs,
-    takeoffSecurityHeightM: num(missionCfg['wpml:takeOffSecurityHeight'], 20),
-    transitionalSpeedMs: num(missionCfg['wpml:globalTransitionalSpeed'], 10),
+    takeoffSecurityHeightM: num(missionCfg.takeOffSecurityHeight, 20),
+    transitionalSpeedMs: num(missionCfg.globalTransitionalSpeed, 10),
     flyToWaylineMode:
-      (missionCfg['wpml:flyToWaylineMode'] as FlyToWaylineMode) ?? 'safely',
-    finishAction: (missionCfg['wpml:finishAction'] as FinishAction) ?? 'goHome',
+      (missionCfg.flyToWaylineMode as FlyToWaylineMode | undefined) ?? 'safely',
+    finishAction:
+      (missionCfg.finishAction as FinishAction | undefined) ?? 'goHome',
     exitOnRcLost:
-      (missionCfg['wpml:exitOnRCLost'] as RcLostAction) ?? 'executeLostAction',
+      (missionCfg.exitOnRCLost as RcLostAction | undefined) ??
+      'executeLostAction',
     executeRcLostAction:
-      (missionCfg['wpml:executeRCLostAction'] as ExitOnRcLostAction) ?? 'goBack',
+      (missionCfg.executeRCLostAction as ExitOnRcLostAction | undefined) ??
+      'goBack',
     globalHeadingMode: 'followWayline',
     globalTurnMode,
     gimbalPitchMode:
-      (primaryFolder['wpml:gimbalPitchMode'] as GimbalPitchMode) ??
+      (primaryFolder.gimbalPitchMode as GimbalPitchMode | undefined) ??
       'usePointSetting',
-    autoRthAltitudeM: num(missionCfg['wpml:globalRTHHeight'], 100),
+    autoRthAltitudeM: num(missionCfg.globalRTHHeight, 100),
   };
 
   const nowIso = new Date().toISOString();
   const createIso =
-    doc['wpml:createTime'] !== undefined
-      ? safeIsoFromUnixMs(doc['wpml:createTime'], nowIso)
+    doc.createTime !== undefined
+      ? safeIsoFromUnixMs(doc.createTime, nowIso)
       : nowIso;
   const updateIso =
-    doc['wpml:updateTime'] !== undefined
-      ? safeIsoFromUnixMs(doc['wpml:updateTime'], createIso)
+    doc.updateTime !== undefined
+      ? safeIsoFromUnixMs(doc.updateTime, createIso)
       : createIso;
 
   const docName =
-    typeof doc['name'] === 'string' && doc['name'].trim().length > 0
-      ? doc['name'].trim()
+    typeof doc.name === 'string' && doc.name.trim().length > 0
+      ? doc.name.trim()
       : undefined;
 
   const mission: Mission = {
     id: `imported_${Date.now()}`,
     name:
       docName ??
-      (doc['wpml:author']
-        ? `Imported WPML (${missionType})`
-        : 'Imported Mission'),
+      (doc.author ? `Imported WPML (${missionType})` : 'Imported Mission'),
     type: missionType,
     droneId: drone.id,
     createdAt: createIso,
     updatedAt: updateIso,
-    author: doc['wpml:author'] ? String(doc['wpml:author']) : 'Imported',
+    author: doc.author ? doc.author : 'Imported',
     config,
     waypoints: waylineWaypoints,
   };
@@ -1712,26 +1793,13 @@ export function parseKmzToMission(
   // Extract polygon/polyline template parameters when importing external template.kml
   const surveyAltitudeM = resolveAuthoritativeSurveyAltitudeM(
     waylineWaypoints,
-    coordSys,
     primaryFolder,
     globalAltitudeM,
   );
-  const primaryPlacemarks = asArray<Record<string, unknown>>(
-    primaryFolder['Placemark'] as Record<string, unknown>[],
-  );
-  const firstPm = primaryPlacemarks[0];
+  const firstPm = primaryFolder.placemarks[0];
 
   if (missionType === 'mapping2d' || missionType === 'mapping3d') {
-    const polyNode = firstPm?.Polygon as Record<string, unknown> | undefined;
-    const outer = polyNode?.outerBoundaryIs as
-      | Record<string, unknown>
-      | undefined;
-    const ring = outer?.LinearRing as Record<string, unknown> | undefined;
-    const polygon = parseKmlCoordinatesList(ring?.coordinates, true);
-    const overlap = (primaryFolder['wpml:overlap'] ?? {}) as Record<
-      string,
-      unknown
-    >;
+    const polygon = parseKmlCoordinatesList(firstPm?.polygonCoordinates, true);
     if (polygon.length >= 3) {
       const discreteHover =
         waylineWaypoints.length > 0 &&
@@ -1742,20 +1810,17 @@ export function parseKmzToMission(
       mission.areaParams = {
         polygon,
         altitudeM: surveyAltitudeM,
-        frontOverlapPct: num(overlap['wpml:orthoCameraOverlapH'], 80),
-        sideOverlapPct: num(overlap['wpml:orthoCameraOverlapW'], 70),
-        flightAngleDeg: num(primaryFolder['wpml:direction'], 0),
-        marginM: num(primaryFolder['wpml:margin'], 0),
+        frontOverlapPct: num(primaryFolder.orthoCameraOverlapH, 80),
+        sideOverlapPct: num(primaryFolder.orthoCameraOverlapW, 70),
+        flightAngleDeg: num(primaryFolder.direction, 0),
+        marginM: num(primaryFolder.margin, 0),
         gimbalPitchDeg: waylineWaypoints[0]?.gimbalPitchDeg ?? -90,
-        elevationOptimize: primaryFolder['wpml:elevationOptimizeEnable'] === 1,
+        elevationOptimize: num(primaryFolder.elevationOptimizeEnable, 0) === 1,
         obliqueMode: missionType === 'mapping3d',
-        obliqueGimbalPitchDeg: num(primaryFolder['wpml:inclinedGimbalPitch'], -45),
-        obliqueSpeedMs: num(
-          primaryFolder['wpml:inclinedFlightSpeed'],
-          globalSpeedMs,
-        ),
+        obliqueGimbalPitchDeg: num(primaryFolder.inclinedGimbalPitch, -45),
+        obliqueSpeedMs: num(primaryFolder.inclinedFlightSpeed, globalSpeedMs),
         shootMode:
-          primaryFolder['wpml:shootType'] === 'distance' ? 'distance' : 'time',
+          primaryFolder.shootType === 'distance' ? 'distance' : 'time',
         ...(discreteHover ? { hoverAtWaypoints: true } : {}),
       };
     } else {
@@ -1765,12 +1830,10 @@ export function parseKmzToMission(
       );
     }
   } else if (missionType === 'mappingStrip') {
-    const lineNode = firstPm?.LineString as Record<string, unknown> | undefined;
-    const polyline = parseKmlCoordinatesList(lineNode?.coordinates, false);
-    const overlap = (primaryFolder['wpml:overlap'] ?? {}) as Record<
-      string,
-      unknown
-    >;
+    const polyline = parseKmlCoordinatesList(
+      firstPm?.lineStringCoordinates,
+      false,
+    );
     if (polyline.length >= 2) {
       const discreteHover =
         waylineWaypoints.length > 0 &&
@@ -1780,16 +1843,16 @@ export function parseKmzToMission(
         );
       mission.stripParams = {
         polyline,
-        leftExtendM: num(primaryFolder['wpml:leftExtend'], 50),
-        rightExtendM: num(primaryFolder['wpml:rightExtend'], 50),
+        leftExtendM: num(primaryFolder.leftExtend, 50),
+        rightExtendM: num(primaryFolder.rightExtend, 50),
         altitudeM: surveyAltitudeM,
-        frontOverlapPct: num(overlap['wpml:orthoCameraOverlapH'], 80),
-        sideOverlapPct: num(overlap['wpml:orthoCameraOverlapW'], 70),
-        cuttingDistanceM: num(primaryFolder['wpml:cuttingDistance'], 0),
-        includeCenterLine: primaryFolder['wpml:includeCenterEnable'] === 1,
+        frontOverlapPct: num(primaryFolder.orthoCameraOverlapH, 80),
+        sideOverlapPct: num(primaryFolder.orthoCameraOverlapW, 70),
+        cuttingDistanceM: num(primaryFolder.cuttingDistance, 0),
+        includeCenterLine: num(primaryFolder.includeCenterEnable, 0) === 1,
         gimbalPitchDeg: waylineWaypoints[0]?.gimbalPitchDeg ?? -90,
         shootMode:
-          primaryFolder['wpml:shootType'] === 'distance' ? 'distance' : 'time',
+          primaryFolder.shootType === 'distance' ? 'distance' : 'time',
         ...(discreteHover ? { hoverAtWaypoints: true } : {}),
       };
     } else {
@@ -1799,24 +1862,13 @@ export function parseKmzToMission(
       );
     }
   } else if (missionType === 'facade') {
-    const lineNode = firstPm?.LineString as Record<string, unknown> | undefined;
-    const polyNode = firstPm?.Polygon as Record<string, unknown> | undefined;
-    const outer = polyNode?.outerBoundaryIs as
-      | Record<string, unknown>
-      | undefined;
-    const ring = outer?.LinearRing as Record<string, unknown> | undefined;
-    const baseline = lineNode?.coordinates
-      ? parseKmlCoordinatesList(lineNode.coordinates, false)
-      : parseKmlCoordinatesList(ring?.coordinates, true);
-    const overlap = (primaryFolder['wpml:overlap'] ?? {}) as Record<
-      string,
-      unknown
-    >;
+    const baseline = firstPm?.lineStringCoordinates
+      ? parseKmlCoordinatesList(firstPm.lineStringCoordinates, false)
+      : parseKmlCoordinatesList(firstPm?.polygonCoordinates, true);
     if (baseline.length >= 2) {
       mission.facadeParams = inferFacadeParamsFromWaypoints(
         baseline,
         primaryFolder,
-        overlap,
         waylineWaypoints,
         importedTriggers,
       );
@@ -1830,33 +1882,34 @@ export function parseKmzToMission(
     missionType === 'mappingPrism' ||
     missionType === 'mappingCylinder'
   ) {
-    const polyNode = firstPm?.Polygon as Record<string, unknown> | undefined;
-    const outer = polyNode?.outerBoundaryIs as
-      | Record<string, unknown>
-      | undefined;
-    const ring = outer?.LinearRing as Record<string, unknown> | undefined;
-    const footprint = parseKmlCoordinatesList(ring?.coordinates, true);
-    const ptNode = firstPm?.Point as Record<string, unknown> | undefined;
-    const ptCoords = parseKmlCoordinatesList(ptNode?.coordinates, false);
+    const footprint = parseKmlCoordinatesList(
+      firstPm?.polygonCoordinates,
+      true,
+    );
+    const ptCoords = parseKmlCoordinatesList(firstPm?.pointCoordinates, false);
     const center = ptCoords[0] ?? footprint[0] ?? takeoffPoint;
-    const bottomHeightM = num(primaryFolder['wpml:bottomHeight'], 15);
-    const topHeightM = num(primaryFolder['wpml:topHeight'], 60);
-    const finiteAlts = waylineWaypoints
-      .filter((w) => Number.isFinite(w.alt))
-      .map((w) => w.alt);
-    const maxWpAlt =
-      finiteAlts.length > 0 ? Math.max(...finiteAlts) : topHeightM;
-    const includeTopCap = finiteAlts.length > 0 && maxWpAlt > topHeightM + 1;
+    const bottomHeightM = num(primaryFolder.bottomHeight, 15);
+    const topHeightM = num(primaryFolder.topHeight, 60);
+    let maxWpAlt = topHeightM;
+    let hasFiniteAlts = false;
+    const ringAltSet = new Set<number>();
+    for (let i = 0; i < waylineWaypoints.length; i++) {
+      const a = waylineWaypoints[i].alt;
+      if (Number.isFinite(a)) {
+        if (!hasFiniteAlts || a > maxWpAlt) {
+          maxWpAlt = a;
+        }
+        hasFiniteAlts = true;
+        if (a <= topHeightM + 0.5) {
+          ringAltSet.add(Number(a.toFixed(2)));
+        }
+      }
+    }
+    const includeTopCap = hasFiniteAlts && maxWpAlt > topHeightM + 1;
     const topCapAltitudeOffsetM = includeTopCap
       ? Number((maxWpAlt - topHeightM).toFixed(2))
       : 15;
-    const ringAlts = Array.from(
-      new Set(
-        finiteAlts
-          .filter((a) => a <= topHeightM + 0.5)
-          .map((a) => Number(a.toFixed(2))),
-      ),
-    ).sort((a, b) => a - b);
+    const ringAlts = Array.from(ringAltSet).sort((a, b) => a - b);
     const inferredLayerIntervalM =
       ringAlts.length >= 2 && topHeightM > bottomHeightM
         ? Number(
@@ -1866,12 +1919,14 @@ export function parseKmzToMission(
     mission.solidParams = {
       shape: missionType === 'mappingCylinder' ? 'cylinder' : 'prism',
       center: { lng: center.lng, lat: center.lat },
-      radiusM: num(primaryFolder['wpml:radius'], 25),
+      radiusM: num(primaryFolder.radius, 25),
       footprint: footprint.length >= 3 ? footprint : undefined,
-      standoffDistanceM: num(primaryFolder['wpml:standoffDistance'], 15),
+      standoffDistanceM: num(primaryFolder.standoffDistance, 15),
       bottomHeightM,
       topHeightM,
-      ...(inferredLayerIntervalM ? { layerIntervalM: inferredLayerIntervalM } : {}),
+      ...(inferredLayerIntervalM
+        ? { layerIntervalM: inferredLayerIntervalM }
+        : {}),
       frontOverlapPct: 75,
       sideOverlapPct: 70,
       clockwise: true,
@@ -1880,17 +1935,12 @@ export function parseKmzToMission(
       topCapAltitudeOffsetM,
     };
   } else if (missionType === 'targetDetection') {
-    const lineNode = firstPm?.LineString as Record<string, unknown> | undefined;
-    const route = parseKmlCoordinatesList(lineNode?.coordinates, false);
-    const polyNode = firstPm?.Polygon as Record<string, unknown> | undefined;
-    const outer = polyNode?.outerBoundaryIs as
-      | Record<string, unknown>
-      | undefined;
-    const ring = outer?.LinearRing as Record<string, unknown> | undefined;
-    const polygon = parseKmlCoordinatesList(ring?.coordinates, true);
-    const rawTypes = String(
-      primaryFolder['wpml:targetDetectionTypes'] ?? 'person,vehicle',
-    )
+    const route = parseKmlCoordinatesList(
+      firstPm?.lineStringCoordinates,
+      false,
+    );
+    const polygon = parseKmlCoordinatesList(firstPm?.polygonCoordinates, true);
+    const rawTypes = (primaryFolder.targetDetectionTypes ?? 'person,vehicle')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
@@ -1901,7 +1951,9 @@ export function parseKmzToMission(
       altitudeM: surveyAltitudeM,
       speedMs: waylineWaypoints[0]?.speedMs ?? globalSpeedMs,
       gimbalPitchDeg: waylineWaypoints[0]?.gimbalPitchDeg ?? -45,
-      targetTypes: rawTypes as NonNullable<Mission['patrolParams']>['targetTypes'],
+      targetTypes: rawTypes as NonNullable<
+        Mission['patrolParams']
+      >['targetTypes'],
       scanHoverSec: 2,
       captureOnDetect: true,
       recordVideo: true,

@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.0] - 2026-12-14
+
+**High-Performance Release.** Planning, safety checking, KMZ export/import, 3D rendering, and the optional server are now an order of magnitude faster on large missions. Output is unchanged: the same WPML 1.0.6 bytes, the same 19 DJI hardware compliance rules, the same 6 safety domains, and the same EGM96 accuracy. The test suite grew from `91` to `101` tests, including equivalence, boundary, concurrency, and UI regression tests.
+
+All numbers below were measured on an Apple M1 (Node.js 22, headless Chrome with WebGL 2.0) and independently re-measured on a clean rebuild of the whole monorepo.
+
+### What you will notice
+
+- **Large missions stay responsive while you edit.** On a 5,000-waypoint mission, the time from an edit to the updated 3D scene dropped from about `722 ms` to `30 ms` (`~24x`). On a 2,000-waypoint mission, releasing a slider no longer freezes the page for almost a second (`937 ms → 33 ms`).
+- **Terrain-following surveys near no-fly zones re-plan almost instantly.** A 3,089-waypoint area survey that follows a `128×128` elevation model and checks 60 no-fly zones re-plans in `~12 ms` inside the browser worker instead of `~775 ms` (`~65x`).
+- **KMZ export, import, and compliance checks finish in a fraction of the time.** A 5,000-waypoint mission (about 25 MB of XML) now compiles in `138 ms` instead of `1.65 s` and parses back in `109 ms` instead of `1.39 s`.
+- **The browser stops drawing when nothing moves.** A stationary 3D scene now renders `0` frames per 2 seconds instead of `120`, which saves battery on laptops and tablets. Flight playback, FPV, gizmo drags, and 2D/3D switches still render at 60 FPS.
+- **Long waypoint lists and tables open instantly.** The waypoint list and compiled-waypoint table only create the rows you can see, so a 5,000-waypoint mission adds about 266 DOM nodes instead of 90,000.
+
+### Cold (uncached) algorithmic speedups
+
+These measure real computation on fresh input every run. No caching is involved.
+
+| Operation | Before | After | Speedup |
+| :--- | :---: | :---: | :---: |
+| Safety check: 4,000 waypoints against 60 no-fly zones (32 vertices each) | `484.7 ms` | `2.4 ms` | `~204x` |
+| Plan a 3,089-waypoint terrain-following area survey (`128×128` DEM, 60 no-fly zones) | `380.1 ms` | `6.1 ms` | `~62x` |
+| DJI compliance check, 5,000 waypoints (25.6 MiB XML) | `1,327.7 ms` | `80.9 ms` | `~16x` |
+| Compile a KMZ end to end, 5,000 waypoints | `1,647.0 ms` | `137.6 ms` | `~12x` |
+| Parse a strict DJI KMZ, 5,000 waypoints | `1,390.5 ms` | `108.5 ms` | `~13x` |
+| Parse an OpenWayline KMZ with editable source data, 5,000 waypoints | `1,410.1 ms` | `91.9 ms` | `~15x` |
+| Server: first compile of a strict DJI KMZ over HTTP (120 waypoints) | `45.2 ms` | `4.2 ms` | `~11x` |
+| Plan 5-way oblique / prism orbit / corridor missions (2,100–4,400 waypoints) | `8.2–13.3 ms` | `3.7–7.0 ms` | `~2x` |
+| 100,000 WGS84 ↔ local ENU coordinate round-trips | `31.6 ms` | `11.3 ms` | `~2.8x` |
+
+### Warm-cache and interactive fast-path speedups
+
+These come from avoiding repeated work (caching unchanged results, skipping KMZ generation until you open the inspector, drawing only visible rows). They are real user-facing gains but they depend on repeated or partially unchanged input.
+
+| Operation | Before | After | Speedup |
+| :--- | :---: | :---: | :---: |
+| Server: repeat download of an unchanged KMZ under 20 concurrent clients | `844.4 ms` | `1.9 ms` | `~453x` |
+| Server: list 60 missions (single client / 20 concurrent clients) | `19.2 / 341.7 ms` | `1.5 / 27.1 ms` | `~13x` |
+| Server: list no-fly zones (single client / 20 concurrent clients) | `1.8 / 13.4 ms` | `0.3 / 1.7 ms` | `~6–8x` |
+| Browser worker compute per edit, 5,000 waypoints | `543–1,247 ms` | `17–24 ms` | `~32–51x` |
+| 3D scene update, 5,000 waypoints (95th percentile) | `161.3 ms` | `3.3 ms` | `~49x` |
+| Open the compiled-waypoint table, 5,000 waypoints | `244.8 ms` | `18.7 ms` | `~13x` |
+| Show the full raw XML in the KMZ inspector (10 MB) | `773.6 ms` | `10.4 ms` | `~74x` |
+| Main-thread mission copying per edit (standalone / embedded SDK) | `144.2 / 186.6 ms` | `1.6 / 0.1 ms` | `~90x / ~1,800x` |
+
+### How it was done
+
+- **Core engine (`@open-wayline/core`)**: no-fly-zone polygons are prepared once and checked with fast bounding-box, altitude, and antimeridian-safe longitude filters before exact geometry tests. Coordinate conversion uses a closed-form ECEF-to-WGS84 solution (maximum error below `3e-9 m` up to 100 km altitude) and reuses the local ENU frame inside each planner. A new streaming XML engine builds and validates WPML directly from bytes with a 256-level nesting-depth cap, so a compiled KMZ is no longer zipped, unzipped, and re-parsed just to run the compliance check. ZIP compression uses Node's native zlib on the server (with prototype-isolated entry maps and exact-budget 0-byte entry handling) and falls back to the pure-JavaScript `fflate` path in browsers and workers.
+- **Browser app and worker (`@open-wayline/web`, `@open-wayline/worker`)**: edits run a lightweight plan step in the worker; the full KMZ is generated only when you open the KMZ inspector or export (with generation-guarded writeback and disabled XML copy while compiling). Only one worker request is in flight at a time, the latest edit always wins, and staged DEM/NFZ context is preserved across fallback paths and client re-creation. The 3D scene uses pooled Cesium primitive collections instead of thousands of entities, with on-demand rendering. Long lists, fixed-column tables with sticky borders, dynamic-height raw XML previews, and the elevation chart render only what is visible, and altitude/GSD sliders stay synchronized across aircraft changes. Mission copies use typed field-by-field deep cloning instead of `JSON.parse(JSON.stringify(...))` round-trips. A duplicate ~900 KB worker bundle was removed.
+- **Server and SDK (`@open-wayline/server`, `@open-wayline/sdk`)**: mission, no-fly-zone, and model listings are served from a write-through in-memory index with per-file write sequence guards and inode/size/nanosecond stat checks, so concurrent writes and out-of-band disk edits stay coherent. Compiled KMZ files are kept in a bounded LRU cache (128 entries / 64 MiB) invalidated on every mission or no-fly-zone mutation. The SDK checks message origins against a pre-built set and copies KMZ bytes once instead of three times, without detaching the caller's buffer.
+
+### Verification
+
+- `npm run verify` passes all 7 gates from a clean rebuild in `24.1 s` (previously `37.3 s`): `101/101` tests, `288/288` DJI hardware combinations at `100/100`, strict, legacy, and mountain-terrain round-trips, `250` seeded fuzz cases, `4` publishable package tarballs, and the clean-room and license audit.
+- Real-Chrome checks confirm worker-side KMZ compile/parse/compliance with no runtime errors, correct 3D waypoint picking, drawing, and gizmo cancel with pooled primitives, 60 FPS playback with `0` idle frames, lossless KMZ export and re-import, synchronized altitude/GSD sliders, zero-jitter sticky virtualized tables, and responsive desktop (`1440×900`), tablet (`768×1024`), and mobile (`390×844`) layouts in both themes and both languages.
+
+#### `v1.3.0` 中文更新摘要
+
+**高性能版本。** 大型航线的规划、安全校验、KMZ 导出/导入、三维渲染与可选服务端均提速一个数量级以上，输出结果完全不变：同样的 WPML 1.0.6 文件内容、同样的 19 条大疆真机合规规则、同样的 6 个安全校验维度、同样的 EGM96 精度。测试由 `91` 项增至 `101` 项，覆盖等价性、边界安全、并发缓存与前端交互回归。以下数据均在 Apple M1（Node.js 22、开启 WebGL 2.0 的无头 Chrome）上测得，并在整个仓库干净重建后由独立验收复测。
+
+- **大型航线编辑不再卡顿**：5,000 航点航线从修改到三维场景刷新由约 `722 ms` 降至 `30 ms`（约 `24` 倍）；2,000 航点航线松开滑块后的页面冻结由 `937 ms` 降至 `33 ms`。
+- **禁飞区附近的仿地航线几乎即时重算**：3,089 航点、叠加 `128×128` 高程模型与 60 个禁飞区的面状航线，在浏览器 Worker 内重新规划由约 `775 ms` 降至约 `12 ms`（约 `65` 倍）。
+- **KMZ 导出、导入与合规检查大幅提速**：5,000 航点（约 25 MB XML）航线编译由 `1.65 s` 降至 `138 ms`，解析由 `1.39 s` 降至 `109 ms`。
+- **画面静止时不再持续绘制**：静止三维场景每 2 秒绘制帧数由 `120` 降为 `0`，笔记本与平板更省电；飞行回放、第一视角、手柄拖拽与 2D/3D 切换仍保持 60 FPS。
+- **长列表即开即用**：航点列表与已编译航点表只渲染可见行，5,000 航点任务新增 DOM 节点由约 90,000 个降至约 266 个。
+
+**冷启动（无缓存）算法提速**：4,000 航点对 60 个禁飞区安全校验 `484.7 → 2.4 ms`（约 `204` 倍）；3,089 航点仿地面状规划 `380.1 → 6.1 ms`（约 `62` 倍）；5,000 航点合规检查 `1,327.7 → 80.9 ms`（约 `16` 倍）、KMZ 编译 `1,647.0 → 137.6 ms`（约 `12` 倍）、严格模式解析 `1,390.5 → 108.5 ms`（约 `13` 倍）；服务端首次编译严格 KMZ `45.2 → 4.2 ms`（约 `11` 倍）。
+
+**热缓存与交互快路径提速**（依赖重复或部分未变的输入）：服务端 20 并发重复下载未修改 KMZ `844.4 → 1.9 ms`（约 `453` 倍）；服务端任务列表约 `13` 倍；浏览器单次编辑 Worker 计算约 `32–51` 倍；5,000 航点三维场景更新（P95）`161.3 → 3.3 ms`；KMZ 检视器完整原始 XML（10 MB）显示 `773.6 → 10.4 ms`；主线程任务拷贝约 `90` 倍（独立页面）/ 约 `1,800` 倍（嵌入式 SDK）。
+
+**验证**：`npm run verify` 7 道门禁在干净重建后 `24.1 s` 内全部通过（此前 `37.3 s`），含 `101/101` 测试、`288/288` 大疆真机组合 `100/100`、`250` 次确定性模糊测试、`4` 个可发布包产物检查与净室/许可证审计；真实 Chrome 中验证 Worker 内 KMZ 编译/解析/合规检查零运行时错误、池化图元下三维航点拾取/绘区与手柄取消正常、回放 60 FPS 且静止 0 帧、KMZ 导出再导入无损、高度与 GSD 滑块联动准确、虚拟列表与固定列宽表格在桌面（`1440×900`）、平板（`768×1024`）与移动端（`390×844`）、深浅主题、中英文下表现一致。
+
+---
+
 ## [1.2.0] - 2026-12-13
 
 **Zero-Defect Reliability, Cross-Version Strict Round-Trip Fidelity, 2D/Live-Sim UX & 7-Gate Verification Harness** release hardening cross-version & real-DJI hardware flight invariants, interactive 2D/3D editing, and introducing the deterministic `npm run verify` suite (`91/91` Vitest tests, `7/7` verification gates).

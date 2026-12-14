@@ -4,6 +4,7 @@ import {
   getDroneProfile,
   computeCameraFrustum,
   computeAltitudeForGsd,
+  computeGsdCm,
   countDistinctExecutableWaypoints,
   createSyntheticDemGrid,
   haversineDistanceM,
@@ -15,6 +16,7 @@ import {
   type ElevationGrid,
   type GeoPoint2D,
   type GeoPoint3D,
+  type HeightMode,
   type Mission,
   type MissionType,
   type NoFlyZone,
@@ -62,6 +64,11 @@ import {
   fetchMissionsFromServer,
   saveMissionToServer,
 } from '../data/serverSync';
+import {
+  cloneInspectVolumeFast,
+  cloneMissionFast,
+  cloneNfzListFast,
+} from '../utils/missionClone';
 import { locale, messages } from '../i18n';
 
 export interface ToastMessage {
@@ -106,16 +113,7 @@ function isNarrowViewport(): boolean {
 }
 
 function createWorkerClient(): WaylineWorkerClient {
-  return new WaylineWorkerClient({
-    workerFactory: () =>
-      new Worker(new URL('./waylineWorkerEntry.ts', import.meta.url), {
-        type: 'module',
-      }),
-  });
-}
-
-function cloneJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  return new WaylineWorkerClient();
 }
 
 export const workerClient = createWorkerClient();
@@ -224,9 +222,25 @@ export const canUndo = computed(
 export const canRedo = computed(() => redoStack.value.length > 0);
 
 const UNDO_COALESCE_IDLE_MS = 900;
-let lastKnownState: Mission = cloneJson(mission.value);
+let lastKnownState: Mission = cloneMissionFast(mission.value);
 let activeUndoSession: { key: string; timer: number | null } | null = null;
 let dbWriteChain: Promise<void> = Promise.resolve();
+let lastStagedDem: ElevationGrid | null | undefined = undefined;
+let lastStagedNfzs: NoFlyZone[] | undefined = undefined;
+let kmzArtifactsDirty = true;
+
+function syncWorkerContextIfChanged(): void {
+  const rawDem = elevationGrid.value ? toRaw(elevationGrid.value) : null;
+  const rawNfzs = toRaw(nfzs.value);
+  if (rawDem !== lastStagedDem || rawNfzs !== lastStagedNfzs) {
+    lastStagedDem = rawDem;
+    lastStagedNfzs = rawNfzs;
+    workerClient.stageContext({
+      elevationGrid: rawDem,
+      noFlyZones: cloneNfzListFast(rawNfzs),
+    });
+  }
+}
 
 // Server sync state
 export const serverUrl = ref<string>(DEFAULT_SERVER_API_URL);
@@ -276,7 +290,11 @@ export const executableWaypointCount = computed<number>(() =>
   countDistinctExecutableWaypoints(activeWaypoints.value, mission.value.config.heightMode),
 );
 
-export const canExportKmz = computed<boolean>(() => executableWaypointCount.value >= 2);
+export const canExportKmz = computed<boolean>(
+  () =>
+    countDistinctExecutableWaypoints(activeWaypoints.value, mission.value.config.heightMode, 2) >=
+    2,
+);
 
 export const selectedWaypoint = computed<Waypoint | null>(() => {
   const idx = selectedWaypointIndex.value;
@@ -337,19 +355,19 @@ function clearActiveUndoTimerOnly(): void {
 
 export function endCoalescedUndo(): void {
   clearActiveUndoTimerOnly();
-  lastKnownState = cloneJson(mission.value);
+  lastKnownState = cloneMissionFast(mission.value);
 }
 
 export function commitUndoSnapshot(): void {
   clearActiveUndoTimerOnly();
-  const snap = cloneJson(mission.value);
+  const snap = cloneMissionFast(mission.value);
   const next = [...undoStack.value, snap];
   if (next.length > MAX_UNDO_HISTORY) {
     next.shift();
   }
   undoStack.value = next;
   redoStack.value = [];
-  lastKnownState = cloneJson(mission.value);
+  lastKnownState = cloneMissionFast(mission.value);
 }
 
 /**
@@ -360,7 +378,7 @@ export function commitUndoSnapshot(): void {
 export function beginCoalescedUndo(key: string): void {
   if (!activeUndoSession || activeUndoSession.key !== key) {
     clearActiveUndoTimerOnly();
-    const next = [...undoStack.value, cloneJson(lastKnownState)];
+    const next = [...undoStack.value, cloneMissionFast(lastKnownState)];
     if (next.length > MAX_UNDO_HISTORY) {
       next.shift();
     }
@@ -386,7 +404,7 @@ export function recordCoalescedEdit(key: string, immediate = false): void {
  */
 export function recordDiscreteEdit(immediate = true): void {
   clearActiveUndoTimerOnly();
-  const next = [...undoStack.value, cloneJson(lastKnownState)];
+  const next = [...undoStack.value, cloneMissionFast(lastKnownState)];
   if (next.length > MAX_UNDO_HISTORY) {
     next.shift();
   }
@@ -399,7 +417,7 @@ export function clearUndoHistory(): void {
   clearActiveUndoTimerOnly();
   undoStack.value = [];
   redoStack.value = [];
-  lastKnownState = cloneJson(mission.value);
+  lastKnownState = cloneMissionFast(mission.value);
 }
 
 let dragSnapshotCommitted = false;
@@ -421,7 +439,7 @@ export function cancelActiveGizmoDrag(revertIfCommitted = false): boolean {
     const prev = nextUndo.pop()!;
     undoStack.value = nextUndo;
     mission.value = prev;
-    lastKnownState = cloneJson(prev);
+    lastKnownState = cloneMissionFast(prev);
     scheduleCompile(true);
     pushToast('info', messages.value.toast.gizmoDragCancelled, 2000);
   }
@@ -450,9 +468,12 @@ export function undoMission(): boolean {
   const nextUndo = [...undoStack.value];
   const prev = nextUndo.pop()!;
   undoStack.value = nextUndo;
-  redoStack.value = [...redoStack.value.slice(-(MAX_UNDO_HISTORY - 1)), cloneJson(mission.value)];
+  redoStack.value = [
+    ...redoStack.value.slice(-(MAX_UNDO_HISTORY - 1)),
+    cloneMissionFast(mission.value),
+  ];
   mission.value = prev;
-  lastKnownState = cloneJson(prev);
+  lastKnownState = cloneMissionFast(prev);
   scheduleCompile(true);
   pushToast('info', messages.value.toast.undone, 2200);
   return true;
@@ -469,9 +490,12 @@ export function redoMission(): boolean {
   const nextRedo = [...redoStack.value];
   const nextState = nextRedo.pop()!;
   redoStack.value = nextRedo;
-  undoStack.value = [...undoStack.value.slice(-(MAX_UNDO_HISTORY - 1)), cloneJson(mission.value)];
+  undoStack.value = [
+    ...undoStack.value.slice(-(MAX_UNDO_HISTORY - 1)),
+    cloneMissionFast(mission.value),
+  ];
   mission.value = nextState;
-  lastKnownState = cloneJson(nextState);
+  lastKnownState = cloneMissionFast(nextState);
   scheduleCompile(true);
   pushToast('info', messages.value.toast.redone, 2200);
   return true;
@@ -636,43 +660,69 @@ export function syncSceneVisuals(): void {
 }
 
 /**
- * Compiles the active mission asynchronously in the Web Worker (Latest-Wins cancellation).
- * Uses `toRaw(elevationGrid.value)` so structured cloning to the Web Worker NEVER fails with DataCloneError.
+ * Plans (or compiles when KMZ Inspector is open / tiny waypoint mission) the active mission
+ * asynchronously in the Web Worker with Single-In-Flight gating and cached DEM/NFZ context.
  */
 export async function compileCurrentMission(): Promise<void> {
   const gen = ++compileGeneration;
   isCompiling.value = true;
 
-  const snapshot: Mission = cloneJson(mission.value);
-  snapshot.noFlyZones = cloneJson(nfzs.value);
-  const rawDem = elevationGrid.value ? toRaw(elevationGrid.value) : undefined;
+  syncWorkerContextIfChanged();
+  const snapshot: Mission = cloneMissionFast(mission.value);
+  const needImmediateKmz =
+    kmzModalOpen.value ||
+    (snapshot.type === 'waypoint' && snapshot.waypoints.length <= 12);
 
   try {
-    const result = await workerClient.compileKmz(snapshot, {
-      elevationGrid: rawDem,
-      noFlyZones: snapshot.noFlyZones,
-      djiStrictMode: djiStrictMode.value,
-    });
-    if (gen !== compileGeneration) return;
+    let nextCompiled: CompiledWayline;
+    if (needImmediateKmz) {
+      const result = await workerClient.compileKmz(
+        snapshot,
+        { djiStrictMode: djiStrictMode.value },
+        { useCachedContext: true },
+      );
+      if (gen !== compileGeneration) return;
+      nextCompiled = result.compiled;
+      compiled.value = result.compiled;
+      templateKml.value = result.templateKml;
+      waylinesWpml.value = result.waylinesWpml;
+      kmzBytes.value = result.kmzBytes;
+      djiCompliance.value = result.djiCompliance;
+      kmzArtifactsDirty = false;
+    } else {
+      const planned = await workerClient.plan(
+        snapshot,
+        undefined,
+        { useCachedContext: true },
+      );
+      if (gen !== compileGeneration) return;
+      nextCompiled = planned;
+      compiled.value = planned;
+      kmzArtifactsDirty = true;
+      kmzBytes.value = null;
+      templateKml.value = '';
+      waylinesWpml.value = '';
+      djiCompliance.value = null;
+    }
 
-    compiled.value = result.compiled;
-    templateKml.value = result.templateKml;
-    waylinesWpml.value = result.waylinesWpml;
-    kmzBytes.value = result.kmzBytes;
-    djiCompliance.value = result.djiCompliance;
-
-    const wpCount = result.compiled.waypoints.length;
-    if (wpCount < 2 && (simPlaying.value || simProgress.value > 0 || simTelemetry.value !== null)) {
+    const wpCount = nextCompiled.waypoints.length;
+    if (
+      wpCount < 2 &&
+      (simPlaying.value || simProgress.value > 0 || simTelemetry.value !== null)
+    ) {
       stopSimulation();
     }
     if (wpCount === 0) {
       selectedWaypointIndex.value = null;
-    } else if (selectedWaypointIndex.value === null || selectedWaypointIndex.value >= wpCount) {
+    } else if (
+      selectedWaypointIndex.value === null ||
+      selectedWaypointIndex.value >= wpCount
+    ) {
       selectedWaypointIndex.value = 0;
     }
 
     syncSceneVisuals();
-    bridgeObserver?.onMissionCompiled?.(snapshot, result.compiled);
+    bridgeObserver?.onMissionCompiled?.(snapshot, nextCompiled);
   } catch (err) {
     if (err instanceof WorkerCancelledError) {
       return;
@@ -688,13 +738,49 @@ export async function compileCurrentMission(): Promise<void> {
   }
 }
 
+export async function materializeKmzArtifacts(): Promise<void> {
+  if (!kmzArtifactsDirty && kmzBytes.value && templateKml.value) return;
+  const gen = ++compileGeneration;
+  isCompiling.value = true;
+
+  syncWorkerContextIfChanged();
+  const snapshot: Mission = cloneMissionFast(mission.value);
+
+  try {
+    const result = await workerClient.compileKmz(
+      snapshot,
+      { djiStrictMode: djiStrictMode.value },
+      { useCachedContext: true },
+    );
+    if (gen !== compileGeneration) return;
+    compiled.value = result.compiled;
+    templateKml.value = result.templateKml;
+    waylinesWpml.value = result.waylinesWpml;
+    kmzBytes.value = result.kmzBytes;
+    djiCompliance.value = result.djiCompliance;
+    kmzArtifactsDirty = false;
+  } catch (err) {
+    if (err instanceof WorkerCancelledError) {
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.toLowerCase().includes('cancel') && !msg.toLowerCase().includes('supersed')) {
+      console.error('[OpenWayline] KMZ materialization error:', err);
+    }
+  } finally {
+    if (gen === compileGeneration) {
+      isCompiling.value = false;
+    }
+  }
+}
+
 export function scheduleCompile(immediate = false): void {
   if (compileDebounceTimer !== null) {
     globalThis.clearTimeout(compileDebounceTimer);
     compileDebounceTimer = null;
   }
   mission.value.updatedAt = new Date().toISOString();
-  lastKnownState = cloneJson(mission.value);
+  lastKnownState = cloneMissionFast(mission.value);
   scheduleAutoSave();
   if (immediate) {
     void compileCurrentMission();
@@ -703,7 +789,7 @@ export function scheduleCompile(immediate = false): void {
   compileDebounceTimer = globalThis.setTimeout(() => {
     compileDebounceTimer = null;
     void compileCurrentMission();
-  }, 110) as unknown as number;
+  }, 16) as unknown as number;
 }
 
 function upsertSavedMissionSync(snap: Mission): void {
@@ -718,7 +804,7 @@ function upsertSavedMissionSync(snap: Mission): void {
 }
 
 function persistMissionSnapshotLocally(target: Mission): Promise<void> {
-  const snap = cloneJson(target);
+  const snap = cloneMissionFast(target);
   upsertSavedMissionSync(snap);
   dbWriteChain = dbWriteChain
     .then(() => saveMissionToDb(snap))
@@ -780,11 +866,11 @@ export async function initStudio(): Promise<void> {
 
   if (storedMissions.length > 0) {
     savedMissions.value = storedMissions;
-    mission.value = cloneJson(storedMissions[0]!);
-    lastKnownState = cloneJson(mission.value);
+    mission.value = cloneMissionFast(storedMissions[0]!);
+    lastKnownState = cloneMissionFast(mission.value);
     await compileCurrentMission();
   } else {
-    lastKnownState = cloneJson(mission.value);
+    lastKnownState = cloneMissionFast(mission.value);
     void persistCurrentMissionLocally();
     if (storedNfzs.length > 0) {
       await compileCurrentMission();
@@ -820,8 +906,8 @@ export function loadMissionIntoEditor(
     sceneCtrl?.exitFpvView();
   }
   setTool('select');
-  mission.value = cloneJson(nextMission);
-  lastKnownState = cloneJson(mission.value);
+  mission.value = cloneMissionFast(nextMission);
+  lastKnownState = cloneMissionFast(mission.value);
   selectedWaypointIndex.value = 0;
   scheduleCompile(true);
   if (persistImmediately) {
@@ -872,7 +958,7 @@ export async function clearInactiveSavedMissions(): Promise<void> {
     globalThis.clearTimeout(saveDebounceTimer);
     saveDebounceTimer = null;
   }
-  const activeSnap = cloneJson(mission.value);
+  const activeSnap = cloneMissionFast(mission.value);
   savedMissions.value = [activeSnap];
   await clearAllMissionsFromDb();
   await saveMissionToDb(activeSnap);
@@ -899,7 +985,6 @@ export function selectWaypoint(index: number | null): void {
   selectedWaypointIndex.value = index;
   // Incremental highlight + gizmo move WITHOUT full entity removeAll() rebuild!
   sceneCtrl?.updateSelectedWaypointVisual(index);
-  sceneCtrl?.renderFrustum(activeFrustum.value);
   if (fpvActive.value && !simPlaying.value && selectedWaypoint.value) {
     sceneCtrl?.enterFpvView(
       selectedWaypoint.value,
@@ -918,7 +1003,7 @@ export function addWaypointAt(pos: GeoPoint3D): void {
     stopSimulation();
     cancelActiveGizmoDrag(false);
     cancelPendingFlyTo();
-    mission.value = cloneJson(preset);
+    mission.value = cloneMissionFast(preset);
   }
   const idx = mission.value.waypoints.length;
   const alt = pos.alt > 5 ? Number((pos.alt + 12).toFixed(1)) : mission.value.config.globalAltitudeM;
@@ -1022,10 +1107,7 @@ export function reorderWaypoint(index: number, delta: -1 | 1): void {
   commitUndoSnapshot();
   const [item] = list.splice(index, 1);
   list.splice(target, 0, item!);
-  list.forEach((wp, i) => {
-    wp.index = i;
-  });
-  mission.value.waypoints = list;
+  mission.value.waypoints = list.map((wp, i) => (wp.index === i ? wp : { ...wp, index: i }));
   selectedWaypointIndex.value = target;
   scheduleCompile(true);
 }
@@ -1034,10 +1116,9 @@ export function deleteWaypoint(index: number): void {
   cancelActiveGizmoDrag(false);
   if (index < 0 || index >= mission.value.waypoints.length) return;
   commitUndoSnapshot();
-  const list = mission.value.waypoints.filter((_, i) => i !== index);
-  list.forEach((wp, i) => {
-    wp.index = i;
-  });
+  const list = mission.value.waypoints
+    .filter((_, i) => i !== index)
+    .map((wp, i) => (wp.index === i ? wp : { ...wp, index: i }));
   mission.value.waypoints = list;
   selectedWaypointIndex.value = list.length > 0 ? Math.min(index, list.length - 1) : null;
   scheduleCompile(true);
@@ -1218,7 +1299,7 @@ export function applyDemoGeometryForActiveMode(): void {
     }
   } else if (t === 'surfaceInspect' && mission.value.surfaceInspectParams) {
     mission.value.surfaceInspectParams.volumes = [
-      { ...cloneJson(DEMO_CAMPUS_VOLUMES[0]!), baseHeightM: 14 },
+      { ...cloneInspectVolumeFast(DEMO_CAMPUS_VOLUMES[0]!), baseHeightM: 14 },
     ];
   } else if (t === 'targetDetection' && mission.value.patrolParams) {
     mission.value.patrolParams.route = DEMO_PATROL_ROUTE.map((p) => ({ ...p }));
@@ -1233,6 +1314,16 @@ export function applyGsdToAreaAltitude(targetGsdCm: number): void {
   const alt = computeAltitudeForGsd(targetGsdCm, activeDrone.value.camera, 1);
   mission.value.areaParams.targetGsdCm = targetGsdCm;
   mission.value.areaParams.altitudeM = Math.max(15, Math.min(450, Math.round(alt)));
+  scheduleCompile();
+}
+
+export function applyAreaAltitudeM(altitudeM: number): void {
+  if (!mission.value.areaParams || !Number.isFinite(altitudeM)) return;
+  beginCoalescedUndo('area.altitudeM');
+  const clampedAlt = Math.max(15, Math.min(450, altitudeM));
+  mission.value.areaParams.altitudeM = clampedAlt;
+  const gsd = computeGsdCm(clampedAlt, activeDrone.value.camera, 1);
+  mission.value.areaParams.targetGsdCm = Number(Math.max(0.1, gsd).toFixed(2));
   scheduleCompile();
 }
 
@@ -1417,7 +1508,7 @@ export function targetAllCampusVolumes(): void {
   }
   commitUndoSnapshot();
   mission.value.surfaceInspectParams.volumes = DEMO_CAMPUS_VOLUMES.map((v) => ({
-    ...cloneJson(v),
+    ...cloneInspectVolumeFast(v),
     baseHeightM: Math.max(14, v.baseHeightM),
   }));
   scheduleCompile(true);
@@ -1439,7 +1530,7 @@ export function ensureNonBlankMissionName(): string {
   if (trimmed.length > 0) return trimmed;
   const fallback = messages.value.right.untitledMission;
   mission.value.name = fallback;
-  lastKnownState = cloneJson(mission.value);
+  lastKnownState = cloneMissionFast(mission.value);
   scheduleAutoSave();
   return fallback;
 }
@@ -1447,6 +1538,7 @@ export function ensureNonBlankMissionName(): string {
 export function setDjiStrictMode(enabled: boolean): void {
   if (djiStrictMode.value === enabled) return;
   djiStrictMode.value = enabled;
+  kmzArtifactsDirty = true;
   scheduleCompile(true);
 }
 
@@ -1464,8 +1556,13 @@ export async function compileKmzSnapshot(options?: {
   const strict = options?.djiStrictMode ?? djiStrictMode.value;
   const fileName = sanitizeKmzFileName(mission.value.name);
 
-  // Reuse already-compiled bytes when strict mode matches and artifacts are ready
-  if (strict === djiStrictMode.value && kmzBytes.value && djiCompliance.value) {
+  // Reuse already-compiled bytes when strict mode matches and artifacts are clean
+  if (
+    !kmzArtifactsDirty &&
+    strict === djiStrictMode.value &&
+    kmzBytes.value &&
+    djiCompliance.value
+  ) {
     return {
       kmzBytes: kmzBytes.value,
       fileName,
@@ -1477,18 +1574,32 @@ export async function compileKmzSnapshot(options?: {
     };
   }
 
-  const snapshot: Mission = cloneJson(mission.value);
-  snapshot.noFlyZones = cloneJson(nfzs.value);
-  const rawDem = elevationGrid.value ? toRaw(elevationGrid.value) : undefined;
+  syncWorkerContextIfChanged();
+  const snapGen = compileGeneration;
+  const snapUpdatedAt = mission.value.updatedAt;
+  const snapDem = lastStagedDem;
+  const snapNfzs = lastStagedNfzs;
+  const snapshot: Mission = cloneMissionFast(mission.value);
   const result = await workerClient.compileKmz(
     snapshot,
-    {
-      elevationGrid: rawDem,
-      noFlyZones: snapshot.noFlyZones,
-      djiStrictMode: strict,
-    },
-    { channel: null },
+    { djiStrictMode: strict },
+    { channel: null, useCachedContext: true },
   );
+
+  if (
+    strict === djiStrictMode.value &&
+    snapGen === compileGeneration &&
+    snapUpdatedAt === mission.value.updatedAt &&
+    snapDem === lastStagedDem &&
+    snapNfzs === lastStagedNfzs
+  ) {
+    compiled.value = result.compiled;
+    templateKml.value = result.templateKml;
+    waylinesWpml.value = result.waylinesWpml;
+    kmzBytes.value = result.kmzBytes;
+    djiCompliance.value = result.djiCompliance;
+    kmzArtifactsDirty = false;
+  }
 
   return {
     kmzBytes: result.kmzBytes,
@@ -1519,7 +1630,7 @@ export async function exportCurrentKmz(options?: {
     pushToast('error', messages.value.toast.kmzEmptyError);
     throw new Error('EMPTY_WAYLINE: Cannot export KMZ when mission contains 0 waypoints');
   }
-  if (executableWaypointCount.value < 2) {
+  if (!canExportKmz.value) {
     pushToast('error', messages.value.toast.kmzInsufficientWaypointsError);
     throw new Error(
       'INSUFFICIENT_WAYPOINTS: Cannot export KMZ when mission has fewer than 2 distinct waypoints (>= 0.6m apart)',
@@ -1590,12 +1701,13 @@ export async function importKmzBytes(bytes: Uint8Array | ArrayBuffer): Promise<{
     commitUndoSnapshot();
     parsed.mission.updatedAt = new Date().toISOString();
     mission.value = parsed.mission;
-    lastKnownState = cloneJson(parsed.mission);
+    lastKnownState = cloneMissionFast(parsed.mission);
     compiled.value = parsed.compiled;
     templateKml.value = parsed.templateKml;
     waylinesWpml.value = parsed.waylinesWpml;
     kmzBytes.value = rawBytes;
     djiCompliance.value = compliance;
+    kmzArtifactsDirty = false;
     selectedWaypointIndex.value = parsed.compiled.waypoints.length > 0 ? 0 : null;
     await persistCurrentMissionLocally();
     syncSceneVisuals();
@@ -1632,7 +1744,7 @@ export async function pushMissionToLocalServer(): Promise<void> {
     await saveMissionToServer(mission.value, serverUrl.value);
     serverConnected.value = true;
     if (serverMissions.value.length > 0) {
-      const snap = cloneJson(mission.value);
+      const snap = cloneMissionFast(mission.value);
       const idx = serverMissions.value.findIndex((m) => m.id === snap.id);
       if (idx >= 0) {
         const next = [...serverMissions.value];
@@ -1906,10 +2018,15 @@ export function stopSimulation(): void {
   }
 }
 
-// Cancel any active drawing tool cleanly if KMZ Inspector modal opens (R1-UX-03)
+// Cancel any active drawing tool cleanly and lazily materialize KMZ XML/ZIP if dirty when KMZ Inspector opens
 watch(kmzModalOpen, (open) => {
-  if (open && interactionTool.value !== 'select') {
-    setTool('select');
+  if (open) {
+    if (interactionTool.value !== 'select') {
+      setTool('select');
+    }
+    if (kmzArtifactsDirty || !kmzBytes.value || !templateKml.value) {
+      void materializeKmzArtifacts();
+    }
   }
 });
 

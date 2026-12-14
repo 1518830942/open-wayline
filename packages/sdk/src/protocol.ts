@@ -425,15 +425,23 @@ export function normalizeOrigin(urlOrOrigin: string): string {
 
 /**
  * Strict constant-shape origin match. Never accepts wildcard "*" or opaque "null".
+ * When passed a pre-normalized `ReadonlySet<string>`, performs an O(1) lookup
+ * with zero `new URL()` allocations on hot `postMessage` paths.
  */
 export function isOriginAllowed(
   actualOrigin: string,
-  expectedOrigins: string | readonly string[],
+  expectedOrigins: string | readonly string[] | ReadonlySet<string>,
 ): boolean {
   if (!actualOrigin || actualOrigin === 'null' || actualOrigin === '*') {
     return false;
   }
-  const list = typeof expectedOrigins === 'string' ? [expectedOrigins] : expectedOrigins;
+  if (expectedOrigins instanceof Set) {
+    return expectedOrigins.has(actualOrigin);
+  }
+  const list =
+    typeof expectedOrigins === 'string'
+      ? [expectedOrigins]
+      : (expectedOrigins as readonly string[]);
   for (const candidate of list) {
     if (!candidate || candidate === '*' || candidate === 'null') {
       continue;
@@ -447,6 +455,25 @@ export function isOriginAllowed(
     }
   }
   return false;
+}
+
+/**
+ * Wraps binary KMZ data already cloned/transferred by `postMessage` into a
+ * `Uint8Array` view without performing an extra `ArrayBuffer.slice()` copy.
+ */
+export function asReceivedUint8Array(input: KmzBinaryData | number[]): Uint8Array {
+  if (input instanceof Uint8Array) {
+    return input.byteOffset === 0 && input.byteLength === input.buffer.byteLength
+      ? input
+      : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  if (input instanceof ArrayBuffer) {
+    return new Uint8Array(input);
+  }
+  if (Array.isArray(input)) {
+    return Uint8Array.from(input);
+  }
+  throw new TypeError('Expected Uint8Array or ArrayBuffer for binary KMZ data.');
 }
 
 /**
@@ -472,7 +499,7 @@ export function toUint8Array(input: KmzBinaryData | number[]): Uint8Array {
  * Produces an isolated ArrayBuffer copy safe to pass in a postMessage
  * Transferable list without detaching caller-owned buffers.
  */
-export function toTransferableArrayBuffer(input: KmzBinaryData): ArrayBuffer {
+export function toTransferableArrayBuffer(input: KmzBinaryData | number[]): ArrayBuffer {
   if (input instanceof Uint8Array) {
     return input.buffer.slice(
       input.byteOffset,
@@ -481,6 +508,9 @@ export function toTransferableArrayBuffer(input: KmzBinaryData): ArrayBuffer {
   }
   if (input instanceof ArrayBuffer) {
     return input.slice(0);
+  }
+  if (Array.isArray(input)) {
+    return Uint8Array.from(input).buffer;
   }
   throw new TypeError('Expected Uint8Array or ArrayBuffer for transferable binary data.');
 }
