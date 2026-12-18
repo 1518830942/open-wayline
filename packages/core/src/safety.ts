@@ -8,7 +8,8 @@ import {
 import {
   bearingDeg,
   countDistinctExecutableWaypoints,
-  destinationPoint,
+  destinationPointInto,
+  getEgm96UndulationM,
   haversineDistanceM,
   isValidWgs84Coord,
   normalizeSignedAngleDeg,
@@ -17,13 +18,14 @@ import {
   preparePolygon2D,
   preparedPolygonSegmentIntervals,
   preparedPolygonSegmentIntervalsAligned,
-  resolveAltitude,
+  resolveEgm96AltScalar,
   wrapDeltaLngDeg,
   wrapLng180,
 } from './geodesy.js';
 import type {
   ElevationSample,
   FlightStats,
+  GeoPoint2D,
   Mission,
   NoFlyZone,
   SafetyDomain,
@@ -32,15 +34,6 @@ import type {
   SafetyValidatorOptions,
   Waypoint,
 } from './types.js';
-
-const ALL_DOMAINS: readonly SafetyDomain[] = [
-  'ALTITUDE_LIMIT',
-  'TERRAIN_CLEARANCE',
-  'SHUTTER_MOTION_BLUR',
-  'GIMBAL_LIMIT',
-  'NFZ_CONFLICT',
-  'BATTERY_ENDURANCE',
-];
 
 /**
  * 6-Domain Pre-Flight Safety Validator:
@@ -60,9 +53,35 @@ export function validateMissionSafety(
   const drone = getDroneProfile(mission.droneId);
   const issues: SafetyIssue[] = [];
   let seq = 0;
+  let errorCount = 0;
+  let warningCount = 0;
+  let infoCount = 0;
+  const domainStatus: Record<SafetyDomain, 'pass' | 'warning' | 'error'> = {
+    ALTITUDE_LIMIT: 'pass',
+    TERRAIN_CLEARANCE: 'pass',
+    SHUTTER_MOTION_BLUR: 'pass',
+    GIMBAL_LIMIT: 'pass',
+    NFZ_CONFLICT: 'pass',
+    BATTERY_ENDURANCE: 'pass',
+  };
 
   const pushIssue = (issue: Omit<SafetyIssue, 'id'>) => {
-    issues.push({ id: `safety_${++seq}`, ...issue });
+    const full = issue as SafetyIssue;
+    full.id = `safety_${++seq}`;
+    issues.push(full);
+    const sev = full.severity;
+    const dom = full.domain;
+    if (sev === 'error') {
+      errorCount++;
+      domainStatus[dom] = 'error';
+    } else if (sev === 'warning') {
+      warningCount++;
+      if (domainStatus[dom] === 'pass') {
+        domainStatus[dom] = 'warning';
+      }
+    } else {
+      infoCount++;
+    }
   };
 
   const maxAltitudeM = options?.maxAltitudeM ?? 120;
@@ -168,7 +187,10 @@ export function validateMissionSafety(
     });
   }
 
-  for (const wp of waypoints) {
+  const maxAltSuggestion = `Lower mission altitude to <= ${maxAltitudeM}m or obtain airspace authorization.`;
+  const maxServiceCeilingM = drone.flight.maxServiceCeilingM;
+  for (let wIdx = 0; wIdx < wpLen; wIdx++) {
+    const wp = waypoints[wIdx];
     if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) {
       pushIssue({
         domain: 'ALTITUDE_LIMIT',
@@ -185,32 +207,34 @@ export function validateMissionSafety(
     const profilePt = getProfileSample(wp.index);
     const effectiveAgl = profilePt ? profilePt.aglM : wp.alt;
     if (effectiveAgl > maxAltitudeM) {
+      const aglFixed = effectiveAgl.toFixed(1);
       pushIssue({
         domain: 'ALTITUDE_LIMIT',
         severity: 'error',
         code: 'MAX_ALTITUDE_EXCEEDED',
         title: `Altitude Limit Exceeded at WP #${wp.index + 1}`,
-        message: `Waypoint #${wp.index + 1} AGL altitude (${effectiveAgl.toFixed(1)}m) exceeds configured ceiling (${maxAltitudeM}m).`,
+        message: `Waypoint #${wp.index + 1} AGL altitude (${aglFixed}m) exceeds configured ceiling (${maxAltitudeM}m).`,
         waypointIndex: wp.index,
         position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
-        actualValue: Number(effectiveAgl.toFixed(1)),
+        actualValue: +aglFixed,
         limitValue: maxAltitudeM,
         unit: 'm',
-        suggestion: `Lower mission altitude to <= ${maxAltitudeM}m or obtain airspace authorization.`,
+        suggestion: maxAltSuggestion,
       });
     }
     const amsl = wp.egm96Alt ?? wp.alt;
-    if (amsl > drone.flight.maxServiceCeilingM) {
+    if (amsl > maxServiceCeilingM) {
+      const amslFixed = amsl.toFixed(0);
       pushIssue({
         domain: 'ALTITUDE_LIMIT',
         severity: 'error',
         code: 'SERVICE_CEILING_EXCEEDED',
         title: `Aircraft Service Ceiling Exceeded at WP #${wp.index + 1}`,
-        message: `AMSL altitude (${amsl.toFixed(0)}m) exceeds ${drone.name} service ceiling (${drone.flight.maxServiceCeilingM}m).`,
+        message: `AMSL altitude (${amslFixed}m) exceeds ${drone.name} service ceiling (${maxServiceCeilingM}m).`,
         waypointIndex: wp.index,
         position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
-        actualValue: Number(amsl.toFixed(0)),
-        limitValue: drone.flight.maxServiceCeilingM,
+        actualValue: +amslFixed,
+        limitValue: maxServiceCeilingM,
         unit: 'm',
       });
     }
@@ -253,7 +277,9 @@ export function validateMissionSafety(
       ? takeoff.alt
       : (takeoffGround ?? 0);
 
+  const heightMode = mission.config.heightMode;
   if (dem && waypoints.length >= 2) {
+    const scratchPt: GeoPoint2D = { lng: 0, lat: 0 };
 
     for (let i = 0; i < waypoints.length - 1; i++) {
       const a = waypoints[i];
@@ -272,25 +298,32 @@ export function validateMissionSafety(
       const brng = bearingDeg(a, b);
       for (let s = 1; s < steps; s++) {
         const frac = s / steps;
-        const pt = destinationPoint(a, horiz * frac, brng);
-        const groundEgm96 = sampleElevationEgm96(dem, pt.lng, pt.lat);
+        destinationPointInto(a.lng, a.lat, horiz * frac, brng, scratchPt);
+        const groundEgm96 = sampleElevationEgm96(
+          dem,
+          scratchPt.lng,
+          scratchPt.lat,
+        );
         if (groundEgm96 === undefined) continue;
         const interpAlt = a.alt + (b.alt - a.alt) * frac;
-        const resolved = resolveAltitude(interpAlt, mission.config.heightMode, {
-          lat: pt.lat,
-          lng: pt.lng,
-          takeoffEgm96AltM: takeoffEgm96,
-          groundEgm96AltM: groundEgm96,
-        });
+        const geoidN = getEgm96UndulationM(scratchPt.lat, scratchPt.lng);
+        const egm96AltM = resolveEgm96AltScalar(
+          interpAlt,
+          heightMode,
+          takeoffEgm96,
+          groundEgm96,
+          geoidN,
+        );
+        const aglAltM = egm96AltM - groundEgm96;
         if (
-          resolved.aglAltM < minTerrainClearanceM &&
-          (!worstTerrainSample || resolved.aglAltM < worstTerrainSample.aglM)
+          aglAltM < minTerrainClearanceM &&
+          (!worstTerrainSample || aglAltM < worstTerrainSample.aglM)
         ) {
           worstTerrainSample = {
-            aglM: resolved.aglAltM,
-            lng: pt.lng,
-            lat: pt.lat,
-            alt: resolved.egm96AltM,
+            aglM: aglAltM,
+            lng: scratchPt.lng,
+            lat: scratchPt.lat,
+            alt: egm96AltM,
             wpIdx: i,
           };
         }
@@ -325,10 +358,16 @@ export function validateMissionSafety(
   }
 
   // 3. SHUTTER_MOTION_BLUR
-  const maxSpeedUsed = waypoints.reduce((mx, wp) => {
-    const s = wp.speedMs ?? mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs;
-    return Number.isFinite(s) ? Math.max(mx, s) : mx;
-  }, Number.isFinite(mission.config.globalSpeedMs) ? mission.config.globalSpeedMs : drone.flight.defaultSpeedMs);
+  const fallbackCfgSpeed = mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs;
+  let maxSpeedUsed = Number.isFinite(mission.config.globalSpeedMs)
+    ? mission.config.globalSpeedMs
+    : drone.flight.defaultSpeedMs;
+  for (let i = 0; i < wpLen; i++) {
+    const s = waypoints[i].speedMs ?? fallbackCfgSpeed;
+    if (Number.isFinite(s) && s > maxSpeedUsed) {
+      maxSpeedUsed = s;
+    }
+  }
   const gsdM = Math.max(
     0.0005,
     (stats.estimatedGsdCm || computeGsdCm(50, drone.camera)) / 100,
@@ -541,12 +580,16 @@ export function validateMissionSafety(
         ? sampleElevationEgm96(dem, wp.lng, wp.lat)
         : undefined) ??
       takeoffEgm96;
-    return resolveAltitude(wp.alt, mission.config.heightMode, {
-      lat: wp.lat,
-      lng: wp.lng,
-      takeoffEgm96AltM: takeoffEgm96,
-      groundEgm96AltM: groundEgm96,
-    }).aglAltM;
+    const geoidN = getEgm96UndulationM(wp.lat, wp.lng);
+    return (
+      resolveEgm96AltScalar(
+        wp.alt,
+        heightMode,
+        takeoffEgm96,
+        groundEgm96,
+        geoidN,
+      ) - groundEgm96
+    );
   };
 
   const nfzMap = new Map<string, NoFlyZone>();
@@ -747,16 +790,15 @@ export function validateMissionSafety(
                 const midLat = ay + (by - ay) * tSample;
                 const midGround = sampleElevationEgm96(dem, midLng, midLat);
                 if (midGround !== undefined) {
-                  const midAgl = resolveAltitude(
-                    wp.alt + (next.alt - wp.alt) * tSample,
-                    mission.config.heightMode,
-                    {
-                      lat: midLat,
-                      lng: midLng,
-                      takeoffEgm96AltM: takeoffEgm96,
-                      groundEgm96AltM: midGround,
-                    },
-                  ).aglAltM;
+                  const midGeoidN = getEgm96UndulationM(midLat, midLng);
+                  const midAgl =
+                    resolveEgm96AltScalar(
+                      wp.alt + (next.alt - wp.alt) * tSample,
+                      heightMode,
+                      takeoffEgm96,
+                      midGround,
+                      midGeoidN,
+                    ) - midGround;
                   if (midAgl < spanMinAlt) spanMinAlt = midAgl;
                   if (midAgl > spanMaxAlt) spanMaxAlt = midAgl;
                 }
@@ -823,22 +865,6 @@ export function validateMissionSafety(
         'Increase flight speed moderately or split into two sorties for safe RTH margin.',
     });
   }
-
-  const domainStatus = {} as Record<SafetyDomain, 'pass' | 'warning' | 'error'>;
-  for (const domain of ALL_DOMAINS) {
-    const domIssues = issues.filter((i) => i.domain === domain);
-    if (domIssues.some((i) => i.severity === 'error')) {
-      domainStatus[domain] = 'error';
-    } else if (domIssues.some((i) => i.severity === 'warning')) {
-      domainStatus[domain] = 'warning';
-    } else {
-      domainStatus[domain] = 'pass';
-    }
-  }
-
-  const errorCount = issues.filter((i) => i.severity === 'error').length;
-  const warningCount = issues.filter((i) => i.severity === 'warning').length;
-  const infoCount = issues.filter((i) => i.severity === 'info').length;
 
   return {
     passed: errorCount === 0,

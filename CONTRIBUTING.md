@@ -30,7 +30,7 @@ npm run build
 # Run TypeScript typechecks across all 5 workspaces
 npm run typecheck
 
-# Run all unit & API integration tests (97/97 across 5 workspaces)
+# Run all unit & API integration tests (106/106 across 5 workspaces)
 npm test
 
 # Run the full 7-gate deterministic verification harness

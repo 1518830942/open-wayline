@@ -3,13 +3,20 @@ import {
   createSyntheticDemGrid,
   encodeRawGeoTiffDem,
   getDroneProfile,
+  planMission,
+  type MissionType,
+  type WaypointActionType,
 } from '@open-wayline/core';
 import { describe, expect, it } from 'vitest';
 import {
+  PACKED_ELEVATION_PROFILE_SYMBOL,
   WaylineWorkerClient,
   WorkerCancelledError,
   executeWorkerTask,
   isWorkerCancelledError,
+  packCompileKmzResultToSoA,
+  packCompiledWaylineToSoA,
+  unpackCompiledWaylineFromSoA,
   type WorkerRequest,
 } from '../src/index.js';
 
@@ -407,6 +414,214 @@ describe('WaylineWorkerClient (Fallback & Latest-Wins Cancellation)', () => {
       ).toBe(true);
 
       client.dispose();
+    } finally {
+      (globalThis as unknown as { Worker: unknown }).Worker = origWorker;
+    }
+  });
+
+  it('losslessly packs & transfers CompiledWayline and CompileKmzResult via zero-copy SoA ArrayBuffer across all 9 mission modes and edge cases', async () => {
+    const allModes: MissionType[] = [
+      'waypoint',
+      'mapping2d',
+      'mapping3d',
+      'mappingStrip',
+      'facade',
+      'mappingPrism',
+      'mappingCylinder',
+      'surfaceInspect',
+      'targetDetection',
+    ];
+    const dem = createSyntheticDemGrid(CENTER, { resolution: 12 });
+
+    for (const mode of allModes) {
+      const m = createDefaultMission(mode, CENTER);
+      if (mode === 'mapping2d') {
+        m.config.heightMode = 'aboveGroundLevel';
+      }
+      const original = planMission(m, { elevationGrid: dem });
+      const { envelope, slabBuffer } = packCompiledWaylineToSoA(original);
+      expect(slabBuffer.byteLength).toBeGreaterThan(0);
+      expect(envelope.waypoints.length).toBe(original.waypoints.length);
+
+      // Real V8 structuredClone with zero-copy ArrayBuffer transfer (detaches source slabBuffer!)
+      const transferred = structuredClone(envelope, { transfer: [slabBuffer] });
+      expect(slabBuffer.byteLength).toBe(0);
+
+      const unpacked = unpackCompiledWaylineFromSoA(transferred);
+      expect(
+        (unpacked.stats as unknown as Record<symbol, unknown>)[
+          PACKED_ELEVATION_PROFILE_SYMBOL
+        ],
+      ).toBeInstanceOf(Float64Array);
+      expect(unpacked).toEqual(original);
+    }
+
+    // Exhaustive edge-case Waypoint / WaypointAction / POI / undefined vs 0 / non-aliasing check
+    const edgeMission = createDefaultMission('waypoint', CENTER);
+    const allActionTypes: WaypointActionType[] = [
+      'takePhoto',
+      'startRecord',
+      'stopRecord',
+      'focus',
+      'zoom',
+      'customDirName',
+      'gimbalRotate',
+      'gimbalEvenlyRotate',
+      'rotateYaw',
+      'hover',
+      'accurateShoot',
+      'orientedShoot',
+      'panoShot',
+      'recordPointCloud',
+    ];
+    const baseCompiled = planMission(edgeMission);
+    baseCompiled.waypoints = [
+      {
+        id: 'wp_01', // leading-zero ID must NOT collapse to "wp_1"
+        index: 0,
+        lng: CENTER.lng,
+        lat: CENTER.lat,
+        alt: 45.5,
+        ellipsoidAlt: 0, // explicit 0 vs undefined
+        useGlobalSpeed: false,
+        useStraightLine: true,
+        headingMode: 'towardPOI',
+        turnMode: 'coordinateTurn',
+        turnDampingDistM: 8.4,
+        gimbalYawDeg: 0,
+        poiPoint: { lng: CENTER.lng + 0.001, lat: CENTER.lat - 0.001, alt: 12.3 },
+        label: 'Tower Crown A',
+        actions: allActionTypes.map((type, idx) => ({
+          id: idx === 0 ? 'act_01' : `custom_act_${type}`,
+          type,
+          ...(idx % 2 === 0
+            ? {
+                gimbalPitchDeg: -35,
+                gimbalYawDeg: 0,
+                gimbalRollDeg: 0,
+                aircraftHeadingDeg: 180,
+                focalLengthMm: 24,
+                zoomRatio: 2.5,
+                useFocalFactor: idx % 4 === 0,
+                hoverTimeSec: 4,
+                fileSuffix: 'north_wall',
+                directoryName: 'facade_dir',
+                payloadLensIndex: 'wide,ir',
+                useGlobalPayloadLensIndex: true,
+                targetPoint: { lng: 113.94, lat: 22.54, alt: 30 },
+                panoMode: 'panoShot_180',
+                orientedPhotoMode: 'lowLightSmartShooting',
+                imageWidthPx: 5280,
+                imageHeightPx: 3956,
+                afPos: 120,
+                focusX: 0.5,
+                focusY: 0.5,
+              }
+            : {}),
+        })),
+      },
+      {
+        id: 'uuid-custom-second',
+        index: 7, // non-contiguous index
+        lng: CENTER.lng + 0.0008,
+        lat: CENTER.lat + 0.0008,
+        alt: 60,
+        useGlobalSpeed: true,
+        useStraightLine: false,
+        actions: [],
+      },
+      {
+        id: 'uuid-custom-third',
+        index: 9,
+        lng: CENTER.lng + 0.0015,
+        lat: CENTER.lat + 0.0012,
+        alt: 62,
+        actions: [],
+      },
+    ];
+
+    const { envelope: edgeEnv, slabBuffer: edgeSlab } =
+      packCompiledWaylineToSoA(baseCompiled);
+    const edgeTransferred = structuredClone(edgeEnv, { transfer: [edgeSlab] });
+    const edgeUnpacked = unpackCompiledWaylineFromSoA(edgeTransferred);
+    expect(edgeUnpacked).toEqual(baseCompiled);
+    expect('egm96Alt' in edgeUnpacked.waypoints[0]!).toBe(false);
+    expect('poiPoint' in edgeUnpacked.waypoints[1]!).toBe(false);
+
+    // Mutating actions on waypoint[1] must NEVER alias waypoint[2].actions
+    edgeUnpacked.waypoints[1]!.actions.push({ id: 'mut_1', type: 'takePhoto' });
+    expect(edgeUnpacked.waypoints[2]!.actions).toHaveLength(0);
+
+    // Verify end-to-end WaylineWorkerClient unwrapping SoA envelopes for plan & compileKmz
+    class SoATransferMockWorker {
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      onerror: ((e: Event) => void) | null = null;
+
+      postMessage(data: WorkerRequest, transfer?: Transferable[]) {
+        const clonedReq = structuredClone(data, { transfer: transfer ?? [] });
+        setTimeout(async () => {
+          const { result, transferables } = await executeWorkerTask(
+            clonedReq.method,
+            clonedReq.payload,
+          );
+          if (clonedReq.method === 'plan') {
+            const p = packCompiledWaylineToSoA(
+              result as Awaited<ReturnType<typeof executeWorkerTask<'plan'>>>['result'],
+            );
+            const wire = structuredClone(
+              { id: clonedReq.id, ok: true, result: p.envelope },
+              { transfer: [p.slabBuffer] },
+            );
+            this.onmessage?.({ data: wire } as MessageEvent);
+            return;
+          }
+          if (clonedReq.method === 'compileKmz') {
+            const pk = packCompileKmzResultToSoA(
+              result as Awaited<ReturnType<typeof executeWorkerTask<'compileKmz'>>>['result'],
+            );
+            const wire = structuredClone(
+              { id: clonedReq.id, ok: true, result: pk.envelope },
+              { transfer: pk.transferables },
+            );
+            this.onmessage?.({ data: wire } as MessageEvent);
+            return;
+          }
+          const wire = structuredClone(
+            { id: clonedReq.id, ok: true, result },
+            { transfer: transferables },
+          );
+          this.onmessage?.({ data: wire } as MessageEvent);
+        }, 1);
+      }
+
+      terminate() {}
+    }
+
+    const origWorker = globalThis.Worker;
+    (globalThis as unknown as { Worker: unknown }).Worker = SoATransferMockWorker;
+    try {
+      const soaClient = new WaylineWorkerClient({
+        workerFactory: () => new SoATransferMockWorker() as unknown as Worker,
+      });
+      const fallbackClient = new WaylineWorkerClient({ useFallback: true });
+      const testMission = createDefaultMission('mapping3d', CENTER);
+
+      const [soaPlanned, fbPlanned] = await Promise.all([
+        soaClient.plan(testMission),
+        fallbackClient.plan(testMission),
+      ]);
+      expect(soaPlanned).toEqual(fbPlanned);
+
+      const [soaKmz, fbKmz] = await Promise.all([
+        soaClient.compileKmz(testMission, { djiStrictMode: true }),
+        fallbackClient.compileKmz(testMission, { djiStrictMode: true }),
+      ]);
+      expect(soaKmz.compiled).toEqual(fbKmz.compiled);
+      expect(soaKmz.djiCompliance).toEqual(fbKmz.djiCompliance);
+      expect(soaKmz.kmzBytes.byteLength).toBeGreaterThan(200);
+
+      soaClient.dispose();
+      fallbackClient.dispose();
     } finally {
       (globalThis as unknown as { Worker: unknown }).Worker = origWorker;
     }

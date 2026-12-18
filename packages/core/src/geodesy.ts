@@ -154,6 +154,7 @@ export interface EnuFrame {
   toEnuXY(lng: number, lat: number, alt?: number): Point2D;
   toWgs84(enu: EnuPoint): GeoPoint3D;
   toWgs84XY(east: number, north: number): GeoPoint2D;
+  toWgs84XYInto(east: number, north: number, out: GeoPoint2D): GeoPoint2D;
 }
 
 class CachedEnuFrame implements EnuFrame {
@@ -254,12 +255,18 @@ class CachedEnuFrame implements EnuFrame {
   }
 
   toWgs84XY(east: number, north: number): GeoPoint2D {
+    return this.toWgs84XYInto(east, north, { lng: 0, lat: 0 });
+  }
+
+  toWgs84XYInto(east: number, north: number, out: GeoPoint2D): GeoPoint2D {
     const x = this.ox - this.sinLng * east - this.sinLatCosLng * north;
     const y = this.oy + this.cosLng * east - this.sinLatSinLng * north;
     const z = this.oz + this.cosLat * north;
     const p = Math.sqrt(x * x + y * y);
     if (p < 1e-10) {
-      return { lng: 0, lat: z >= 0 ? 90 : -90 };
+      out.lng = 0;
+      out.lat = z >= 0 ? 90 : -90;
+      return out;
     }
     let u = z * WGS84_A;
     let v = p * WGS84_B;
@@ -275,10 +282,9 @@ class CachedEnuFrame implements EnuFrame {
     cosT = v * invHyp;
     numLat = z + WGS84_EP2_B * sinT * sinT * sinT;
     denLat = p - WGS84_E2_A * cosT * cosT * cosT;
-    return {
-      lng: Math.atan2(y, x) * RAD_TO_DEG,
-      lat: Math.atan2(numLat, denLat) * RAD_TO_DEG,
-    };
+    out.lng = Math.atan2(y, x) * RAD_TO_DEG;
+    out.lat = Math.atan2(numLat, denLat) * RAD_TO_DEG;
+    return out;
   }
 }
 
@@ -418,25 +424,42 @@ export function destinationPoint(
   distanceM: number,
   bearingDegVal: number,
 ): GeoPoint2D {
-  const angularDist = distanceM / EARTH_MEAN_RADIUS_M;
-  const brng = degToRad(bearingDegVal);
-  const lat1 = degToRad(origin.lat);
-  const lng1 = degToRad(origin.lng);
+  return destinationPointInto(origin.lng, origin.lat, distanceM, bearingDegVal, {
+    lng: 0,
+    lat: 0,
+  });
+}
 
-  const sinLat2 =
-    Math.sin(lat1) * Math.cos(angularDist) +
-    Math.cos(lat1) * Math.sin(angularDist) * Math.cos(brng);
-  const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
+/** Zero-allocation destination point writing into a caller-supplied `out` object. */
+export function destinationPointInto(
+  startLng: number,
+  startLat: number,
+  distanceM: number,
+  bearingDegVal: number,
+  out: GeoPoint2D,
+): GeoPoint2D {
+  const angularDist = distanceM / EARTH_MEAN_RADIUS_M;
+  const brng = bearingDegVal * DEG_TO_RAD;
+  const lat1 = startLat * DEG_TO_RAD;
+  const lng1 = startLng * DEG_TO_RAD;
+
+  const sinLat1 = Math.sin(lat1);
+  const cosLat1 = Math.cos(lat1);
+  const sinAd = Math.sin(angularDist);
+  const cosAd = Math.cos(angularDist);
+
+  const sinLat2 = sinLat1 * cosAd + cosLat1 * sinAd * Math.cos(brng);
+  const clampedSinLat2 = sinLat2 < -1 ? -1 : sinLat2 > 1 ? 1 : sinLat2;
+  const lat2 = Math.asin(clampedSinLat2);
   const lng2 =
     lng1 +
     Math.atan2(
-      Math.sin(brng) * Math.sin(angularDist) * Math.cos(lat1),
-      Math.cos(angularDist) - Math.sin(lat1) * Math.sin(lat2),
+      Math.sin(brng) * sinAd * cosLat1,
+      cosAd - sinLat1 * Math.sin(lat2),
     );
-  return {
-    lng: ((radToDeg(lng2) + 540) % 360) - 180,
-    lat: radToDeg(lat2),
-  };
+  out.lng = ((lng2 * RAD_TO_DEG + 540) % 360) - 180;
+  out.lat = lat2 * RAD_TO_DEG;
+  return out;
 }
 
 export interface Point2D {
@@ -1083,6 +1106,29 @@ export interface ResolvedAltitudes {
 }
 
 /**
+ * Zero-allocation scalar resolver returning EGM96 orthometric altitude in meters.
+ */
+export function resolveEgm96AltScalar(
+  altitudeM: number,
+  fromMode: HeightMode,
+  takeoffEgm96AltM: number,
+  groundEgm96AltM: number,
+  geoidN: number,
+): number {
+  switch (fromMode) {
+    case 'relativeToStartPoint':
+      return takeoffEgm96AltM + altitudeM;
+    case 'EGM96':
+      return altitudeM;
+    case 'WGS84':
+      return altitudeM - geoidN;
+    case 'aboveGroundLevel':
+    case 'realTimeFollowSurface':
+      return groundEgm96AltM + altitudeM;
+  }
+}
+
+/**
  * Resolves an altitude value from any of the 5 OpenWayline/WPML height modes
  * into all vertical datums simultaneously.
  */
@@ -1093,23 +1139,13 @@ export function resolveAltitude(
 ): ResolvedAltitudes {
   const N = getEgm96UndulationM(ctx.lat, ctx.lng);
   const groundEgm96 = ctx.groundEgm96AltM ?? ctx.takeoffEgm96AltM;
-
-  let egm96AltM: number;
-  switch (fromMode) {
-    case 'relativeToStartPoint':
-      egm96AltM = ctx.takeoffEgm96AltM + altitudeM;
-      break;
-    case 'EGM96':
-      egm96AltM = altitudeM;
-      break;
-    case 'WGS84':
-      egm96AltM = altitudeM - N;
-      break;
-    case 'aboveGroundLevel':
-    case 'realTimeFollowSurface':
-      egm96AltM = groundEgm96 + altitudeM;
-      break;
-  }
+  const egm96AltM = resolveEgm96AltScalar(
+    altitudeM,
+    fromMode,
+    ctx.takeoffEgm96AltM,
+    groundEgm96,
+    N,
+  );
 
   return {
     egm96AltM,

@@ -6,28 +6,38 @@ import {
 } from './fov.js';
 import {
   bearingDeg,
-  destinationPoint,
+  destinationPointInto,
+  getEgm96UndulationM,
   haversineDistanceM,
   isValidWgs84Coord,
   polygonAreaSqm,
-  resolveAltitude,
+  resolveEgm96AltScalar,
 } from './geodesy.js';
 import type {
   DroneProfile,
   ElevationGrid,
   ElevationSample,
   FlightStats,
+  GeoPoint2D,
   Mission,
   SegmentActionTrigger,
   Waypoint,
 } from './types.js';
+
+function finiteOr(val: number | undefined, fallback: number): number {
+  return val !== undefined && Number.isFinite(val) ? val : fallback;
+}
+
+function finiteNonNeg(val: number | undefined, fallback = 0): number {
+  return val !== undefined && Number.isFinite(val) ? Math.max(0, val) : fallback;
+}
 
 function estimateActionDurationSec(wp: Waypoint): number {
   let total = 0;
   for (const act of wp.actions) {
     switch (act.type) {
       case 'hover':
-        total += Math.max(0, act.hoverTimeSec ?? 2);
+        total += finiteNonNeg(act.hoverTimeSec, 2);
         break;
       case 'panoShot':
         total += 12;
@@ -70,57 +80,78 @@ function countExplicitPhotoActions(waypoints: Waypoint[]): number {
 }
 
 function estimateMissionAreaSqm(mission: Mission): number {
+  let rawArea = 0;
   switch (mission.type) {
     case 'mapping2d':
     case 'mapping3d':
-      return mission.areaParams ? polygonAreaSqm(mission.areaParams.polygon) : 0;
+      rawArea = mission.areaParams ? polygonAreaSqm(mission.areaParams.polygon) : 0;
+      break;
     case 'mappingStrip': {
       const sp = mission.stripParams;
       if (!sp || sp.polyline.length < 2) return 0;
       let len = 0;
       for (let i = 0; i < sp.polyline.length - 1; i++) {
-        len += haversineDistanceM(sp.polyline[i], sp.polyline[i + 1]);
+        const a = sp.polyline[i];
+        const b = sp.polyline[i + 1];
+        if (isValidWgs84Coord(a.lng, a.lat) && isValidWgs84Coord(b.lng, b.lat)) {
+          len += haversineDistanceM(a, b);
+        }
       }
-      return len * (Math.max(0, sp.leftExtendM) + Math.max(0, sp.rightExtendM));
+      rawArea = len * (finiteNonNeg(sp.leftExtendM) + finiteNonNeg(sp.rightExtendM));
+      break;
     }
     case 'facade': {
       const fp = mission.facadeParams;
       if (!fp || fp.baseline.length < 2) return 0;
       let len = 0;
       for (let i = 0; i < fp.baseline.length - 1; i++) {
-        len += haversineDistanceM(fp.baseline[i], fp.baseline[i + 1]);
+        const a = fp.baseline[i];
+        const b = fp.baseline[i + 1];
+        if (isValidWgs84Coord(a.lng, a.lat) && isValidWgs84Coord(b.lng, b.lat)) {
+          len += haversineDistanceM(a, b);
+        }
       }
-      return len * Math.max(0, fp.topHeightM - fp.bottomHeightM);
+      rawArea =
+        len *
+        Math.max(0, finiteOr(fp.topHeightM, 0) - finiteOr(fp.bottomHeightM, 0));
+      break;
     }
     case 'mappingCylinder': {
       const cp = mission.solidParams;
       if (!cp) return 0;
-      return (
+      rawArea =
         2 *
         Math.PI *
-        Math.max(0, cp.radiusM) *
-        Math.max(0, cp.topHeightM - cp.bottomHeightM)
-      );
+        finiteNonNeg(cp.radiusM) *
+        Math.max(0, finiteOr(cp.topHeightM, 0) - finiteOr(cp.bottomHeightM, 0));
+      break;
     }
     case 'mappingPrism': {
       const pp = mission.solidParams;
       if (!pp || !pp.footprint || pp.footprint.length < 3) return 0;
       let perim = 0;
       for (let i = 0; i < pp.footprint.length; i++) {
-        perim += haversineDistanceM(
-          pp.footprint[i],
-          pp.footprint[(i + 1) % pp.footprint.length],
-        );
+        const a = pp.footprint[i];
+        const b = pp.footprint[(i + 1) % pp.footprint.length];
+        if (isValidWgs84Coord(a.lng, a.lat) && isValidWgs84Coord(b.lng, b.lat)) {
+          perim += haversineDistanceM(a, b);
+        }
       }
-      return perim * Math.max(0, pp.topHeightM - pp.bottomHeightM);
+      rawArea =
+        perim *
+        Math.max(0, finiteOr(pp.topHeightM, 0) - finiteOr(pp.bottomHeightM, 0));
+      break;
     }
     case 'targetDetection':
-      return mission.patrolParams?.mode === 'area'
-        ? polygonAreaSqm(mission.patrolParams.polygon)
-        : 0;
+      rawArea =
+        mission.patrolParams?.mode === 'area'
+          ? polygonAreaSqm(mission.patrolParams.polygon)
+          : 0;
+      break;
     default:
       return 0;
   }
+  return Number.isFinite(rawArea) && rawArea >= 0 ? rawArea : 0;
 }
 
 export function computeFlightStats(
@@ -129,6 +160,7 @@ export function computeFlightStats(
   drone: DroneProfile,
   elevationGrid?: ElevationGrid,
   actionTriggers?: SegmentActionTrigger[],
+  preSampledGround = false,
 ): FlightStats {
   if (waypoints.length === 0) {
     return {
@@ -172,21 +204,25 @@ export function computeFlightStats(
   let legAccumulatorSec = 0;
   const batterySplitWaypointIndices: number[] = [];
 
+  const heightMode = mission.config.heightMode;
   const firstWp = waypoints[0];
-  const firstGround = isValidWgs84Coord(firstWp.lng, firstWp.lat)
-    ? sampleElevationEgm96(elevationGrid, firstWp.lng, firstWp.lat)
-    : undefined;
-  const firstResolved = resolveAltitude(
+  const firstGround =
+    preSampledGround && isValidWgs84Coord(firstWp.lng, firstWp.lat)
+      ? Number.isFinite(firstWp.groundAlt)
+        ? firstWp.groundAlt
+        : undefined
+      : isValidWgs84Coord(firstWp.lng, firstWp.lat)
+        ? sampleElevationEgm96(elevationGrid, firstWp.lng, firstWp.lat)
+        : undefined;
+  const firstGeoidN = getEgm96UndulationM(firstWp.lat, firstWp.lng);
+  const firstResolvedEgm96 = resolveEgm96AltScalar(
     Number.isFinite(firstWp.alt) ? firstWp.alt : 0,
-    mission.config.heightMode,
-    {
-      lat: firstWp.lat,
-      lng: firstWp.lng,
-      takeoffEgm96AltM: takeoffEgm96,
-      groundEgm96AltM: firstGround,
-    },
+    heightMode,
+    takeoffEgm96,
+    firstGround ?? takeoffEgm96,
+    firstGeoidN,
   );
-  const firstEgm96 = firstWp.egm96Alt ?? firstResolved.egm96AltM;
+  const firstEgm96 = firstWp.egm96Alt ?? firstResolvedEgm96;
   // Relative vertical climb above takeoff elevation (fixes high-altitude EGM96/WGS84 fake sea-level climb, C-12)
   const relativeTakeoffClimbM = Math.max(
     0,
@@ -251,19 +287,23 @@ export function computeFlightStats(
         ? waypoints[waypointIndex]!.groundAlt
         : undefined;
     const groundEgm96 =
-      (isValidWgs84Coord(lng, lat)
-        ? sampleElevationEgm96(elevationGrid, lng, lat)
-        : undefined) ??
-      wpGround ??
-      takeoffEgm96;
-    const resolved = resolveAltitude(safeAlt, mission.config.heightMode, {
-      lat,
-      lng,
-      takeoffEgm96AltM: takeoffEgm96,
-      groundEgm96AltM: groundEgm96,
-    });
-    const flightMsl = resolved.egm96AltM;
-    const aglM = resolved.aglAltM;
+      preSampledGround && waypointIndex !== undefined
+        ? (wpGround ?? takeoffEgm96)
+        : ((isValidWgs84Coord(lng, lat)
+            ? sampleElevationEgm96(elevationGrid, lng, lat)
+            : undefined) ??
+          wpGround ??
+          takeoffEgm96);
+    const geoidN = getEgm96UndulationM(lat, lng);
+    const flightMsl = resolveEgm96AltScalar(
+      safeAlt,
+      heightMode,
+      takeoffEgm96,
+      groundEgm96,
+      geoidN,
+    );
+    const flightWgs84 = flightMsl + geoidN;
+    const aglM = flightMsl - groundEgm96;
     if (flightMsl < minAltitudeM) minAltitudeM = flightMsl;
     if (flightMsl > maxAltitudeM) maxAltitudeM = flightMsl;
     if (aglM < minAglM) minAglM = aglM;
@@ -273,7 +313,7 @@ export function computeFlightStats(
       lng,
       lat,
       flightAltM: Math.round(flightMsl * 100) / 100,
-      flightEllipsoidAltM: Math.round(resolved.wgs84AltM * 100) / 100,
+      flightEllipsoidAltM: Math.round(flightWgs84 * 100) / 100,
       groundAltM: Math.round(groundEgm96 * 100) / 100,
       aglM: Math.round(aglM * 100) / 100,
       waypointIndex,
@@ -300,6 +340,8 @@ export function computeFlightStats(
     mission.config.globalSpeedMs > 0
       ? mission.config.globalSpeedMs
       : drone.flight.defaultSpeedMs;
+
+  const scratchPt: GeoPoint2D = { lng: 0, lat: 0 };
 
   for (let i = 0; i < waypoints.length - 1; i++) {
     const a = waypoints[i];
@@ -360,17 +402,17 @@ export function computeFlightStats(
       const brng = bearingDeg(a, b);
       let worstLegSample: ElevationSample | null = null;
 
+      const aSafeAlt = Number.isFinite(a.alt) ? a.alt : 0;
+      const dSafeAlt = (Number.isFinite(b.alt) ? b.alt : 0) - aSafeAlt;
+
       for (let s = 1; s < steps; s++) {
         const frac = s / steps;
-        const pt = destinationPoint(a, horiz * frac, brng);
-        const interpAlt =
-          (Number.isFinite(a.alt) ? a.alt : 0) +
-          ((Number.isFinite(b.alt) ? b.alt : 0) - (Number.isFinite(a.alt) ? a.alt : 0)) *
-            frac;
+        destinationPointInto(a.lng, a.lat, horiz * frac, brng, scratchPt);
+        const interpAlt = aSafeAlt + dSafeAlt * frac;
         const prevMinAgl = minAglM;
         const sample = computeSampleAt(
-          pt.lng,
-          pt.lat,
+          scratchPt.lng,
+          scratchPt.lat,
           interpAlt,
           cumulativeDistM + dist3d * frac,
         );
@@ -566,24 +608,30 @@ export function computeFlightStats(
         : 80,
     );
   } else {
-    const avgAgl =
-      elevationProfile.reduce((s, p) => s + Math.max(1, p.aglM), 0) /
-      Math.max(1, elevationProfile.length);
-    gsdDistM = avgAgl;
+    let aglSum = 0;
+    for (let i = 0; i < elevationProfile.length; i++) {
+      const agl = elevationProfile[i].aglM;
+      aglSum += agl > 1 ? agl : 1;
+    }
+    gsdDistM = aglSum / Math.max(1, elevationProfile.length);
   }
 
-  const estimatedGsdCm = computeGsdCm(gsdDistM, drone.camera);
-  const estimatedBatteryPct = (estimatedDurationSec / fullFlightSec) * 100;
+  const safeDurSec = finiteNonNeg(estimatedDurationSec);
+  const safeTotalDistM = finiteNonNeg(totalDistanceM);
+  const safeHorizDistM = finiteNonNeg(horizontalDistanceM);
+  const safeVertDistM = finiteNonNeg(verticalDistanceM);
+  const estimatedGsdCm = finiteNonNeg(computeGsdCm(gsdDistM, drone.camera));
+  const estimatedBatteryPct = finiteNonNeg((safeDurSec / fullFlightSec) * 100);
   const recommendedBatteries = Math.max(
     1,
-    Math.ceil(estimatedDurationSec / usableFlightSec),
+    Math.ceil(safeDurSec / usableFlightSec),
   );
 
   return {
-    totalDistanceM: Number(totalDistanceM.toFixed(1)),
-    horizontalDistanceM: Number(horizontalDistanceM.toFixed(1)),
-    verticalDistanceM: Number(verticalDistanceM.toFixed(1)),
-    estimatedDurationSec: Number(estimatedDurationSec.toFixed(1)),
+    totalDistanceM: Number(safeTotalDistM.toFixed(1)),
+    horizontalDistanceM: Number(safeHorizDistM.toFixed(1)),
+    verticalDistanceM: Number(safeVertDistM.toFixed(1)),
+    estimatedDurationSec: Number(safeDurSec.toFixed(1)),
     waypointCount: waypoints.length,
     photoCount: photogrammetryPhotos,
     estimatedGsdCm: Number(estimatedGsdCm.toFixed(2)),

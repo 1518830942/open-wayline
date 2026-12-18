@@ -70,6 +70,7 @@ import { zh } from '../i18n/zh';
 import {
   getAllowedGizmoAxesForMission,
   getWaypointVisualAlt,
+  partitionWaylinePolylines,
 } from '../cesium/sceneController';
 
 const ALL_MISSION_TYPES: MissionType[] = [
@@ -630,5 +631,49 @@ describe('OpenWayline Web Studio helpers & hardening', () => {
     applyAreaAltitudeM(25);
     expect(mission.value.areaParams?.altitudeM).toBe(25);
     expect(mission.value.areaParams?.targetGsdCm).toBeLessThan(1.5);
+  });
+
+  it('eliminates 2x duplicate spine polylines on single-pass missions and emits only 2-point inter-pass transition connectors on multi-pass missions', () => {
+    // 1. Single-pass 5,000-WP mission -> 1 passPolyline, 0 transitionSegments (cuts polyline VBO vertices in half!)
+    const pts5k = Array.from({ length: 5000 }, (_, i) => i);
+    const wpsSingle = Array.from({ length: 5000 }, () => ({ passIndex: 0 }));
+    const singleRes = partitionWaylinePolylines(pts5k, wpsSingle);
+    expect(singleRes.passPolylines).toHaveLength(1);
+    expect(singleRes.passPolylines[0]!.positions).toBe(pts5k);
+    expect(singleRes.transitionSegments).toHaveLength(0);
+
+    // 2. 5-way oblique (5 passes x 1,000 WPs = 5,000 WPs) -> 5 passPolylines + 4 two-point connectors (5,008 total vertices vs 10,000!)
+    const wps5Way = Array.from({ length: 5000 }, (_, i) => ({
+      passIndex: Math.floor(i / 1000),
+    }));
+    const multiRes = partitionWaylinePolylines(pts5k, wps5Way);
+    expect(multiRes.passPolylines).toHaveLength(5);
+    expect(multiRes.transitionSegments).toEqual([
+      [999, 1000],
+      [1999, 2000],
+      [2999, 3000],
+      [3999, 4000],
+    ]);
+
+    // 3. Non-monotonic pass revisit (0 -> 0 -> 1 -> 1 -> 0 -> 0) stays contiguous without false cross-map chords
+    const pts6 = ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'];
+    const wpsRevisit = [
+      { passIndex: 0 },
+      { passIndex: 0 },
+      { passIndex: 1 },
+      { passIndex: 1 },
+      { passIndex: 0 },
+      { passIndex: 0 },
+    ];
+    const revisitRes = partitionWaylinePolylines(pts6, wpsRevisit);
+    expect(revisitRes.passPolylines).toEqual([
+      { passIndex: 0, positions: ['p0', 'p1'] },
+      { passIndex: 1, positions: ['p2', 'p3'] },
+      { passIndex: 0, positions: ['p4', 'p5'] },
+    ]);
+    expect(revisitRes.transitionSegments).toEqual([
+      ['p1', 'p2'],
+      ['p3', 'p4'],
+    ]);
   });
 });

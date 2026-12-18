@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.1] - 2026-12-19
+
+**Profile-Guided Optimization Release.** Following real `200 µs` V8 CPU/Heap/GC sampling in Node.js 22 and Chrome DevTools Protocol profiling in WebGL 2.0 headless Chrome (Apple M1), `v1.3.1` removes the top remaining CPU, heap-churn, GC, and worker-IPC bottlenecks left after `v1.3.0` while keeping WPML 1.0.6 output, compliance rules, safety checks, and geodetic accuracy identical. The automated suite grew from `101` to **`106/106`** tests (`53 core + 7 worker + 13 sdk + 18 server + 15 web`).
+
+### Six profile-guided optimizations
+
+1. **Zero-copy Transferable Structure-of-Arrays (SoA) worker codec (`@open-wayline/worker`, `@open-wayline/web`)**: Packed waypoint, action, trigger, and elevation numeric columns into a single 8-byte-aligned `ArrayBuffer` slab transferred zero-copy across `postMessage` (`packages/worker/src/soaCodec.ts`), with pattern-compressed sequential IDs and direct typed-array reads inside the Elevation Profile chart (`BottomDrawer.vue`, zero intermediate elevation sample allocations during slider scrubs). In 60 rapid edits on a 4,951-waypoint 3D oblique mission, Main-Thread worker-receive CPU fell **`-81.3%`** (`448.6 → 83.9 ms`, or **`-73.2%`** including flyweight unpacking) with **`-71.6%`** less heap, Worker send CPU fell **`-72.6%`** (`372.6 → 102.1 ms`), and total active CPU dropped **`-28.8%`** on the main thread and **`-38.2%`** in the worker.
+2. **Zero-decode byte-level WPML compliance & 16-byte SWAR UTF-8 validator (`@open-wayline/core`)**: Eliminated upfront UTF-16 `TextDecoder.decode` copies and regex pre-scans from `validateDjiWpmlCompliance` in favor of a 16-byte word-at-a-time UTF-8 XML 1.0 validator (`hasIllegalXml10Utf8Bytes`) and lazy CDATA/entity scanning. Compliance heap churn dropped **`-94.8%`** on 5,000-waypoint archives (`26.50 → 1.38 MB`, peak heap `-81.1%`) and **`-92.1%`** on 10,000-waypoint archives (`21.54 → 1.71 MB`, peak heap `-81.5%`), while strict compliance runtime improved **`1.43x`** (`90.3 → 63.4 ms` at 5,000 WPs) and **`1.37x`** (`78.2 → 56.9 ms` at 10,000 WPs).
+3. **Direct structural self-audit inside `compileMissionToKmz` (`@open-wayline/core`)**: Added `verifyCompiledWaylinesDjiCompliance` so `compileMissionToKmz` audits compiled folder/waypoint structures directly instead of re-tokenizing 20–25 MiB of freshly emitted XML bytes, producing 100% deep-equal compliance reports (verified across 128 adversarial equivalence checks, including hardened non-finite duration/image-dimension parity). Strict KMZ compile speed roughly **doubled**—**`2.07x`** at 5,000 WPs (`144.9 → 70.1 ms`) and **`1.84x`** at 10,000 WPs (`128.9 → 70.1 ms`), pushing native C `node:zlib` DEFLATE into the `#1` CPU spot.
+4. **Reduced young-generation GC churn in cold mission planning (`@open-wayline/core`)**: Removed tuple-iterator destructuring in DEM raster sampling, added zero-allocation geodetic/altitude helpers (`EnuFrame.toWgs84XYInto`, `destinationPointInto`, `resolveEgm96AltScalar`), eliminated duplicate waypoint DEM lookups in flight stats, and replaced multi-pass filter/spread allocations in `validateMissionSafety` with incremental counters. Cold planning heap dropped **`-35%` to `-41%`** per mission, speeds rose **`1.29x–1.49x`** (5,000-WP terrain-following survey `4.11 → 2.88 ms`; 5,000-WP prism orbit `5.78 → 3.89 ms`; 10,000-WP 3D oblique `10.11 → 7.87 ms`), and max young-gen GC pauses dropped sharply (`9.58 → 1.38 ms` on 5,000-WP terrain-following surveys).
+5. **Deduplicated CesiumJS polyline geometry & lazy ground positions (`@open-wayline/web`)**: Added `partitionWaylinePolylines` to omit duplicate full-spine polylines on single-pass routes and emit only 2-point inter-pass connectors on multi-pass routes (cutting encoded vertices by `49.9%`, `9,902 → 4,959` on 5-way oblique surveys), and made ground `Cartesian3` positions lazy (`getWaypointGroundPosition`). Reduced `PolylineCollection.update` CPU by **`-38.1%`** (`274.7 → 170.0 ms`), `renderMission` CPU by **`-29.9%`** (live-scrub `Scene.render` p95 `10.8 → 6.7 ms`), and scene coordinate heap by **`-36.8%`**.
+6. **Per-entry UTF-8 JSON fragment cache on the optional server (`@open-wayline/server`)**: Cached each mission, no-fly zone, and 3D model's canonical UTF-8 JSON fragment once on save/load and assembled list buffers directly with `TypedArray.prototype.set` without re-stringifying unchanged items (plus direct buffered reads on `GET /api/missions/:id`). Nearly **doubled** 20-way concurrent mixed read/write/KMZ HTTP throughput (**`1.93x`**, `439.3 → 849.1 req/s`), halved concurrent HTTP latencies (`GET /api/missions` p50 `39.2 → 20.0 ms`, `PUT`/`POST` p50 `55.1 → 26.1 ms`), cut per-request listing heap by **`~568x`**, and moved the server bottleneck down to OS TCP `writev` (`20.3%`) and native C `zlib` (`11.6%`).
+
+> **Note on browser pure-JS ZIP compression level**: Chrome V8 sampling showed that lowering the browser/worker `fflate` fallback from `level: 3` to `level: 1` was actually slower (`620.8 ms` vs `549.1 ms` across 5× 5k-WP compiles) and produced 71% larger `.kmz` files (`1,042.8 KB` vs `609.0 KB`) due to extra literal bit-writer overhead on repetitive WPML XML, so `level: 3` was kept.
+
+### Measured `v1.3.0` → `v1.3.1` summary (Apple M1, Node 22 & Chrome WebGL 2.0)
+
+| Workload | `v1.3.0` | `v1.3.1` | Improvement |
+| :--- | :---: | :---: | :---: |
+| Cold strict KMZ compile (5,000 / 10,000 WPs, Node) | `144.9 / 128.9 ms` | **`70.1 / 70.1 ms`** | **`2.07x / 1.84x`** (native `zlib` `#1`) |
+| Cold strict compliance check (5,000 WPs: time / heap) | `90.3 ms` / `26.50 MB` | **`63.4 ms` / `1.38 MB`** | **`1.43x` faster / `-94.8%` heap** |
+| Cold `planMission` (5k AGL+DEM+60 NFZ / 5k Prism / 10k 3D) | `4.11 / 5.78 / 10.11 ms` | **`2.88 / 3.89 / 7.87 ms`** | **`1.43x / 1.49x / 1.29x` (`-35%` to `-41%` heap)** |
+| Optional server 20-way concurrent mixed HTTP storm | `439.3 req/s` | **`849.1 req/s`** | **`1.93x`** (OS `writev` `#1`) |
+| Chrome rapid edits (4,951-WP 3D): Main / Worker active CPU | `2,270.6 / 904.3 ms` | **`1,617.2 / 559.2 ms`** | **`-28.8%` / `-38.2%`** (`0` memory leaks) |
+| Chrome KMZ modal open + compile (5,000 WPs) | `541.6 ms` | **`406.8 ms`** | **`1.33x` (`-24.9%`)** |
+
+#### `v1.3.1` 中文更新摘要
+
+**基于真实采样剖析的性能优化版本。** 基于 Node.js 22 的 `200 µs` V8 CPU/堆/GC 采样与 Chrome WebGL 2.0 CDP 实测剖析，精准消除了 `v1.3.0` 之后的 6 大核心热点，输出结果与 WPML 1.0.6 规范、19 项真机合规规则及 EGM96 精度 100% 等价；自动化测试增至 **`106/106`** 项，并在 27 次模式切换 + 5 次 KMZ 检视 + 4 次主题切换的 Chrome 压力测试中验证 **0 内存泄漏**。
+
+1. **Web Worker 零拷贝 SoA 二进制传输协议**：将航点、动作、触发器与高程剖面打包为单个 8 字节对齐的 `ArrayBuffer` 零拷贝传递，高程图直接读取类型化数组（零临时对象分配）。主线程接收 Worker 消息 CPU 降低 **`81.3%`**、堆分配降低 **`71.6%`**，Worker 发送 CPU 降低 **`72.6%`**，60 次高频编辑主线程/Worker 活跃 CPU 分别降低 **`28.8%`** 与 **`38.2%`**。
+2. **零解码字节级合规校验与 16 字节 SWAR UTF-8 扫描**：移除合规检查前的整段 UTF-16 解码与正则预扫描，改用 16 字节并行字节校验与惰性 CDATA 扫描。5,000 / 10,000 航点合规检查堆分配直降 **`94.8%` / `92.1%`**（峰值堆降低 **`81%`**），耗时提速 **`1.43x` / `1.37x`**。
+3. **`compileMissionToKmz` 结构化直检自审**：编译期直接对准备好的结构化航点执行等价合规检查，免去对 20–25 MiB 新生成 XML 的重复分词扫描（通过 128 组对抗等价测试验证）。5,000 / 10,000 航点严格模式编译提速 **`2.07x` / `1.84x`**（`144.9 → 70.1 ms`），当前首要开销已触及原生 C `node:zlib` 压缩底线。
+4. **冷启动规划器新生代 GC 减负**：消除 DEM 采样迭代器分配、引入零分配坐标/高程写入辅助函数与安全校验增量计数，规划堆分配降低 **`35%–41%`**，冷启动规划提速 **`1.29x–1.49x`**，5,000 航点仿地规划最大 GC 停顿由 `9.58 ms` 降至 `1.38 ms`。
+5. **CesiumJS 折线顶点去重与地面坐标惰性计算**：单程任务移除重复主干折线、多程任务仅绘制 2 点跨程连接段（五向倾斜折线顶点减半 `9,902 → 4,959`），`PolylineCollection.update` CPU 降低 **`38.1%`**，拖动时 `Scene.render` P95 由 `10.8 ms` 降至 `6.7 ms`。
+6. **可选服务端单条 UTF-8 JSON 片段缓存**：保存或加载时缓存单条资源的 UTF-8 片段，列表响应直接字节拼接免重复序列化。20 并发混合读写与 KMZ 请求吞吐翻倍（**`1.93x`**，`439.3 → 849.1 req/s`），列表堆分配每请求降低约 **`568x`**，瓶颈已下沉至操作系统 TCP `writev` 与原生 C `zlib`。
+
+> **关于浏览器纯 JS ZIP 压缩等级的实测说明**：Chrome V8 采样证明，在重复度极高的 WPML XML 上将浏览器端 `fflate` 回退压缩等级从 `level: 3` 降至 `level: 1` 反而更慢（`620.8 ms` 对比 `549.1 ms`）且 `.kmz` 体积增大 71%（`1,042.8 KB` 对比 `609.0 KB`），因此最终保留了综合速度与体积双优的 `level: 3`。
+
+---
+
 ## [1.3.0] - 2026-12-14
 
 **High-Performance Release.** Planning, safety checking, KMZ export/import, 3D rendering, and the optional server are now an order of magnitude faster on large missions. Output is unchanged: the same WPML 1.0.6 bytes, the same 19 DJI hardware compliance rules, the same 6 safety domains, and the same EGM96 accuracy. The test suite grew from `91` to `101` tests, including equivalence, boundary, concurrency, and UI regression tests.

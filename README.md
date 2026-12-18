@@ -4,7 +4,7 @@
 
 [English](#english) · [中文说明](#中文说明) · [Architecture](./docs/architecture.md) · [WPML 1.0.6 Spec](./docs/wpml-spec-coverage.md) · [SDK Embedding](./docs/sdk-embedding.md) · [Clean-Room Statement](./CLEAN_ROOM_STATEMENT.md)
 
-[![Release v1.3.0](https://img.shields.io/badge/Release-v1.3.0-2563eb.svg)](./CHANGELOG.md)
+[![Release v1.3.1](https://img.shields.io/badge/Release-v1.3.1-2563eb.svg)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![WPML 1.0.6](https://img.shields.io/badge/Protocol-WPML%201.0.6-0ea5e9.svg)](./docs/wpml-spec-coverage.md)
 [![CI](https://img.shields.io/badge/CI-7--Gate%20Verified-16a34a.svg)](./.github/workflows/ci.yml)
@@ -31,7 +31,7 @@
 
 OpenWayline is an open-source 3D drone mission planner built from scratch on open geospatial standards (**DJI Open WPML 1.0.6**, **OGC KML 2.2**, **OGC 3D Tiles**, **glTF 2.0**, **WGS84 / 15-arcminute U.S. NGA EGM96**, and **GeoTIFF**).
 
-- **High Performance at Scale (`v1.3.0`)**: Large missions are now an order of magnitude faster with byte-identical output: a 4,000-waypoint safety check against 60 no-fly zones runs in `~2.4 ms` (was `485 ms`), a 5,000-waypoint KMZ compiles in `~138 ms` (was `1.65 s`), editing a 5,000-waypoint mission refreshes the 3D scene in `~30 ms` (was `722 ms`), and a stationary 3D view draws `0` idle frames.
+- **High Performance at Scale (`v1.3.1`)**: Profile-guided optimization keeps large missions fast with byte-identical WPML output: a 4,000-waypoint safety check against 60 no-fly zones runs in `~2.4 ms`, a 5,000-waypoint strict KMZ compiles in `~70 ms` (native C `zlib` floor), compliance checks use `~1.4 MB` heap (`-95%`), 20-way concurrent server throughput reaches `849 req/s`, zero-copy SoA worker IPC cuts edit-loop CPU by up to `-38%`, and a stationary 3D view draws `0` idle frames with `0` memory leaks.
 - **Real-Hardware & Dock WPML 1.0.6 Precision**: Enforces flight-controller kinematic invariants (`>= 0.6 m` spacing deduplication, first/last stop turns, pairwise curved damping `< segLen`, hardware speed bounds, `<wpml:isRisky>`, continuous `multipleDistance` / `multipleTiming` capture), ships a **Strict DJI Export** mode (`djiStrictMode`) with full multi-Folder / mountain-AGL / facade round-trip recovery, and includes an independent **18+1-rule `validateDjiWpmlCompliance`** hardware linter verified across **288/288** aircraft × mission combinations.
 - **Zero backend required to plan & export**: All 9 mission planners, **15-arcminute (`0.25°`, `0.0058 m` RMS)** public-domain U.S. NGA EGM96 geodesy, antimeridian-safe (`±180°`) geometry, GeoTIFF terrain sampling, 6-domain safety checks, hardware compliance linting, and `.kmz` compilation run locally inside a browser **Web Worker** at up to 60fps.
 - **Zero Cesium Ion token required**: Works 100% offline out of the box with a procedural tactical grid basemap, a procedural **Demo 3D Architectural Campus**, and switchable open tile layers.
@@ -56,39 +56,39 @@ OpenWayline is an open-source 3D drone mission planner built from scratch on ope
 
 ---
 
-## Verified Performance & Quality (`v1.3.0`)
+## Verified Performance & Quality (`v1.3.1`)
 
-Verified automatically via `npm run verify` (`scripts/verify-all.mjs`, 7 end-to-end gates) and real Google Chrome E2E testing on an Apple M1 (Node.js 22, WebGL 2.0). Before/after figures compare `v1.3.0` with `v1.2.0`; see [`CHANGELOG.md`](./CHANGELOG.md) for the full breakdown.
+Verified automatically via `npm run verify` (`scripts/verify-all.mjs`, 7 end-to-end gates), `200 µs` V8 CPU/Heap/GC sampling, and Chrome WebGL 2.0 profiling on an Apple M1 (Node.js 22). See [`CHANGELOG.md`](./CHANGELOG.md) for full `v1.2.0 → v1.3.0 → v1.3.1` tables.
 
 **Cold (uncached) computation**
 
-| Operation | `v1.2.0` | `v1.3.0` | Speedup |
+| Operation | `v1.2.0` | `v1.3.1` | Speedup |
 | :--- | :---: | :---: | :---: |
 | Safety check: 4,000 waypoints × 60 no-fly zones | `484.7 ms` | **`2.4 ms`** | `~204x` |
-| Plan 3,089-waypoint terrain-following survey (`128×128` DEM, 60 NFZs) | `380.1 ms` | **`6.1 ms`** | `~62x` |
-| DJI 19-rule compliance check, 5,000 waypoints (25.6 MiB XML) | `1,327.7 ms` | **`80.9 ms`** | `~16x` |
-| Compile KMZ end to end, 5,000 waypoints | `1,647.0 ms` | **`137.6 ms`** | `~12x` |
-| Parse strict DJI KMZ, 5,000 waypoints | `1,390.5 ms` | **`108.5 ms`** | `~13x` |
+| Plan 5,000-waypoint terrain-following survey (`128×128` DEM, 60 NFZs) | `380.1 ms` *(3k)* | **`2.9 ms`** *(5k)* | `>60x` (`-40%` heap vs `v1.3.0`) |
+| DJI 19-rule strict compliance check, 5,000 waypoints (25.6 MiB XML) | `1,327.7 ms` | **`63.4 ms`** | `~21x` (`1.38 MB` heap, `-95%`) |
+| Compile strict KMZ end to end, 5,000 waypoints | `1,647.0 ms` | **`70.1 ms`** | `~23x` (native `zlib` `#1`) |
+| Parse strict DJI KMZ, 5,000 waypoints | `1,390.5 ms` | **`114.5 ms`** | `~12x` |
 
-**Interactive and warm-cache paths**
+**Interactive, browser & server paths**
 
-| Operation | `v1.2.0` | `v1.3.0` | Speedup |
+| Operation | `v1.2.0` / `v1.3.0` | `v1.3.1` | Improvement |
 | :--- | :---: | :---: | :---: |
-| Edit → 3D scene refresh, 5,000 waypoints (Chrome) | `722.4 ms` | **`30.2 ms`** | `~24x` |
-| Terrain-following 3,089-waypoint survey re-plan in browser worker | `~775 ms` | **`11.9 ms`** | `~65x` |
-| 3D scene update, 5,000 waypoints (95th percentile) | `161.3 ms` | **`3.3 ms`** | `~49x` |
-| Idle WebGL frames while the scene is stationary (2 s) | `120` | **`0`** | 100% saved |
-| Waypoint list DOM nodes, 5,000 waypoints | `+90,013` | **`+266`** | `~338x` fewer |
-| Server: repeat KMZ download, 20 concurrent clients | `844.4 ms` | **`1.9 ms`** | `~453x` |
+| Chrome rapid edits (4,951-WP 3D): Main / Worker active CPU | `2,271 / 904 ms` *(v1.3.0)* | **`1,617 / 559 ms`** | `-29% / -38%` (SoA zero-copy IPC) |
+| Chrome `Scene.render` live-scrub p95 (4,951-WP 3D) | `10.8 ms` *(v1.3.0)* | **`6.7 ms`** | `-38%` (deduplicated VBOs) |
+| Idle WebGL frames while the scene is stationary (2 s) | `120` *(v1.2.0)* | **`0`** | 100% saved (`0` memory leaks) |
+| Waypoint list DOM nodes, 5,000 waypoints | `+90,013` *(v1.2.0)* | **`+266`** | `~338x` fewer |
+| Optional server 20-way concurrent mixed HTTP storm | `439.3 req/s` *(v1.3.0)* | **`849.1 req/s`** | `1.93x` (OS TCP `writev` `#1`) |
+| Optional server repeat KMZ download, 20 concurrent clients | `844.4 ms` *(v1.2.0)* | **`1.9 ms`** | `~453x` (coherent LRU cache) |
 
 **Quality gates**
 
 | Metric | Measured Result |
 | :--- | :--- |
-| **7-Gate `npm run verify` Harness** | **`7/7` gates PASS** in `24.1 s` from a clean rebuild (Doctor, Build/Typecheck/8 Artifacts, `101/101` Vitest, `288/288` DJI Matrix + Round-Trips, `250`-case Seeded Fuzzer, `4`-package `npm pack` check, Clean-Room/SPDX/Links audit) |
+| **7-Gate `npm run verify` Harness** | **`7/7` gates PASS** in `~23.4 s` from a clean rebuild (Doctor, Build/Typecheck/8 Artifacts, `106/106` Vitest, `288/288` DJI Matrix + Round-Trips, `250`-case Seeded Fuzzer, `4`-package `npm pack` check, Clean-Room/SPDX/Links audit) |
 | **DJI Real-Hardware Compliance Matrix** | **`288/288` PASS (`100/100`, `18/18` & `19/19` rules)** + strict, legacy & mountain-AGL round-trips |
 | **Embedded 15' U.S. NGA EGM96 Geoid Grid** | **`0.0058 m`** global RMS (`0.01 m` max, `721×1440` `0.25°`, ~468 KB DEFLATE, Public Domain `17 U.S.C. § 105`) |
-| **Workspace Unit & Integration Suite** | **`101/101` PASS** (`51 core + 6 worker + 13 sdk + 17 server + 14 web`) |
+| **Workspace Unit & Integration Suite** | **`106/106` PASS** (`53 core + 7 worker + 13 sdk + 18 server + 15 web`) |
 | **Clean-Room & Dependency Hygiene** | **`303`** unique third-party packages — **100% permissive OSS**, **`0`** GPL/AGPL/proprietary packages, **`0`** binary blobs |
 
 ---
@@ -165,7 +165,7 @@ python3 -m http.server 8080
 
 ```bash
 npm run typecheck
-npm test          # Runs 101/101 Vitest unit & integration tests across all 5 workspaces
+npm test          # Runs 106/106 Vitest unit & integration tests across all 5 workspaces
 npm run verify    # Runs all 7 deterministic release gates (build, tests, 288 DJI matrix, 250 fuzzer, npm pack, clean-room/SPDX audit)
 ```
 
@@ -190,11 +190,11 @@ npm run verify    # Runs all 7 deterministic release gates (build, tests, 288 DJ
 
 ## 中文说明
 
-**OpenWayline `v1.3.0`** 是一个 **100% 净室（Clean-Room）自研、MIT 协议开源**的浏览器优先三维无人机航线规划工作台、真机级 WPML 1.0.6 `.kmz` 双向编译器与可嵌入 SDK。
+**OpenWayline `v1.3.1`** 是一个 **100% 净室（Clean-Room）自研、MIT 协议开源**的浏览器优先三维无人机航线规划工作台、真机级 WPML 1.0.6 `.kmz` 双向编译器与可嵌入 SDK。
 
 ### 核心设计特点
 
-- **大规模航线高性能（`v1.3.0`）**：输出结果完全不变的前提下提速一个数量级以上—4,000 航点对 60 个禁飞区安全校验约 `2.4 ms`（此前 `485 ms`），5,000 航点 KMZ 编译约 `138 ms`（此前 `1.65 s`），编辑 5,000 航点航线后三维场景约 `30 ms` 刷新（此前 `722 ms`），静止画面不再消耗 GPU 帧。
+- **大规模航线高性能（`v1.3.1`）**：基于真实 V8 采样剖析与 Chrome WebGL 2.0 实测优化，在输出完全等价的前提下大幅压低 CPU、堆内存与 GC 开销—4,000 航点对 60 个禁飞区安全校验约 `2.4 ms`，5,000 航点严格模式 KMZ 编译约 `70 ms`（已触及原生 C `zlib` 底线），合规检查堆内存直降 `95%`（仅 `1.38 MB`），可选服务端 20 并发混合吞吐达 `849 req/s`，Worker 零拷贝 SoA 传输显著降低高频编辑 CPU，静止三维画面 0 帧耗电且 0 内存泄漏。
 - **真机与无人值守机场 WPML 1.0.6 精度与无损往返**：
   - 覆盖 **17 款已验证机型与载荷**（含 **Mavic 3E/3T/3M/3TA(`payload=129`)**、**Matrice 30/30T**、**Matrice 3D/3TD（机场 2）**、**Matrice 4E/4T**、**Matrice 4D/4TD（机场 3）**、**Matrice 350 RTK + H20/H20T/H30T/P1** 及开放通用机型），机场机型界面带 `机场 / Dock` 标识；
   - 内置公有领域 **15 角分（`0.25°`，`721×1440`）美国 NGA EGM96** 高精度大地水准面模型（`17 U.S.C. § 105`，全局 RMS 误差仅 **`0.0058 m`**，零外部文件离线可用）与跨 **`±180°` 日界线**球面几何支持；
@@ -234,7 +234,7 @@ npm run dev:web
 npm run dev:server
 # 默认同时监听 http://localhost:3100/api ([::1] 与 127.0.0.1)，数据保存在 .openwayline-data/
 
-# 5. 运行全量类型检查、101 项测试与 7 道发布验证门禁
+# 5. 运行全量类型检查、106 项测试与 7 道发布验证门禁
 npm run typecheck
 npm test
 npm run verify

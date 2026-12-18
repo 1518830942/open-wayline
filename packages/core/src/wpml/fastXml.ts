@@ -32,30 +32,131 @@ export function hasIllegalXml10Chars(str: string): boolean {
   return ILLEGAL_XML10_CHAR_TEST_RE.test(str);
 }
 
+const C0_ILLEGAL_TABLE = new Uint8Array(32);
+for (let i = 0; i < 32; i++) {
+  if (i !== 0x09 && i !== 0x0a && i !== 0x0d) {
+    C0_ILLEGAL_TABLE[i] = 1;
+  }
+}
+
 /**
- * Checks a UTF-8 byte buffer for illegal W3C XML 1.0 §2.2 characters:
+ * Checks a UTF-8 byte buffer for illegal W3C XML 1.0 §2.2 characters using
+ * 16-byte `Uint32Array` SWAR word loads (~5 GB/s, zero heap allocations):
  * - C0 controls < 0x20 except TAB (0x09), LF (0x0A), CR (0x0D)
  * - UTF-8 encoded U+FFFE (EF BF BE) and U+FFFF (EF BF BF)
  * - UTF-8 encoded unpaired surrogates U+D800..U+DFFF (ED A0..BF xx)
  */
 export function hasIllegalXml10Utf8Bytes(buf: Uint8Array): boolean {
   const len = buf.length;
-  for (let i = 0; i < len; i++) {
-    const b = buf[i];
-    if (b < 0x20) {
-      if (b !== 0x09 && b !== 0x0a && b !== 0x0d) {
-        return true;
+  let byteIdx = 0;
+  if ((buf.byteOffset & 3) === 0 && len >= 16) {
+    const u32Len = len >>> 2;
+    const u32 = new Uint32Array(buf.buffer, buf.byteOffset, u32Len);
+    let wIdx = 0;
+    const wLim = u32Len - 3;
+    while (wIdx < wLim) {
+      const w0 = u32[wIdx];
+      const w1 = u32[wIdx + 1];
+      const w2 = u32[wIdx + 2];
+      const w3 = u32[wIdx + 3];
+      if (((w0 | w1 | w2 | w3) & 0x80808080) === 0) {
+        const lo =
+          ((w0 - 0x20202020) |
+            (w1 - 0x20202020) |
+            (w2 - 0x20202020) |
+            (w3 - 0x20202020)) &
+          0x80808080;
+        if (lo === 0) {
+          wIdx += 4;
+          continue;
+        }
+        if (((w0 - 0x20202020) & 0x80808080) !== 0) {
+          const b0 = w0 & 0xff;
+          const b1 = (w0 >>> 8) & 0xff;
+          const b2 = (w0 >>> 16) & 0xff;
+          const b3 = w0 >>> 24;
+          if (
+            (b0 < 32 && C0_ILLEGAL_TABLE[b0]) ||
+            (b1 < 32 && C0_ILLEGAL_TABLE[b1]) ||
+            (b2 < 32 && C0_ILLEGAL_TABLE[b2]) ||
+            (b3 < 32 && C0_ILLEGAL_TABLE[b3])
+          ) {
+            return true;
+          }
+        }
+        if (((w1 - 0x20202020) & 0x80808080) !== 0) {
+          const b0 = w1 & 0xff;
+          const b1 = (w1 >>> 8) & 0xff;
+          const b2 = (w1 >>> 16) & 0xff;
+          const b3 = w1 >>> 24;
+          if (
+            (b0 < 32 && C0_ILLEGAL_TABLE[b0]) ||
+            (b1 < 32 && C0_ILLEGAL_TABLE[b1]) ||
+            (b2 < 32 && C0_ILLEGAL_TABLE[b2]) ||
+            (b3 < 32 && C0_ILLEGAL_TABLE[b3])
+          ) {
+            return true;
+          }
+        }
+        if (((w2 - 0x20202020) & 0x80808080) !== 0) {
+          const b0 = w2 & 0xff;
+          const b1 = (w2 >>> 8) & 0xff;
+          const b2 = (w2 >>> 16) & 0xff;
+          const b3 = w2 >>> 24;
+          if (
+            (b0 < 32 && C0_ILLEGAL_TABLE[b0]) ||
+            (b1 < 32 && C0_ILLEGAL_TABLE[b1]) ||
+            (b2 < 32 && C0_ILLEGAL_TABLE[b2]) ||
+            (b3 < 32 && C0_ILLEGAL_TABLE[b3])
+          ) {
+            return true;
+          }
+        }
+        if (((w3 - 0x20202020) & 0x80808080) !== 0) {
+          const b0 = w3 & 0xff;
+          const b1 = (w3 >>> 8) & 0xff;
+          const b2 = (w3 >>> 16) & 0xff;
+          const b3 = w3 >>> 24;
+          if (
+            (b0 < 32 && C0_ILLEGAL_TABLE[b0]) ||
+            (b1 < 32 && C0_ILLEGAL_TABLE[b1]) ||
+            (b2 < 32 && C0_ILLEGAL_TABLE[b2]) ||
+            (b3 < 32 && C0_ILLEGAL_TABLE[b3])
+          ) {
+            return true;
+          }
+        }
+        wIdx += 4;
+        continue;
       }
-    } else if (b >= 0xed) {
-      if (b === 0xed && i + 2 < len) {
-        const b1 = buf[i + 1];
-        if (b1 >= 0xa0 && b1 <= 0xbf) return true;
-      } else if (b === 0xef && i + 2 < len) {
-        if (buf[i + 1] === 0xbf) {
+      const base = wIdx << 2;
+      const end16 = base + 16;
+      for (let i = base; i < end16; i++) {
+        const b = buf[i];
+        if (b < 0x20) {
+          if (C0_ILLEGAL_TABLE[b]) return true;
+        } else if (b === 0xed && i + 2 < len) {
+          const b1 = buf[i + 1];
+          if (b1 >= 0xa0 && b1 <= 0xbf) return true;
+        } else if (b === 0xef && i + 2 < len && buf[i + 1] === 0xbf) {
           const b2 = buf[i + 2];
           if (b2 === 0xbe || b2 === 0xbf) return true;
         }
       }
+      wIdx += 4;
+    }
+    byteIdx = wIdx << 2;
+  }
+  for (let i = byteIdx; i < len; i++) {
+    const b = buf[i];
+    if (b < 0x20) {
+      if (C0_ILLEGAL_TABLE[b]) return true;
+    } else if (b === 0xed && i + 2 < len) {
+      const b1 = buf[i + 1];
+      if (b1 >= 0xa0 && b1 <= 0xbf) return true;
+    } else if (b === 0xef && i + 2 < len && buf[i + 1] === 0xbf) {
+      const b2 = buf[i + 2];
+      if (b2 === 0xbe || b2 === 0xbf) return true;
     }
   }
   return false;
@@ -536,16 +637,144 @@ function matchLitBytes(
   return true;
 }
 
+/**
+ * Anchors on `>` (byte 62) rather than `]` (byte 93) so JSON arrays inside
+ * `<![CDATA[{"waypoints":[{"actions":[]},...]}]]>` produce zero false-positive stops.
+ */
 function findCdataCloseBytes(buf: Uint8Array, from: number): number {
   const len = buf.length;
-  let idx = buf.indexOf(93, from); // ']'
-  while (idx !== -1 && idx + 2 < len) {
-    if (buf[idx + 1] === 93 && buf[idx + 2] === 62) {
-      return idx;
+  if (from + 2 >= len) return -1;
+  let idx = buf.indexOf(62, from + 2); // '>'
+  while (idx !== -1) {
+    if (buf[idx - 1] === 93 && buf[idx - 2] === 93) {
+      return idx - 2;
     }
-    idx = buf.indexOf(93, idx + 1);
+    idx = buf.indexOf(62, idx + 1);
   }
   return -1;
+}
+
+// Character-data byte flags:
+// bit 0 (1): '&' (38) — entity validation & decoding required
+// bit 1 (2): ']' (93) — check for forbidden unescaped "]]>" in CharData
+// bit 2 (4): 'n' (110) or 'N' (78) — present in every NaN / Infinity token
+const CHAR_DATA_FLAGS = new Uint8Array(256);
+CHAR_DATA_FLAGS[38] = 1;
+CHAR_DATA_FLAGS[93] = 2;
+CHAR_DATA_FLAGS[78] = 4;
+CHAR_DATA_FLAGS[110] = 4;
+
+let lastCharDataErr = '';
+
+/**
+ * Scans an L1-hot character-data span `buf[start..end)` (between `>` and `<`) for:
+ * - Unescaped `]]>` sequences (W3C XML 1.0 §2.4)
+ * - Entity / character references `&...;`
+ * - Presence of `'n'`/`'N'` (`bit 2 = 4`) for zero-decode `NaN`/`Infinity` detection
+ * Returns `-1` on syntax error (`lastCharDataErr` set), otherwise stack flag bits (`2` for `&`, `4` for `n`/`N`).
+ */
+function scanCharDataSpanBytes(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+): number {
+  let acc = 0;
+  let i = start;
+  while (i + 4 <= end) {
+    const f =
+      CHAR_DATA_FLAGS[buf[i]] |
+      CHAR_DATA_FLAGS[buf[i + 1]] |
+      CHAR_DATA_FLAGS[buf[i + 2]] |
+      CHAR_DATA_FLAGS[buf[i + 3]];
+    if (f !== 0) {
+      acc |= f;
+      if ((f & 2) !== 0) {
+        for (let k = i; k < i + 4; k++) {
+          if (
+            buf[k] === 93 &&
+            k + 2 < end &&
+            buf[k + 1] === 93 &&
+            buf[k + 2] === 62
+          ) {
+            lastCharDataErr = 'Unescaped "]]>" sequence in character data';
+            return -1;
+          }
+        }
+      }
+    }
+    i += 4;
+  }
+  while (i < end) {
+    const f = CHAR_DATA_FLAGS[buf[i]];
+    if (f !== 0) {
+      acc |= f;
+      if (
+        (f & 2) !== 0 &&
+        i + 2 < end &&
+        buf[i + 1] === 93 &&
+        buf[i + 2] === 62
+      ) {
+        lastCharDataErr = 'Unescaped "]]>" sequence in character data';
+        return -1;
+      }
+    }
+    i++;
+  }
+  if ((acc & 1) !== 0) {
+    const entErr = validateEntitiesInBytes(buf, start, end);
+    if (entErr !== null) {
+      lastCharDataErr = entErr;
+      return -1;
+    }
+  }
+  return ((acc & 1) << 1) | (acc & 4);
+}
+
+/**
+ * Pure-byte exact matcher for `(?:^|[\s,])(?:NaN|[+-]?Infinity)(?=$|[\s,])/i`.
+ * Allocates zero strings.
+ */
+function hasNonFiniteTokenInBytes(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+): boolean {
+  let i = start;
+  while (i < end) {
+    while (i < end && (buf[i] <= 32 || buf[i] === 44)) i++;
+    const tokStart = i;
+    while (i < end && buf[i] > 32 && buf[i] !== 44) i++;
+    const tokLen = i - tokStart;
+    if (tokLen === 3) {
+      if (
+        (buf[tokStart] | 32) === 110 &&
+        (buf[tokStart + 1] | 32) === 97 &&
+        (buf[tokStart + 2] | 32) === 110
+      ) {
+        return true;
+      }
+    } else if (tokLen === 8 || tokLen === 9) {
+      let p = tokStart;
+      if (tokLen === 9) {
+        const sign = buf[p];
+        if (sign !== 43 && sign !== 45) continue;
+        p++;
+      }
+      if (
+        (buf[p] | 32) === 105 &&
+        (buf[p + 1] | 32) === 110 &&
+        (buf[p + 2] | 32) === 102 &&
+        (buf[p + 3] | 32) === 105 &&
+        (buf[p + 4] | 32) === 110 &&
+        (buf[p + 5] | 32) === 105 &&
+        (buf[p + 6] | 32) === 116 &&
+        (buf[p + 7] | 32) === 121
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function findDoubleDashBytes(buf: Uint8Array, from: number): number {
@@ -1068,9 +1297,6 @@ export function validateWpmlBytesWellFormed(
   let valueBuf: string | null = null;
   let extendedMissionJson: string | undefined;
 
-  let nextAmp = buf.indexOf(38, pos);
-  let nextCdataEnd = findCdataCloseBytes(buf, pos);
-
   while (pos < len) {
     const lt = findNextLtByte(buf, pos, len);
 
@@ -1101,20 +1327,8 @@ export function validateWpmlBytesWellFormed(
             error: 'Unexpected character data outside root element',
           };
         }
-      } else {
-        if (nextCdataEnd !== -1 && nextCdataEnd < lt) {
-          return {
-            ok: false,
-            error: 'Unescaped "]]>" sequence in character data',
-          };
-        }
-        if (nextAmp !== -1 && nextAmp < lt) {
-          const entErr = validateEntitiesInBytes(buf, pos, lt);
-          if (entErr !== null) {
-            return { ok: false, error: entErr };
-          }
-          nextAmp = buf.indexOf(38, lt);
-        }
+      } else if (scanCharDataSpanBytes(buf, pos, lt) === -1) {
+        return { ok: false, error: lastCharDataErr };
       }
     }
 
@@ -1207,12 +1421,6 @@ export function validateWpmlBytesWellFormed(
           valueBuf = valueBuf !== null ? valueBuf + seg : seg;
           valueStart = dd + 3;
         }
-        if (nextCdataEnd !== -1 && nextCdataEnd < dd + 3) {
-          nextCdataEnd = findCdataCloseBytes(buf, dd + 3);
-        }
-        if (nextAmp !== -1 && nextAmp < dd + 3) {
-          nextAmp = buf.indexOf(38, dd + 3);
-        }
         pos = dd + 3;
         continue;
       }
@@ -1235,10 +1443,6 @@ export function validateWpmlBytesWellFormed(
           valueBuf =
             (valueBuf !== null ? valueBuf : '') + before + cdataContent;
           valueStart = cdEnd + 3;
-        }
-        nextCdataEnd = findCdataCloseBytes(buf, cdEnd + 3);
-        if (nextAmp !== -1 && nextAmp < cdEnd + 3) {
-          nextAmp = buf.indexOf(38, cdEnd + 3);
         }
         pos = cdEnd + 3;
         continue;
@@ -1280,12 +1484,6 @@ export function validateWpmlBytesWellFormed(
         );
         valueBuf = valueBuf !== null ? valueBuf + seg : seg;
         valueStart = piEnd + 2;
-      }
-      if (nextCdataEnd !== -1 && nextCdataEnd < piEnd + 2) {
-        nextCdataEnd = findCdataCloseBytes(buf, piEnd + 2);
-      }
-      if (nextAmp !== -1 && nextAmp < piEnd + 2) {
-        nextAmp = buf.indexOf(38, piEnd + 2);
       }
       pos = piEnd + 2;
       continue;
@@ -1491,12 +1689,6 @@ export function validateWpmlBytesWellFormed(
       depth++;
     }
 
-    if (nextCdataEnd !== -1 && nextCdataEnd <= gt) {
-      nextCdataEnd = findCdataCloseBytes(buf, gt + 1);
-    }
-    if (nextAmp !== -1 && nextAmp <= gt) {
-      nextAmp = buf.indexOf(38, gt + 1);
-    }
     pos = gt + 1;
   }
 
@@ -1539,11 +1731,7 @@ export function parseWpmlBytes(
 ): WpmlParseResult {
   const checkNonFinite =
     Boolean(options?.checkNonFiniteLeaves) &&
-    (options?.hasSuspectNonFinite !== undefined
-      ? options.hasSuspectNonFinite
-      : QUICK_NON_FINITE_SUBSTR_RE.test(
-          options?.rawXmlForFallback ?? utf8Decoder.decode(buf),
-        ));
+    (options?.hasSuspectNonFinite ?? true);
   const skipPlacemarks = Boolean(options?.skipPlacemarks);
   let hasNonFiniteNumericLeaf = false;
 
@@ -1610,9 +1798,6 @@ export function parseWpmlBytes(
   let inActionTrigger = false;
   let currentAction: ParsedWpmlAction | null = null;
   let inActionParam = false;
-
-  let nextAmp = buf.indexOf(38, pos);
-  let nextCdataEnd = findCdataCloseBytes(buf, pos);
 
   const assignLeafById = (
     tagId: number,
@@ -1954,16 +2139,12 @@ export function parseWpmlBytes(
           return failResult('Unexpected character data outside root element');
         }
       } else {
-        if (nextCdataEnd !== -1 && nextCdataEnd < lt) {
-          return failResult('Unescaped "]]>" sequence in character data');
+        const spanFlags = scanCharDataSpanBytes(buf, pos, lt);
+        if (spanFlags === -1) {
+          return failResult(lastCharDataErr);
         }
-        if (nextAmp !== -1 && nextAmp < lt) {
-          const entErr = validateEntitiesInBytes(buf, pos, lt);
-          if (entErr !== null) {
-            return failResult(entErr);
-          }
-          stackFlags[depth - 1] |= 2;
-          nextAmp = buf.indexOf(38, lt);
+        if (spanFlags !== 0) {
+          stackFlags[depth - 1] |= spanFlags;
         }
       }
     }
@@ -2026,12 +2207,18 @@ export function parseWpmlBytes(
         const vBuf = stackValueBufs[topIdx];
         const ncBuf = stackNonCdataBufs[topIdx];
 
-        if (checkNonFinite && !hasNonFiniteNumericLeaf) {
-          const rawTail = decodeTrimmedLeafBytes(buf, rawStart, lt);
-          const nonCdataText = ncBuf !== null ? ncBuf + rawTail : rawTail;
+        if (checkNonFinite && !hasNonFiniteNumericLeaf && (flags & 4) !== 0) {
+          let foundNonFinite = false;
+          if (ncBuf === null) {
+            foundNonFinite = hasNonFiniteTokenInBytes(buf, rawStart, lt);
+          } else {
+            const rawTail = decodeTrimmedLeafBytes(buf, rawStart, lt);
+            const nonCdataText = ncBuf + rawTail;
+            foundNonFinite =
+              nonCdataText.length >= 3 && NON_FINITE_TOKEN_RE.test(nonCdataText);
+          }
           if (
-            nonCdataText.length >= 3 &&
-            NON_FINITE_TOKEN_RE.test(nonCdataText) &&
+            foundNonFinite &&
             !FREE_TEXT_STRING_TAGS.has(
               utf8Decoder.decode(buf.subarray(expStart, expStart + expLen)),
             )
@@ -2163,12 +2350,6 @@ export function parseWpmlBytes(
             stackFlags[topIdx] = flags & ~2;
           }
         }
-        if (nextCdataEnd !== -1 && nextCdataEnd < dd + 3) {
-          nextCdataEnd = findCdataCloseBytes(buf, dd + 3);
-        }
-        if (nextAmp !== -1 && nextAmp < dd + 3) {
-          nextAmp = buf.indexOf(38, dd + 3);
-        }
         pos = dd + 3;
         continue;
       }
@@ -2199,10 +2380,6 @@ export function parseWpmlBytes(
           }
           stackRawStarts[topIdx] = cdEnd + 3;
           stackFlags[topIdx] = flags & ~2;
-        }
-        nextCdataEnd = findCdataCloseBytes(buf, cdEnd + 3);
-        if (nextAmp !== -1 && nextAmp < cdEnd + 3) {
-          nextAmp = buf.indexOf(38, cdEnd + 3);
         }
         pos = cdEnd + 3;
         continue;
@@ -2252,12 +2429,6 @@ export function parseWpmlBytes(
           stackRawStarts[topIdx] = piEnd + 2;
           stackFlags[topIdx] = flags & ~2;
         }
-      }
-      if (nextCdataEnd !== -1 && nextCdataEnd < piEnd + 2) {
-        nextCdataEnd = findCdataCloseBytes(buf, piEnd + 2);
-      }
-      if (nextAmp !== -1 && nextAmp < piEnd + 2) {
-        nextAmp = buf.indexOf(38, piEnd + 2);
       }
       pos = piEnd + 2;
       continue;
@@ -2558,12 +2729,6 @@ export function parseWpmlBytes(
       depth++;
     }
 
-    if (nextCdataEnd !== -1 && nextCdataEnd <= gt) {
-      nextCdataEnd = findCdataCloseBytes(buf, gt + 1);
-    }
-    if (nextAmp !== -1 && nextAmp <= gt) {
-      nextAmp = buf.indexOf(38, gt + 1);
-    }
     pos = gt + 1;
   }
 
@@ -3072,11 +3237,7 @@ export function parseWaylinesForComplianceBytes(
 ): WpmlComplianceParseResult {
   const checkNonFinite =
     Boolean(options?.checkNonFiniteLeaves) &&
-    (options?.hasSuspectNonFinite !== undefined
-      ? options.hasSuspectNonFinite
-      : QUICK_NON_FINITE_SUBSTR_RE.test(
-          options?.rawXmlForFallback ?? utf8Decoder.decode(buf),
-        ));
+    (options?.hasSuspectNonFinite ?? true);
   let hasNonFiniteNumericLeaf = false;
 
   const failResult = (error: string): WpmlComplianceParseResult => ({
@@ -3135,9 +3296,6 @@ export function parseWaylinesForComplianceBytes(
   let inActionParam = false;
 
   const scratchPair = new Float64Array(2);
-
-  let nextAmp = buf.indexOf(38, pos);
-  let nextCdataEnd = findCdataCloseBytes(buf, pos);
 
   const recordOverrideSpan = (
     f: ComplianceWaylinesFolder,
@@ -3521,16 +3679,12 @@ export function parseWaylinesForComplianceBytes(
           return failResult('Unexpected character data outside root element');
         }
       } else {
-        if (nextCdataEnd !== -1 && nextCdataEnd < lt) {
-          return failResult('Unescaped "]]>" sequence in character data');
+        const spanFlags = scanCharDataSpanBytes(buf, pos, lt);
+        if (spanFlags === -1) {
+          return failResult(lastCharDataErr);
         }
-        if (nextAmp !== -1 && nextAmp < lt) {
-          const entErr = validateEntitiesInBytes(buf, pos, lt);
-          if (entErr !== null) {
-            return failResult(entErr);
-          }
-          stackFlags[depth - 1] |= 2;
-          nextAmp = buf.indexOf(38, lt);
+        if (spanFlags !== 0) {
+          stackFlags[depth - 1] |= spanFlags;
         }
       }
     }
@@ -3593,12 +3747,18 @@ export function parseWaylinesForComplianceBytes(
         const vBuf = stackValueBufs[topIdx];
         const ncBuf = stackNonCdataBufs[topIdx];
 
-        if (checkNonFinite && !hasNonFiniteNumericLeaf) {
-          const rawTail = decodeTrimmedLeafBytes(buf, rawStart, lt);
-          const nonCdataText = ncBuf !== null ? ncBuf + rawTail : rawTail;
+        if (checkNonFinite && !hasNonFiniteNumericLeaf && (flags & 4) !== 0) {
+          let foundNonFinite = false;
+          if (ncBuf === null) {
+            foundNonFinite = hasNonFiniteTokenInBytes(buf, rawStart, lt);
+          } else {
+            const rawTail = decodeTrimmedLeafBytes(buf, rawStart, lt);
+            const nonCdataText = ncBuf + rawTail;
+            foundNonFinite =
+              nonCdataText.length >= 3 && NON_FINITE_TOKEN_RE.test(nonCdataText);
+          }
           if (
-            nonCdataText.length >= 3 &&
-            NON_FINITE_TOKEN_RE.test(nonCdataText) &&
+            foundNonFinite &&
             !FREE_TEXT_STRING_TAGS.has(
               utf8Decoder.decode(buf.subarray(expStart, expStart + expLen)),
             )
@@ -3715,12 +3875,6 @@ export function parseWaylinesForComplianceBytes(
             stackFlags[topIdx] = flags & ~2;
           }
         }
-        if (nextCdataEnd !== -1 && nextCdataEnd < dd + 3) {
-          nextCdataEnd = findCdataCloseBytes(buf, dd + 3);
-        }
-        if (nextAmp !== -1 && nextAmp < dd + 3) {
-          nextAmp = buf.indexOf(38, dd + 3);
-        }
         pos = dd + 3;
         continue;
       }
@@ -3751,10 +3905,6 @@ export function parseWaylinesForComplianceBytes(
           }
           stackRawStarts[topIdx] = cdEnd + 3;
           stackFlags[topIdx] = flags & ~2;
-        }
-        nextCdataEnd = findCdataCloseBytes(buf, cdEnd + 3);
-        if (nextAmp !== -1 && nextAmp < cdEnd + 3) {
-          nextAmp = buf.indexOf(38, cdEnd + 3);
         }
         pos = cdEnd + 3;
         continue;
@@ -3804,12 +3954,6 @@ export function parseWaylinesForComplianceBytes(
           stackRawStarts[topIdx] = piEnd + 2;
           stackFlags[topIdx] = flags & ~2;
         }
-      }
-      if (nextCdataEnd !== -1 && nextCdataEnd < piEnd + 2) {
-        nextCdataEnd = findCdataCloseBytes(buf, piEnd + 2);
-      }
-      if (nextAmp !== -1 && nextAmp < piEnd + 2) {
-        nextAmp = buf.indexOf(38, piEnd + 2);
       }
       pos = piEnd + 2;
       continue;
@@ -4069,12 +4213,6 @@ export function parseWaylinesForComplianceBytes(
       depth++;
     }
 
-    if (nextCdataEnd !== -1 && nextCdataEnd <= gt) {
-      nextCdataEnd = findCdataCloseBytes(buf, gt + 1);
-    }
-    if (nextAmp !== -1 && nextAmp <= gt) {
-      nextAmp = buf.indexOf(38, gt + 1);
-    }
     pos = gt + 1;
   }
 

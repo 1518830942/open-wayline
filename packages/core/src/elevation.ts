@@ -1,10 +1,10 @@
 import { fromArrayBuffer } from 'geotiff';
 import {
   bearingDeg,
-  destinationPoint,
+  destinationPointInto,
   getEgm96UndulationM,
   haversineDistanceM,
-  resolveAltitude,
+  resolveEgm96AltScalar,
 } from './geodesy.js';
 import type {
   ElevationGrid,
@@ -541,7 +541,11 @@ export function sampleElevation(
   ) {
     return undefined;
   }
-  const [minLng, minLat, maxLng, maxLat] = grid.bbox;
+  const bbox = grid.bbox;
+  const minLng = bbox[0];
+  const minLat = bbox[1];
+  const maxLng = bbox[2];
+  const maxLat = bbox[3];
   if (
     !Number.isFinite(minLng) ||
     !Number.isFinite(minLat) ||
@@ -698,41 +702,65 @@ export interface TerrainFollowResult {
   origToNewIndex: number[];
 }
 
-/**
- * Enriches waypoints with resolved ground, EGM96, and WGS84 ellipsoidal altitudes,
- * returning both the densified waypoints and an exact original->new index map so
- * segment spans and continuous actionTriggers remain 1:1 aligned.
- */
-export function applyElevationAndTerrainFollowWithMap(
+function enrichWaypointAltitudesInPlace(
   waypoints: Waypoint[],
   config: MissionGlobalConfig,
+  takeoffEgm96: number,
   elevationGrid?: ElevationGrid,
-): TerrainFollowResult {
-  if (waypoints.length === 0) return { waypoints: [], origToNewIndex: [] };
+): void {
+  const heightMode = config.heightMode;
+  for (let idx = 0; idx < waypoints.length; idx++) {
+    const wp = waypoints[idx];
+    const groundEgm96 =
+      sampleElevationEgm96(elevationGrid, wp.lng, wp.lat) ??
+      (Number.isFinite(wp.groundAlt) ? wp.groundAlt : undefined);
+    const geoidN = getEgm96UndulationM(wp.lat, wp.lng);
+    const egm96AltM = resolveEgm96AltScalar(
+      wp.alt,
+      heightMode,
+      takeoffEgm96,
+      groundEgm96 ?? takeoffEgm96,
+      geoidN,
+    );
+    const wgs84AltM = egm96AltM + geoidN;
+    wp.index = idx;
+    wp.groundAlt = groundEgm96;
+    wp.egm96Alt = Number.isFinite(egm96AltM)
+      ? Math.round(egm96AltM * 1000) / 1000
+      : undefined;
+    wp.ellipsoidAlt = Number.isFinite(wgs84AltM)
+      ? Math.round(wgs84AltM * 1000) / 1000
+      : undefined;
+  }
+}
 
-  const takeoffGround = sampleElevationEgm96(
-    elevationGrid,
-    config.takeoffPoint.lng,
-    config.takeoffPoint.lat,
-  );
-  const takeoffEgm96 =
-    config.takeoffPoint.alt !== 0 ? config.takeoffPoint.alt : (takeoffGround ?? 0);
-
-  const shouldDensify =
-    Boolean(elevationGrid) &&
-    (config.heightMode === 'aboveGroundLevel' ||
-      config.heightMode === 'realTimeFollowSurface');
-  const spacingM = Math.max(5, config.terrainFollowSpacingM ?? 25);
-
+function densifyTerrainWaypoints(
+  waypoints: Waypoint[],
+  spacingM: number,
+  takeoffEgm96: number,
+  elevationGrid: ElevationGrid,
+  cloneInputs: boolean,
+): { densified: Waypoint[]; origToNewIndex: number[] } {
+  const n = waypoints.length;
   const densified: Waypoint[] = [];
-  const origToNewIndex: number[] = new Array(waypoints.length);
+  const origToNewIndex: number[] = new Array(n);
+  const scratchPt: GeoPoint2D = { lng: 0, lat: 0 };
 
-  for (let i = 0; i < waypoints.length; i++) {
+  for (let i = 0; i < n; i++) {
     const curr = waypoints[i];
     origToNewIndex[i] = densified.length;
-    densified.push({ ...curr, actions: curr.actions.map((a) => ({ ...a })) });
+    if (cloneInputs) {
+      const srcActs = curr.actions;
+      densified.push({
+        ...curr,
+        actions:
+          srcActs.length === 0 ? [] : srcActs.map((a) => ({ ...a })),
+      });
+    } else {
+      densified.push(curr);
+    }
 
-    if (shouldDensify && elevationGrid && i < waypoints.length - 1) {
+    if (i < n - 1) {
       const next = waypoints[i + 1];
       // Do not densify inter-pass transit legs across distinct sub-waylines/passes (C-13)
       if ((curr.passIndex ?? 0) !== (next.passIndex ?? 0)) {
@@ -749,16 +777,20 @@ export function applyElevationAndTerrainFollowWithMap(
 
         for (let s = 1; s < steps; s++) {
           const t = s / steps;
-          const pt = destinationPoint(curr, segDist * t, brng);
-          const gSample = sampleElevationEgm96(elevationGrid, pt.lng, pt.lat);
+          destinationPointInto(curr.lng, curr.lat, segDist * t, brng, scratchPt);
+          const gSample = sampleElevationEgm96(
+            elevationGrid,
+            scratchPt.lng,
+            scratchPt.lat,
+          );
           if (gSample === undefined) continue;
           const linearGround = gCurr + (gNext - gCurr) * t;
           if (Math.abs(gSample - linearGround) >= 0.5 || segDist > spacingM * 2) {
             densified.push({
               id: `${curr.id}_tf_${s}`,
               index: densified.length,
-              lng: pt.lng,
-              lat: pt.lat,
+              lng: scratchPt.lng,
+              lat: scratchPt.lat,
               alt: curr.alt + (next.alt - curr.alt) * t,
               speedMs: curr.speedMs,
               useGlobalSpeed: curr.useGlobalSpeed,
@@ -777,27 +809,110 @@ export function applyElevationAndTerrainFollowWithMap(
     }
   }
 
-  for (let idx = 0; idx < densified.length; idx++) {
-    const wp = densified[idx];
-    const groundEgm96 =
-      sampleElevationEgm96(elevationGrid, wp.lng, wp.lat) ??
-      (Number.isFinite(wp.groundAlt) ? wp.groundAlt : undefined);
-    const resolved = resolveAltitude(wp.alt, config.heightMode, {
-      lat: wp.lat,
-      lng: wp.lng,
-      takeoffEgm96AltM: takeoffEgm96,
-      groundEgm96AltM: groundEgm96,
-    });
-    wp.index = idx;
-    wp.groundAlt = groundEgm96;
-    wp.egm96Alt = Number.isFinite(resolved.egm96AltM)
-      ? Math.round(resolved.egm96AltM * 1000) / 1000
-      : undefined;
-    wp.ellipsoidAlt = Number.isFinite(resolved.wgs84AltM)
-      ? Math.round(resolved.wgs84AltM * 1000) / 1000
-      : undefined;
+  return { densified, origToNewIndex };
+}
+
+/**
+ * Internal fast path for `planMission` where `waypoints` was freshly constructed
+ * by a geometric planner and is not shared with caller input.
+ * Avoids redundant waypoint/action re-cloning and returns `origToNewIndex: null`
+ * whenever waypoint indices are unchanged (skipping downstream segment/trigger `.map()`).
+ */
+export function applyElevationForPlanner(
+  waypoints: Waypoint[],
+  config: MissionGlobalConfig,
+  elevationGrid?: ElevationGrid,
+): { waypoints: Waypoint[]; origToNewIndex: number[] | null } {
+  if (waypoints.length === 0) return { waypoints, origToNewIndex: null };
+
+  const takeoffGround = sampleElevationEgm96(
+    elevationGrid,
+    config.takeoffPoint.lng,
+    config.takeoffPoint.lat,
+  );
+  const takeoffEgm96 =
+    Number.isFinite(config.takeoffPoint.alt) && config.takeoffPoint.alt !== 0
+      ? config.takeoffPoint.alt
+      : (takeoffGround ?? 0);
+
+  const shouldDensify =
+    Boolean(elevationGrid) &&
+    (config.heightMode === 'aboveGroundLevel' ||
+      config.heightMode === 'realTimeFollowSurface');
+
+  if (!shouldDensify || !elevationGrid) {
+    enrichWaypointAltitudesInPlace(waypoints, config, takeoffEgm96, elevationGrid);
+    return { waypoints, origToNewIndex: null };
   }
 
+  const spacingM = Math.max(5, config.terrainFollowSpacingM ?? 25);
+  const { densified, origToNewIndex } = densifyTerrainWaypoints(
+    waypoints,
+    spacingM,
+    takeoffEgm96,
+    elevationGrid,
+    false,
+  );
+  enrichWaypointAltitudesInPlace(densified, config, takeoffEgm96, elevationGrid);
+  return {
+    waypoints: densified,
+    origToNewIndex: densified.length === waypoints.length ? null : origToNewIndex,
+  };
+}
+
+/**
+ * Enriches waypoints with resolved ground, EGM96, and WGS84 ellipsoidal altitudes,
+ * returning both the densified waypoints and an exact original->new index map so
+ * segment spans and continuous actionTriggers remain 1:1 aligned.
+ */
+export function applyElevationAndTerrainFollowWithMap(
+  waypoints: Waypoint[],
+  config: MissionGlobalConfig,
+  elevationGrid?: ElevationGrid,
+): TerrainFollowResult {
+  if (waypoints.length === 0) return { waypoints: [], origToNewIndex: [] };
+
+  const takeoffGround = sampleElevationEgm96(
+    elevationGrid,
+    config.takeoffPoint.lng,
+    config.takeoffPoint.lat,
+  );
+  const takeoffEgm96 =
+    Number.isFinite(config.takeoffPoint.alt) && config.takeoffPoint.alt !== 0
+      ? config.takeoffPoint.alt
+      : (takeoffGround ?? 0);
+
+  const shouldDensify =
+    Boolean(elevationGrid) &&
+    (config.heightMode === 'aboveGroundLevel' ||
+      config.heightMode === 'realTimeFollowSurface');
+
+  if (!shouldDensify || !elevationGrid) {
+    const n = waypoints.length;
+    const cloned = new Array<Waypoint>(n);
+    const origToNewIndex = new Array<number>(n);
+    for (let i = 0; i < n; i++) {
+      const curr = waypoints[i];
+      const srcActs = curr.actions;
+      origToNewIndex[i] = i;
+      cloned[i] = {
+        ...curr,
+        actions: srcActs.length === 0 ? [] : srcActs.map((a) => ({ ...a })),
+      };
+    }
+    enrichWaypointAltitudesInPlace(cloned, config, takeoffEgm96, elevationGrid);
+    return { waypoints: cloned, origToNewIndex };
+  }
+
+  const spacingM = Math.max(5, config.terrainFollowSpacingM ?? 25);
+  const { densified, origToNewIndex } = densifyTerrainWaypoints(
+    waypoints,
+    spacingM,
+    takeoffEgm96,
+    elevationGrid,
+    true,
+  );
+  enrichWaypointAltitudesInPlace(densified, config, takeoffEgm96, elevationGrid);
   return { waypoints: densified, origToNewIndex };
 }
 

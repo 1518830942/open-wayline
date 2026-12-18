@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import type { ElevationSample, SafetyDomain, SafetyIssue } from '@open-wayline/core';
+import type { SafetyDomain, SafetyIssue } from '@open-wayline/core';
+import {
+  ELEV_SAMPLE_STRIDE,
+  PACKED_ELEVATION_PROFILE_SYMBOL,
+} from '@open-wayline/worker';
 import { locale, messages } from '../i18n';
 import { localizeSafetyIssue } from '../i18n/safetyI18n';
 import {
@@ -37,7 +41,51 @@ const drawerBodyRef = ref<HTMLElement | null>(null);
 const tableScrollTop = ref(0);
 
 const safety = computed(() => compiled.value?.safety ?? null);
-const profile = computed(() => compiled.value?.stats.elevationProfile ?? []);
+
+interface ElevationProfileView {
+  readonly length: number;
+  distanceAt(i: number): number;
+  groundAltAt(i: number): number;
+  aglAt(i: number): number;
+  waypointIndexAt(i: number): number | undefined;
+}
+
+const profileView = computed<ElevationProfileView>(() => {
+  const stats = compiled.value?.stats;
+  if (!stats) {
+    return {
+      length: 0,
+      distanceAt: () => 0,
+      groundAltAt: () => 0,
+      aglAt: () => 0,
+      waypointIndexAt: () => undefined,
+    };
+  }
+  const packed = (stats as unknown as Record<symbol, Float64Array | undefined>)[
+    PACKED_ELEVATION_PROFILE_SYMBOL
+  ];
+  if (packed instanceof Float64Array) {
+    const len = packed.length / ELEV_SAMPLE_STRIDE;
+    return {
+      length: len,
+      distanceAt: (i) => packed[i * ELEV_SAMPLE_STRIDE]!,
+      groundAltAt: (i) => packed[i * ELEV_SAMPLE_STRIDE + 5]!,
+      aglAt: (i) => packed[i * ELEV_SAMPLE_STRIDE + 6]!,
+      waypointIndexAt: (i) => {
+        const w = packed[i * ELEV_SAMPLE_STRIDE + 7]!;
+        return Number.isNaN(w) ? undefined : w;
+      },
+    };
+  }
+  const arr = stats.elevationProfile ?? [];
+  return {
+    length: arr.length,
+    distanceAt: (i) => arr[i]!.distanceM,
+    groundAltAt: (i) => arr[i]!.groundAltM,
+    aglAt: (i) => arr[i]!.aglM,
+    waypointIndexAt: (i) => arr[i]!.waypointIndex,
+  };
+});
 
 const localizedIssues = computed(() => {
   const issues = safety.value?.issues ?? [];
@@ -161,11 +209,10 @@ interface ProfileMarker {
   agl: number;
 }
 
-// Bucket-decimated SVG Elevation Profile geometry (independent of selectedWaypointIndex so
-// waypoint selection never recomputes polyline strings and renders <= ~96 SVG circles even at 5,000+ WPs).
+// Bucket-decimated SVG Elevation Profile geometry (reads transferred SoA Float64Array directly with 0 object allocations!).
 const chartBaseGeometry = computed(() => {
-  const pts = profile.value;
-  const len = pts.length;
+  const pv = profileView.value;
+  const len = pv.length;
   if (len === 0) {
     return null;
   }
@@ -179,22 +226,21 @@ const chartBaseGeometry = computed(() => {
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const maxDist = Math.max(1, pts[len - 1]!.distanceM);
+  const maxDist = Math.max(1, pv.distanceAt(len - 1));
   let minY = Infinity;
   let maxY = -Infinity;
   let peakMsl = -Infinity;
 
   const wpSampleIndices: number[] = [];
   for (let i = 0; i < len; i += 1) {
-    const p = pts[i]!;
-    const g = p.groundAltM;
-    const f = g + p.aglM;
+    const g = pv.groundAltAt(i);
+    const f = g + pv.aglAt(i);
     if (g < minY) minY = g;
     if (f < minY) minY = f;
     if (g > maxY) maxY = g;
     if (f > maxY) maxY = f;
     if (f > peakMsl) peakMsl = f;
-    if (typeof p.waypointIndex === 'number') {
+    if (pv.waypointIndexAt(i) !== undefined) {
       wpSampleIndices.push(i);
     }
   }
@@ -224,13 +270,13 @@ const chartBaseGeometry = computed(() => {
       }
       let minIdx = start;
       let maxIdx = start;
-      let minVal = pts[start]!.groundAltM;
-      let maxVal = pts[start]!.groundAltM + pts[start]!.aglM;
+      let minVal = pv.groundAltAt(start);
+      let maxVal = minVal + pv.aglAt(start);
       for (let i = start + 1; i < end; i += 1) {
-        const p = pts[i]!;
-        const f = p.groundAltM + p.aglM;
-        if (p.groundAltM < minVal) {
-          minVal = p.groundAltM;
+        const g = pv.groundAltAt(i);
+        const f = g + pv.aglAt(i);
+        if (g < minVal) {
+          minVal = g;
           minIdx = i;
         }
         if (f > maxVal) {
@@ -252,10 +298,11 @@ const chartBaseGeometry = computed(() => {
   const flightCoords = new Array<string>(chosenIndices.length);
   const groundCoords = new Array<string>(chosenIndices.length);
   for (let k = 0; k < chosenIndices.length; k += 1) {
-    const p = pts[chosenIndices[k]!]!;
-    const xStr = mapX(p.distanceM).toFixed(1);
-    flightCoords[k] = `${xStr},${mapY(p.groundAltM + p.aglM).toFixed(1)}`;
-    groundCoords[k] = `${xStr},${mapY(p.groundAltM).toFixed(1)}`;
+    const idx = chosenIndices[k]!;
+    const g = pv.groundAltAt(idx);
+    const xStr = mapX(pv.distanceAt(idx)).toFixed(1);
+    flightCoords[k] = `${xStr},${mapY(g + pv.aglAt(idx)).toFixed(1)}`;
+    groundCoords[k] = `${xStr},${mapY(g).toFixed(1)}`;
   }
 
   const flightLine = flightCoords.join(' ');
@@ -267,26 +314,28 @@ const chartBaseGeometry = computed(() => {
   const baseMarkers: ProfileMarker[] = [];
   const baseMarkerWpSet = new Set<number>();
 
-  const toMarker = (p: ElevationSample): ProfileMarker => {
-    const msl = p.groundAltM + p.aglM;
+  const toMarkerAt = (sampleIdx: number): ProfileMarker => {
+    const g = pv.groundAltAt(sampleIdx);
+    const agl = pv.aglAt(sampleIdx);
+    const msl = g + agl;
     return {
-      index: p.waypointIndex!,
-      x: mapX(p.distanceM),
+      index: pv.waypointIndexAt(sampleIdx)!,
+      x: mapX(pv.distanceAt(sampleIdx)),
       y: mapY(msl),
       alt: msl,
-      agl: p.aglM,
+      agl,
     };
   };
 
   for (let i = 0; i < wpSampleIndices.length; i += 1) {
-    const p = pts[wpSampleIndices[i]!]!;
-    markerByWpIndex.set(p.waypointIndex!, toMarker(p));
+    const sIdx = wpSampleIndices[i]!;
+    markerByWpIndex.set(pv.waypointIndexAt(sIdx)!, toMarkerAt(sIdx));
   }
 
   const wpLen = wpSampleIndices.length;
   if (wpLen <= MAX_PROFILE_MARKERS) {
     for (let i = 0; i < wpLen; i += 1) {
-      const wpIdx = pts[wpSampleIndices[i]!]!.waypointIndex!;
+      const wpIdx = pv.waypointIndexAt(wpSampleIndices[i]!)!;
       const m = markerByWpIndex.get(wpIdx)!;
       baseMarkers.push(m);
       baseMarkerWpSet.add(wpIdx);
@@ -294,13 +343,13 @@ const chartBaseGeometry = computed(() => {
   } else {
     const stride = Math.ceil(wpLen / (MAX_PROFILE_MARKERS - 2));
     for (let i = 0; i < wpLen; i += stride) {
-      const wpIdx = pts[wpSampleIndices[i]!]!.waypointIndex!;
+      const wpIdx = pv.waypointIndexAt(wpSampleIndices[i]!)!;
       if (!baseMarkerWpSet.has(wpIdx)) {
         baseMarkers.push(markerByWpIndex.get(wpIdx)!);
         baseMarkerWpSet.add(wpIdx);
       }
     }
-    const lastWpIdx = pts[wpSampleIndices[wpLen - 1]!]!.waypointIndex!;
+    const lastWpIdx = pv.waypointIndexAt(wpSampleIndices[wpLen - 1]!)!;
     if (!baseMarkerWpSet.has(lastWpIdx)) {
       baseMarkers.push(markerByWpIndex.get(lastWpIdx)!);
       baseMarkerWpSet.add(lastWpIdx);
@@ -342,7 +391,7 @@ const extraSelectedMarker = computed<ProfileMarker | null>(() => {
 
 function onProfileSvgClick(ev: MouseEvent): void {
   const geom = chartBaseGeometry.value;
-  const pts = profile.value;
+  const pv = profileView.value;
   if (!geom || geom.wpSampleIndices.length === 0) return;
   const svg = ev.currentTarget as SVGSVGElement | null;
   if (!svg) return;
@@ -358,21 +407,25 @@ function onProfileSvgClick(ev: MouseEvent): void {
   let hi = wpSamples.length - 1;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (pts[wpSamples[mid]!]!.distanceM < targetDist) {
+    if (pv.distanceAt(wpSamples[mid]!) < targetDist) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
-  let bestSample = pts[wpSamples[lo]!]!;
+  let bestSampleIdx = wpSamples[lo]!;
   if (lo > 0) {
-    const prevSample = pts[wpSamples[lo - 1]!]!;
-    if (Math.abs(prevSample.distanceM - targetDist) < Math.abs(bestSample.distanceM - targetDist)) {
-      bestSample = prevSample;
+    const prevSampleIdx = wpSamples[lo - 1]!;
+    if (
+      Math.abs(pv.distanceAt(prevSampleIdx) - targetDist) <
+      Math.abs(pv.distanceAt(bestSampleIdx) - targetDist)
+    ) {
+      bestSampleIdx = prevSampleIdx;
     }
   }
-  if (typeof bestSample.waypointIndex === 'number') {
-    flyToCompiledWp(bestSample.waypointIndex);
+  const wpIndex = pv.waypointIndexAt(bestSampleIdx);
+  if (typeof wpIndex === 'number') {
+    flyToCompiledWp(wpIndex);
   }
 }
 </script>

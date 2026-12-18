@@ -12,6 +12,7 @@ import {
 } from '../geodesy.js';
 import type {
   DroneProfile,
+  GeoPoint2D,
   GeoPoint3D,
   Mission,
   SolidOrbitParams,
@@ -221,43 +222,97 @@ export function planSolidOrbitMission(
     if (capTrunc) truncated = true;
     const capStart = waypoints.length;
     const roundedCapAlt = Number(capAlt.toFixed(2));
+    const scratchCap0: GeoPoint2D = { lng: 0, lat: 0 };
+    const scratchCap1: GeoPoint2D = { lng: 0, lat: 0 };
 
     for (let lIdx = 0; lIdx < legs.length; lIdx++) {
       const leg = legs[lIdx];
-      const legGeos = leg.map((pt) => frame.toWgs84XY(pt.east, pt.north));
-      for (let ptIdx = 0; ptIdx < legGeos.length; ptIdx++) {
+      if (leg.length === 2) {
         if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
           truncated = true;
           break;
         }
-        const geo = legGeos[ptIdx];
-        const nextGeo = legGeos[ptIdx + 1];
-        const prevGeo = legGeos[ptIdx - 1];
-        let headingDeg = 0;
-        if (nextGeo) {
-          headingDeg = bearingDeg(geo, nextGeo);
-        } else if (prevGeo) {
-          headingDeg = bearingDeg(prevGeo, geo);
-        }
-
-        const idx = waypoints.length;
+        frame.toWgs84XYInto(leg[0].east, leg[0].north, scratchCap0);
+        frame.toWgs84XYInto(leg[1].east, leg[1].north, scratchCap1);
+        const capHeading = Number(
+          normalizeHeadingDeg(bearingDeg(scratchCap0, scratchCap1)).toFixed(2),
+        );
+        const idx0 = waypoints.length;
         waypoints.push({
-          id: `solid_cap_${lIdx}_${ptIdx}`,
-          index: idx,
-          lng: geo.lng,
-          lat: geo.lat,
+          id: `solid_cap_${lIdx}_0`,
+          index: idx0,
+          lng: scratchCap0.lng,
+          lat: scratchCap0.lat,
           alt: roundedCapAlt,
           speedMs,
           useGlobalSpeed: false,
-          headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),
+          headingDeg: capHeading,
           headingMode: 'followWayline',
           gimbalPitchDeg: -90,
           turnMode: 'toPointAndStopWithDiscontinuityCurvature',
           useStraightLine: true,
-          actions: [{ id: `act_cap_${idx}`, type: 'takePhoto' }],
+          actions: [{ id: `act_cap_${idx0}`, type: 'takePhoto' }],
           passIndex: numLayers,
           label: 'Roof Top-Cap Nadir',
         });
+        if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+          truncated = true;
+        } else {
+          const idx1 = waypoints.length;
+          waypoints.push({
+            id: `solid_cap_${lIdx}_1`,
+            index: idx1,
+            lng: scratchCap1.lng,
+            lat: scratchCap1.lat,
+            alt: roundedCapAlt,
+            speedMs,
+            useGlobalSpeed: false,
+            headingDeg: capHeading,
+            headingMode: 'followWayline',
+            gimbalPitchDeg: -90,
+            turnMode: 'toPointAndStopWithDiscontinuityCurvature',
+            useStraightLine: true,
+            actions: [{ id: `act_cap_${idx1}`, type: 'takePhoto' }],
+            passIndex: numLayers,
+            label: 'Roof Top-Cap Nadir',
+          });
+        }
+      } else {
+        const legGeos = leg.map((pt) => frame.toWgs84XY(pt.east, pt.north));
+        for (let ptIdx = 0; ptIdx < legGeos.length; ptIdx++) {
+          if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+            truncated = true;
+            break;
+          }
+          const geo = legGeos[ptIdx];
+          const nextGeo = legGeos[ptIdx + 1];
+          const prevGeo = legGeos[ptIdx - 1];
+          let headingDeg = 0;
+          if (nextGeo) {
+            headingDeg = bearingDeg(geo, nextGeo);
+          } else if (prevGeo) {
+            headingDeg = bearingDeg(prevGeo, geo);
+          }
+
+          const idx = waypoints.length;
+          waypoints.push({
+            id: `solid_cap_${lIdx}_${ptIdx}`,
+            index: idx,
+            lng: geo.lng,
+            lat: geo.lat,
+            alt: roundedCapAlt,
+            speedMs,
+            useGlobalSpeed: false,
+            headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),
+            headingMode: 'followWayline',
+            gimbalPitchDeg: -90,
+            turnMode: 'toPointAndStopWithDiscontinuityCurvature',
+            useStraightLine: true,
+            actions: [{ id: `act_cap_${idx}`, type: 'takePhoto' }],
+            passIndex: numLayers,
+            label: 'Roof Top-Cap Nadir',
+          });
+        }
       }
     }
 

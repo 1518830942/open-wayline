@@ -56,6 +56,8 @@ export interface StorageAdapter {
 
   /** Optional fast-path returning a pre-serialized UTF-8 JSON buffer for `{ items, total }` */
   listMissionsJsonBuffer?(): Promise<Buffer>;
+  /** Optional fast-path returning a pre-serialized UTF-8 JSON buffer for a single mission record */
+  getMissionJsonBuffer?(id: string): Promise<Buffer | null>;
   /** Optional fast-path returning a pre-serialized UTF-8 JSON buffer for `{ items, total }` */
   listNoFlyZonesJsonBuffer?(): Promise<Buffer>;
   /** Optional fast-path returning a pre-serialized UTF-8 JSON buffer for `{ items, total }` */
@@ -141,6 +143,90 @@ interface CachedEntry<T> {
   token: string;
   /** Null when the file on disk is corrupt/empty (`R1-S01`), avoiding repeated failed parses */
   item: T | null;
+  /** Canonical compact `JSON.stringify(item)` fragment (null when `item` is null) */
+  jsonText: string | null;
+  /** Pre-encoded UTF-8 buffer of `jsonText` for zero-transcode list & single-record responses */
+  jsonBuffer: Buffer | null;
+}
+
+interface ValidCachedEntry<T> extends CachedEntry<T> {
+  item: T;
+  jsonText: string;
+  jsonBuffer: Buffer;
+}
+
+const LIST_JSON_PREFIX = Buffer.from('{"items":[', 'utf8');
+const LIST_JSON_MIDDLE = Buffer.from('],"total":', 'utf8');
+const LIST_JSON_EMPTY = Buffer.from('{"items":[],"total":0}', 'utf8');
+
+function createCachedEntry<T>(
+  st: BigIntStats,
+  token: string,
+  item: T | null,
+  precomputedJsonText?: string,
+): CachedEntry<T> {
+  if (item === null) {
+    return {
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      token,
+      item: null,
+      jsonText: null,
+      jsonBuffer: null,
+    };
+  }
+  const jsonText = precomputedJsonText ?? JSON.stringify(item);
+  return {
+    ino: st.ino,
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+    token,
+    item,
+    jsonText,
+    jsonBuffer: Buffer.from(jsonText, 'utf8'),
+  };
+}
+
+function assembleListJsonBuffer(fragments: readonly Buffer[]): Buffer {
+  const count = fragments.length;
+  if (count === 0) {
+    return LIST_JSON_EMPTY;
+  }
+
+  const tailText = `${count}}`;
+  const tailLen = tailText.length;
+  let totalBytes =
+    LIST_JSON_PREFIX.byteLength + LIST_JSON_MIDDLE.byteLength + tailLen + (count - 1);
+
+  for (let i = 0; i < count; i++) {
+    totalBytes += fragments[i]!.byteLength;
+  }
+
+  const out = Buffer.allocUnsafe(totalBytes);
+  let offset = 0;
+
+  out.set(LIST_JSON_PREFIX, offset);
+  offset += LIST_JSON_PREFIX.byteLength;
+
+  for (let i = 0; i < count; i++) {
+    if (i > 0) {
+      out[offset] = 0x2c; // ','
+      offset += 1;
+    }
+    const frag = fragments[i]!;
+    out.set(frag, offset);
+    offset += frag.byteLength;
+  }
+
+  out.set(LIST_JSON_MIDDLE, offset);
+  offset += LIST_JSON_MIDDLE.byteLength;
+
+  out.write(tailText, offset, tailLen, 'ascii');
+
+  return out;
 }
 
 function makeStatToken(st: BigIntStats): string {
@@ -166,6 +252,13 @@ function compareUpdatedAtDesc<T extends { updatedAt?: string; id?: string }>(a: 
   return aid < bid ? -1 : aid > bid ? 1 : 0;
 }
 
+function compareEntriesUpdatedAtDesc<T extends { updatedAt?: string; id?: string }>(
+  a: ValidCachedEntry<T>,
+  b: ValidCachedEntry<T>,
+): number {
+  return compareUpdatedAtDesc(a.item, b.item);
+}
+
 /**
  * Per-directory coherent write-through cache.
  *
@@ -179,7 +272,9 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
   private readonly entries = new Map<string, CachedEntry<T>>();
   private readonly recordTokens = new WeakMap<object, string>();
   private readonly fileWriteSeq = new Map<string, number>();
+  private sortedEntries: ValidCachedEntry<T>[] = [];
   private sortedItems: T[] = [];
+  private sortedFragmentBuffers: Buffer[] = [];
   private dirtySort = true;
   private listBuffer: Buffer | null = null;
   private readonly filteredBuffers = new Map<string, Buffer>();
@@ -206,19 +301,37 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
     this.revision += 1;
   }
 
-  private ensureSorted(): T[] {
+  private ensureSortedState(): {
+    entries: ValidCachedEntry<T>[];
+    items: T[];
+    fragmentBuffers: Buffer[];
+  } {
     if (this.dirtySort) {
-      const items: T[] = [];
+      const validEntries: ValidCachedEntry<T>[] = [];
       for (const entry of this.entries.values()) {
-        if (entry.item !== null) {
-          items.push(entry.item);
+        if (entry.item !== null && entry.jsonText !== null && entry.jsonBuffer !== null) {
+          validEntries.push(entry as ValidCachedEntry<T>);
         }
       }
-      items.sort(compareUpdatedAtDesc);
+      validEntries.sort(compareEntriesUpdatedAtDesc);
+      const count = validEntries.length;
+      const items = new Array<T>(count);
+      const fragmentBuffers = new Array<Buffer>(count);
+      for (let i = 0; i < count; i++) {
+        const entry = validEntries[i]!;
+        items[i] = entry.item;
+        fragmentBuffers[i] = entry.jsonBuffer;
+      }
+      this.sortedEntries = validEntries;
       this.sortedItems = items;
+      this.sortedFragmentBuffers = fragmentBuffers;
       this.dirtySort = false;
     }
-    return this.sortedItems;
+    return {
+      entries: this.sortedEntries,
+      items: this.sortedItems,
+      fragmentBuffers: this.sortedFragmentBuffers,
+    };
   }
 
   private syncFromDisk(): Promise<void> {
@@ -307,14 +420,7 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
           if (item !== null) {
             this.recordTokens.set(item as unknown as object, token);
           }
-          this.entries.set(name, {
-            ino: st.ino,
-            size: st.size,
-            mtimeNs: st.mtimeNs,
-            ctimeNs: st.ctimeNs,
-            token,
-            item,
-          });
+          this.entries.set(name, createCachedEntry(st, token, item));
           mutated = true;
         }
       }
@@ -327,44 +433,44 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
 
   async list(): Promise<T[]> {
     await this.syncFromDisk();
-    return this.ensureSorted().slice();
+    return this.ensureSortedState().items.slice();
   }
 
   async listWithRevision(): Promise<{ items: T[]; revision: number }> {
     await this.syncFromDisk();
     return {
-      items: this.ensureSorted(),
+      items: this.ensureSortedState().items,
       revision: this.revision,
     };
   }
 
   async listJsonBuffer(filterKey?: string, predicate?: (item: T) => boolean): Promise<Buffer> {
     await this.syncFromDisk();
-    const all = this.ensureSorted();
+    const { entries, fragmentBuffers } = this.ensureSortedState();
 
     if (!filterKey || !predicate) {
       if (!this.listBuffer) {
-        this.listBuffer = Buffer.from(
-          JSON.stringify({ items: all, total: all.length }),
-          'utf8',
-        );
+        this.listBuffer = assembleListJsonBuffer(fragmentBuffers);
       }
       return this.listBuffer;
     }
 
     let cachedBuf = this.filteredBuffers.get(filterKey);
     if (!cachedBuf) {
-      const filtered = all.filter(predicate);
-      cachedBuf = Buffer.from(
-        JSON.stringify({ items: filtered, total: filtered.length }),
-        'utf8',
-      );
+      const matchedBuffers: Buffer[] = [];
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
+        if (predicate(entry.item)) {
+          matchedBuffers.push(entry.jsonBuffer);
+        }
+      }
+      cachedBuf = assembleListJsonBuffer(matchedBuffers);
       this.filteredBuffers.set(filterKey, cachedBuf);
     }
     return cachedBuf;
   }
 
-  async getById(id: string): Promise<T | null> {
+  private async resolveEntryById(id: string): Promise<CachedEntry<T> | null> {
     const fileName = `${id}.json`;
     const filePath = join(this.dir, fileName);
     const startSeq = this.fileWriteSeq.get(fileName) ?? 0;
@@ -376,37 +482,46 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
         }
         return null;
       }
-      return this.entries.get(fileName)?.item ?? null;
+      return this.entries.get(fileName) ?? null;
     }
 
     const cached = this.entries.get(fileName);
     if (cached && matchesStat(cached, st)) {
-      return cached.item;
+      return cached;
     }
 
     const item = await readJsonFile<T>(filePath);
     if ((this.fileWriteSeq.get(fileName) ?? 0) !== startSeq) {
-      return this.entries.get(fileName)?.item ?? item;
+      const current = this.entries.get(fileName);
+      if (current) {
+        return current;
+      }
+      return item !== null ? createCachedEntry(st, makeStatToken(st), item) : null;
     }
     const token = makeStatToken(st);
     if (item !== null) {
       this.recordTokens.set(item as unknown as object, token);
     }
-    this.entries.set(fileName, {
-      ino: st.ino,
-      size: st.size,
-      mtimeNs: st.mtimeNs,
-      ctimeNs: st.ctimeNs,
-      token,
-      item,
-    });
+    const entry = createCachedEntry(st, token, item);
+    this.entries.set(fileName, entry);
     this.invalidateDerived();
-    return item;
+    return entry;
+  }
+
+  async getById(id: string): Promise<T | null> {
+    const entry = await this.resolveEntryById(id);
+    return entry?.item ?? null;
+  }
+
+  async getJsonBufferById(id: string): Promise<Buffer | null> {
+    const entry = await this.resolveEntryById(id);
+    return entry?.jsonBuffer ?? null;
   }
 
   async save(record: T): Promise<T> {
     const fileName = `${record.id}.json`;
     const filePath = join(this.dir, fileName);
+    const jsonText = JSON.stringify(record);
     this.bumpFileWriteSeq(fileName);
     await writeJsonAtomic(filePath, record);
     const st = await statBigIntOrNull(filePath);
@@ -415,14 +530,7 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
       this.saveSeq += 1;
       const token = `${makeStatToken(st)}:${this.saveSeq}`;
       this.recordTokens.set(record as unknown as object, token);
-      this.entries.set(fileName, {
-        ino: st.ino,
-        size: st.size,
-        mtimeNs: st.mtimeNs,
-        ctimeNs: st.ctimeNs,
-        token,
-        item: record,
-      });
+      this.entries.set(fileName, createCachedEntry(st, token, record, jsonText));
     } else {
       this.entries.delete(fileName);
     }
@@ -507,6 +615,12 @@ export class FileStorageAdapter implements StorageAdapter {
     assertSafeResourceId(id);
     await this.ensureDirs();
     return this.missionsCache.getById(id);
+  }
+
+  async getMissionJsonBuffer(id: string): Promise<Buffer | null> {
+    assertSafeResourceId(id);
+    await this.ensureDirs();
+    return this.missionsCache.getJsonBufferById(id);
   }
 
   async saveMission(mission: MissionRecord): Promise<MissionRecord> {

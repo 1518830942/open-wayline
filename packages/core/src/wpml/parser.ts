@@ -461,7 +461,7 @@ function sanitizeUtf8BytesForXml10(
   rawBytes: Uint8Array,
   decodedXml: string,
 ): Uint8Array {
-  if (!hasIllegalXml10Chars(decodedXml)) {
+  if (!hasIllegalXml10Utf8Bytes(rawBytes)) {
     return rawBytes;
   }
   return utf8Encoder.encode(stripIllegalXml10Chars(decodedXml));

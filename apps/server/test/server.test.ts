@@ -3,7 +3,7 @@ import { createConnection } from 'node:net';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   compileMissionToKmz,
   createDefaultMission,
@@ -62,7 +62,7 @@ describe('@open-wayline/server REST API integration', () => {
     const health = (await healthRes.json()) as Record<string, unknown>;
     expect(health.status).toBe('ok');
     expect(health.service).toBe('open-wayline-server');
-    expect(health.version).toBe('1.3.0');
+    expect(health.version).toBe('1.3.1');
     expect(health.storage).toBe('file');
 
     const preflight = await fetch(`${baseUrl}/api/missions`, { method: 'OPTIONS' });
@@ -1009,6 +1009,227 @@ describe('@open-wayline/server REST API integration', () => {
     };
     expect(listAfterRm.total).toBe(0);
     expect((await fetch(`${baseUrl}/api/missions/cache-m-1`)).status).toBe(404);
+  });
+
+  it('assembles byte-identical per-entry JSON fragments across POST, PUT, DELETE, out-of-band edits, and corrupt files with zero list-time JSON.stringify', async () => {
+    const { baseUrl, dataDir, handle } = await startTestServer();
+    const store = handle.storage as FileStorageAdapter;
+
+    const assertCanonicalListParity = async () => {
+      const [missionsRes, nfzRes, allModelsRes, tilesModelsRes, demModelsRes, gltfModelsRes] =
+        await Promise.all([
+          fetch(`${baseUrl}/api/missions`),
+          fetch(`${baseUrl}/api/nfz`),
+          fetch(`${baseUrl}/api/models`),
+          fetch(`${baseUrl}/api/models?assetType=3dtiles`),
+          fetch(`${baseUrl}/api/models?assetType=geotiff-dem`),
+          fetch(`${baseUrl}/api/models?assetType=gltf`),
+        ]);
+
+      expect(missionsRes.status).toBe(200);
+      expect(nfzRes.status).toBe(200);
+      expect(allModelsRes.status).toBe(200);
+      expect(tilesModelsRes.status).toBe(200);
+      expect(demModelsRes.status).toBe(200);
+      expect(gltfModelsRes.status).toBe(200);
+
+      const [
+        rawMissions,
+        rawNfz,
+        rawAllModels,
+        rawTilesModels,
+        rawDemModels,
+        rawGltfModels,
+        expectedMissions,
+        expectedNfz,
+        expectedAllModels,
+        expectedTilesModels,
+        expectedDemModels,
+        expectedGltfModels,
+      ] = await Promise.all([
+        missionsRes.text(),
+        nfzRes.text(),
+        allModelsRes.text(),
+        tilesModelsRes.text(),
+        demModelsRes.text(),
+        gltfModelsRes.text(),
+        store.listMissions(),
+        store.listNoFlyZones(),
+        store.listModels(),
+        store.listModels('3dtiles'),
+        store.listModels('geotiff-dem'),
+        store.listModels('gltf'),
+      ]);
+
+      expect(rawMissions).toBe(
+        JSON.stringify({ items: expectedMissions, total: expectedMissions.length }),
+      );
+      expect(JSON.parse(rawMissions)).toEqual({
+        items: expectedMissions,
+        total: expectedMissions.length,
+      });
+
+      expect(rawNfz).toBe(JSON.stringify({ items: expectedNfz, total: expectedNfz.length }));
+      expect(JSON.parse(rawNfz)).toEqual({ items: expectedNfz, total: expectedNfz.length });
+
+      expect(rawAllModels).toBe(
+        JSON.stringify({ items: expectedAllModels, total: expectedAllModels.length }),
+      );
+      expect(rawTilesModels).toBe(
+        JSON.stringify({ items: expectedTilesModels, total: expectedTilesModels.length }),
+      );
+      expect(rawDemModels).toBe(
+        JSON.stringify({ items: expectedDemModels, total: expectedDemModels.length }),
+      );
+      expect(rawGltfModels).toBe(
+        JSON.stringify({ items: expectedGltfModels, total: expectedGltfModels.length }),
+      );
+
+      for (const m of expectedMissions) {
+        const itemRes = await fetch(`${baseUrl}/api/missions/${m.id}`);
+        expect(itemRes.status).toBe(200);
+        const rawItem = await itemRes.text();
+        const directItem = await store.getMission(m.id);
+        expect(rawItem).toBe(JSON.stringify(directItem));
+        expect(JSON.parse(rawItem)).toEqual(directItem);
+      }
+    };
+
+    // 1. Empty state (0 items)
+    await assertCanonicalListParity();
+
+    // 2. POST multiple missions (including multi-byte UTF-8, emoji, quotes, newlines), NFZs, and models
+    const missionSpecs = [
+      { id: 'frag-m-alpha', name: 'Alpha Route "North"\nLine 2' },
+      { id: 'frag-m-beta', name: '中文三维航线 🚁✨' },
+      { id: 'frag-m-gamma', name: 'Gamma Corridor Survey' },
+      { id: 'frag-m-delta', name: 'Delta Tower Orbit' },
+    ];
+    for (const spec of missionSpecs) {
+      const res = await fetch(`${baseUrl}/api/missions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(makeSampleMission(spec)),
+      });
+      expect(res.status).toBe(201);
+      await assertCanonicalListParity();
+    }
+
+    for (const nfzId of ['frag-nfz-1', 'frag-nfz-2']) {
+      const res = await fetch(`${baseUrl}/api/nfz`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: nfzId,
+          name: `Zone ${nfzId} 禁飞区`,
+          severity: 'prohibited',
+          minAltM: 0,
+          maxAltM: 250,
+          polygon: [
+            { lng: 120.15, lat: 30.27 },
+            { lng: 120.16, lat: 30.27 },
+            { lng: 120.16, lat: 30.28 },
+          ],
+        }),
+      });
+      expect(res.status).toBe(201);
+    }
+
+    const modelPayloads = [
+      {
+        id: 'frag-mod-tiles-1',
+        name: 'Tileset A',
+        assetType: '3dtiles',
+        url: 'https://assets.example.com/a/tileset.json',
+      },
+      {
+        id: 'frag-mod-dem-1',
+        name: 'Terrain DEM 地形',
+        assetType: 'geotiff-dem',
+        url: 'https://assets.example.com/dem/terrain.tif',
+      },
+      {
+        id: 'frag-mod-tiles-2',
+        name: 'Tileset B',
+        assetType: '3dtiles',
+        url: 'https://assets.example.com/b/tileset.json',
+      },
+    ];
+    for (const mod of modelPayloads) {
+      const res = await fetch(`${baseUrl}/api/models`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(mod),
+      });
+      expect(res.status).toBe(201);
+    }
+    await assertCanonicalListParity();
+
+    // 3. PUT single mission update -> verify 0 JSON.stringify calls during subsequent list/get buffer rebuild
+    const alphaBefore = await store.getMission('frag-m-alpha');
+    expect(alphaBefore).not.toBeNull();
+    const putRes = await fetch(`${baseUrl}/api/missions/frag-m-alpha`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...alphaBefore!,
+        name: 'Alpha Updated After PUT 🚀',
+      }),
+    });
+    expect(putRes.status).toBe(200);
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      const [missionsBuf, nfzBuf, tilesBuf, singleBuf] = await Promise.all([
+        store.listMissionsJsonBuffer(),
+        store.listNoFlyZonesJsonBuffer(),
+        store.listModelsJsonBuffer('3dtiles'),
+        store.getMissionJsonBuffer('frag-m-alpha'),
+      ]);
+      expect(stringifySpy).toHaveBeenCalledTimes(0);
+      expect(missionsBuf.byteLength).toBeGreaterThan(100);
+      expect(nfzBuf.byteLength).toBeGreaterThan(50);
+      expect(tilesBuf.byteLength).toBeGreaterThan(50);
+      expect(singleBuf?.toString('utf8')).toContain('Alpha Updated After PUT 🚀');
+    } finally {
+      stringifySpy.mockRestore();
+    }
+    await assertCanonicalListParity();
+
+    // 4. Out-of-band on-disk edits (including equal-updatedAt ID tie-break) + corrupt/0-byte/array files
+    const betaPath = join(dataDir, 'missions', 'frag-m-beta.json');
+    const gammaPath = join(dataDir, 'missions', 'frag-m-gamma.json');
+    const betaDisk = JSON.parse(await readFile(betaPath, 'utf8')) as Mission;
+    const gammaDisk = JSON.parse(await readFile(gammaPath, 'utf8')) as Mission;
+    const sharedTimestamp = '2026-12-19T00:00:00.000Z';
+    betaDisk.name = 'Beta Out-Of-Band Disk Edit';
+    betaDisk.updatedAt = sharedTimestamp;
+    gammaDisk.updatedAt = sharedTimestamp;
+    await writeFile(betaPath, `${JSON.stringify(betaDisk, null, 2)}\n`, 'utf8');
+    await writeFile(gammaPath, `${JSON.stringify(gammaDisk, null, 2)}\n`, 'utf8');
+
+    // Inject corrupted, 0-byte, array, and missing-id JSON files across all 3 collection directories
+    await writeFile(join(dataDir, 'missions', 'bad-empty.json'), '   \n', 'utf8');
+    await writeFile(join(dataDir, 'missions', 'bad-trunc.json'), '{"id":"bad-trunc",', 'utf8');
+    await writeFile(join(dataDir, 'missions', 'bad-noid.json'), '{"name":"missing id"}', 'utf8');
+    await writeFile(join(dataDir, 'nfz', 'bad-nfz-arr.json'), '[1,2,3]', 'utf8');
+    await writeFile(join(dataDir, 'models', 'bad-model-null.json'), 'null', 'utf8');
+
+    await assertCanonicalListParity();
+    expect((await fetch(`${baseUrl}/api/missions/bad-empty`)).status).toBe(404);
+    expect((await fetch(`${baseUrl}/api/missions/bad-trunc`)).status).toBe(404);
+
+    // 5. DELETE over HTTP + out-of-band rm on disk
+    expect(
+      (await fetch(`${baseUrl}/api/missions/frag-m-gamma`, { method: 'DELETE' })).status,
+    ).toBe(200);
+    expect((await fetch(`${baseUrl}/api/nfz/frag-nfz-1`, { method: 'DELETE' })).status).toBe(200);
+    expect(
+      (await fetch(`${baseUrl}/api/models/frag-mod-tiles-1`, { method: 'DELETE' })).status,
+    ).toBe(200);
+    await rm(join(dataDir, 'missions', 'frag-m-delta.json'));
+
+    await assertCanonicalListParity();
   });
 });
 

@@ -105,6 +105,82 @@ export function getAllowedGizmoAxesForMission(type: Mission['type']): EnuAxis[] 
   return [];
 }
 
+/**
+ * Partitions 3D wayline positions into contiguous intra-pass polylines plus 2-point
+ * inter-pass transition connectors — eliminating the 2x duplicate full-spine vertex
+ * VBO encoding on single-pass and multi-pass 5,000+ WP missions.
+ */
+export function partitionWaylinePolylines<T>(
+  positions: readonly T[],
+  waypoints: readonly Pick<Waypoint, 'passIndex'>[],
+): {
+  passPolylines: Array<{ passIndex: number; positions: T[] }>;
+  transitionSegments: Array<[T, T]>;
+} {
+  const count = Math.min(positions.length, waypoints.length);
+  if (count < 2) {
+    return { passPolylines: [], transitionSegments: [] };
+  }
+
+  const firstPass = waypoints[0]!.passIndex ?? 0;
+  let firstTransitionAt = -1;
+  for (let i = 1; i < count; i += 1) {
+    if ((waypoints[i]!.passIndex ?? 0) !== firstPass) {
+      firstTransitionAt = i;
+      break;
+    }
+  }
+
+  // Single-pass fast path (zero spine duplication, zero array slice allocation)
+  if (firstTransitionAt === -1) {
+    return {
+      passPolylines: [{ passIndex: firstPass, positions: positions as T[] }],
+      transitionSegments: [],
+    };
+  }
+
+  const passPolylines: Array<{ passIndex: number; positions: T[] }> = [];
+  const transitionSegments: Array<[T, T]> = [];
+
+  if (firstTransitionAt >= 2) {
+    passPolylines.push({
+      passIndex: firstPass,
+      positions: positions.slice(0, firstTransitionAt),
+    });
+  }
+
+  let runStart = firstTransitionAt;
+  let runPass = waypoints[firstTransitionAt]!.passIndex ?? 0;
+  transitionSegments.push([
+    positions[firstTransitionAt - 1]!,
+    positions[firstTransitionAt]!,
+  ]);
+
+  for (let i = firstTransitionAt + 1; i < count; i += 1) {
+    const pass = waypoints[i]!.passIndex ?? 0;
+    if (pass !== runPass) {
+      if (i - runStart >= 2) {
+        passPolylines.push({
+          passIndex: runPass,
+          positions: positions.slice(runStart, i),
+        });
+      }
+      transitionSegments.push([positions[i - 1]!, positions[i]!]);
+      runStart = i;
+      runPass = pass;
+    }
+  }
+
+  if (count - runStart >= 2) {
+    passPolylines.push({
+      passIndex: runPass,
+      positions: positions.slice(runStart, count),
+    });
+  }
+
+  return { passPolylines, transitionSegments };
+}
+
 function hashPoints2D(pts: readonly GeoPoint2D[] | undefined): string {
   if (!pts || pts.length === 0) return '0';
   let acc = `${pts.length}:`;
@@ -198,7 +274,7 @@ export class WaylineSceneController {
   private readonly waypointPickIds: Array<{ id: string }> = [];
   private wpMarkerRefs: Array<Cesium.Billboard | Cesium.PointPrimitive | null> = [];
   private wpVisualPositions: Cesium.Cartesian3[] = [];
-  private wpGroundPositions: Cesium.Cartesian3[] = [];
+  private wpGroundPositions: Array<Cesium.Cartesian3 | undefined> = [];
   private lastGuideSignature = '';
 
   private readonly gizmo: EnuGizmoController;
@@ -1091,6 +1167,20 @@ export class WaylineSceneController {
     this.requestRender();
   }
 
+  private getWaypointGroundPosition(idx: number): Cesium.Cartesian3 {
+    let cached = this.wpGroundPositions[idx];
+    if (!cached) {
+      const wp = this.lastRenderedWaypoints[idx]!;
+      cached = Cesium.Cartesian3.fromDegrees(
+        wp.lng,
+        wp.lat,
+        Math.max(0.5, wp.groundAlt ?? 0.5),
+      );
+      this.wpGroundPositions[idx] = cached;
+    }
+    return cached;
+  }
+
   private applySelectedOverlay(nextIndex: number | null): void {
     const waypoints = this.lastRenderedWaypoints;
     const mats = this.currentTheme === 'light' ? this.matsLight : this.matsDark;
@@ -1112,7 +1202,7 @@ export class WaylineSceneController {
         nextBase.show = false;
       }
       const posCar = this.wpVisualPositions[nextIndex]!;
-      const groundCar = this.wpGroundPositions[nextIndex]!;
+      const groundCar = this.getWaypointGroundPosition(nextIndex);
       const hasError = this.lastErrorSet.has(nextIndex);
       const image = createWaypointBadgeDataUrl(
         nextIndex,
@@ -1224,8 +1314,9 @@ export class WaylineSceneController {
     const isLight = this.currentTheme === 'light';
     const mats = isLight ? this.matsLight : this.matsDark;
 
-    // Precompute Cartesian3 visual & ground positions once for the whole frame
+    // Precompute Cartesian3 visual positions once; ground drop-line positions are computed lazily on demand!
     this.wpVisualPositions.length = count;
+    this.wpGroundPositions.length = 0;
     this.wpGroundPositions.length = count;
     this.wpMarkerRefs.length = count;
 
@@ -1233,44 +1324,36 @@ export class WaylineSceneController {
       const wp = waypoints[i]!;
       const visualAlt = getWaypointVisualAlt(wp, heightMode);
       this.wpVisualPositions[i] = Cesium.Cartesian3.fromDegrees(wp.lng, wp.lat, visualAlt);
-      this.wpGroundPositions[i] = Cesium.Cartesian3.fromDegrees(
-        wp.lng,
-        wp.lat,
-        Math.max(0.5, wp.groundAlt ?? 0.5),
-      );
     }
 
     let usedPolylines = 0;
     let usedPoints = 0;
     let usedBillboards = 0;
 
-    // 3. Render 3D Wayline path grouped by passIndex via pooled PolylineCollection
+    // 3. Render 3D Wayline path via contiguous pass polylines + 2-pt inter-pass transitions (zero 2x spine VBO encoding!)
     if (count >= 2) {
-      this.acquirePolyline(
-        usedPolylines++,
-        this.wpVisualPositions.slice(),
-        isLight ? 2.5 : 2.2,
-        mats.spineMat,
+      const { passPolylines, transitionSegments } = partitionWaylinePolylines(
+        this.wpVisualPositions,
+        waypoints,
       );
 
-      const grouped = new Map<number, Cesium.Cartesian3[]>();
-      for (let i = 0; i < count; i += 1) {
-        const pass = waypoints[i]!.passIndex ?? 0;
-        let arr = grouped.get(pass);
-        if (!arr) {
-          arr = [];
-          grouped.set(pass, arr);
-        }
-        arr.push(this.wpVisualPositions[i]!);
+      for (let t = 0; t < transitionSegments.length; t += 1) {
+        this.acquirePolyline(
+          usedPolylines++,
+          transitionSegments[t]!,
+          isLight ? 2.5 : 2.2,
+          mats.spineMat,
+        );
       }
 
       const passMatCount = mats.passMats.length;
-      for (const [passIdx, pts] of grouped.entries()) {
-        if (pts.length < 2) continue;
-        const passMat = mats.passMats[((passIdx % passMatCount) + passMatCount) % passMatCount]!;
+      for (let p = 0; p < passPolylines.length; p += 1) {
+        const run = passPolylines[p]!;
+        const passMat =
+          mats.passMats[((run.passIndex % passMatCount) + passMatCount) % passMatCount]!;
         this.acquirePolyline(
           usedPolylines++,
-          pts,
+          run.positions,
           isLight ? 3.2 : 3.4,
           passMat,
         );
@@ -1328,7 +1411,7 @@ export class WaylineSceneController {
       if (showBaseDropLine) {
         this.acquirePolyline(
           usedPolylines++,
-          [this.wpGroundPositions[idx]!, posCar],
+          [this.getWaypointGroundPosition(idx), posCar],
           1,
           mats.dropMat,
         );

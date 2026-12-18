@@ -23,6 +23,12 @@ import {
   type WorkerResponse,
   type WorkerResultMap,
 } from './protocol.js';
+import {
+  isPackedCompileKmzEnvelope,
+  isPackedCompiledWaylineEnvelope,
+  unpackCompileKmzResultFromSoA,
+  unpackCompiledWaylineFromSoA,
+} from './soaCodec.js';
 
 type ExecuteWorkerTaskFn = typeof import('./executor.js').executeWorkerTask;
 let lazyExecuteTaskPromise: Promise<ExecuteWorkerTaskFn> | null = null;
@@ -194,7 +200,14 @@ export class WaylineWorkerClient {
     if (entry.cancelled || this.disposed) return;
 
     if (response.ok === true) {
-      entry.resolve(response.result);
+      const rawRes = response.result as unknown;
+      if (isPackedCompiledWaylineEnvelope(rawRes)) {
+        entry.resolve(unpackCompiledWaylineFromSoA(rawRes));
+      } else if (isPackedCompileKmzEnvelope(rawRes)) {
+        entry.resolve(unpackCompileKmzResultFromSoA(rawRes));
+      } else {
+        entry.resolve(rawRes);
+      }
     } else {
       const errMsg =
         typeof (response as { error?: unknown }).error === 'string'

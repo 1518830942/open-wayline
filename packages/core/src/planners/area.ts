@@ -11,6 +11,7 @@ import {
 import type {
   AreaMappingParams,
   DroneProfile,
+  GeoPoint2D,
   GeoPoint3D,
   Mission,
   SegmentActionTrigger,
@@ -326,82 +327,167 @@ export function planAreaMission(
     const segStartIdx = waypoints.length;
     const passTriggers: SegmentActionTrigger[] = [];
     const useGlobalSpd = pass.speedMs === baseSpeed;
+    const isTiming = params.shootMode === 'time';
+    const passTriggerType = isTiming ? 'multipleTiming' : 'multipleDistance';
+    const passTriggerParam = isTiming
+      ? Number(
+          Math.max(
+            drone.camera.minShutterIntervalSec,
+            photoSpacingM / Math.max(1, pass.speedMs),
+          ).toFixed(2),
+        )
+      : Number(Math.max(1, photoSpacingM).toFixed(2));
+    const scratchGeo0: GeoPoint2D = { lng: 0, lat: 0 };
+    const scratchGeo1: GeoPoint2D = { lng: 0, lat: 0 };
 
     for (let lIdx = 0; lIdx < legs.length; lIdx++) {
       const leg = legs[lIdx];
+      const legLen = leg.length;
+      if (legLen === 0) continue;
       const legStartIdx = waypoints.length;
-      const legGeos = leg.map((pt) => frame.toWgs84XY(pt.east, pt.north));
       const legLabel = `${pass.label} L${lIdx + 1}`;
 
-      for (let ptIdx = 0; ptIdx < legGeos.length; ptIdx++) {
+      if (legLen === 2) {
         if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
           anyTruncated = true;
           break;
         }
-        const geo = legGeos[ptIdx];
-        const idx = waypoints.length;
+        frame.toWgs84XYInto(leg[0].east, leg[0].north, scratchGeo0);
+        frame.toWgs84XYInto(leg[1].east, leg[1].north, scratchGeo1);
+        const sharedHeading = Number(
+          normalizeHeadingDeg(bearingDeg(scratchGeo0, scratchGeo1)).toFixed(2),
+        );
 
-        const nextGeo = legGeos[ptIdx + 1];
-        const prevGeo = legGeos[ptIdx - 1];
-        let legHeading = pass.angleDeg;
-        if (nextGeo) {
-          legHeading = bearingDeg(geo, nextGeo);
-        } else if (prevGeo) {
-          legHeading = bearingDeg(prevGeo, geo);
-        }
-
-        const actions: WaypointAction[] = [];
-        // Explicit per-pass gimbal angle setup at the start of each survey pass
-        if (lIdx === 0 && ptIdx === 0) {
-          actions.push({
+        // Endpoint 0
+        const idx0 = waypoints.length;
+        const actions0: WaypointAction[] = [];
+        if (lIdx === 0) {
+          actions0.push({
             id: `act_area_gimbal_p${pIdx}`,
             type: 'gimbalRotate',
             gimbalPitchDeg: pass.pitchDeg,
           });
         }
         if (!continuousCapture) {
-          actions.push({
-            id: `act_area_${pIdx}_${lIdx}_${ptIdx}`,
+          actions0.push({
+            id: `act_area_${pIdx}_${lIdx}_0`,
             type: 'takePhoto',
             payloadLensIndex: lensFormat,
           });
         }
-
         waypoints.push({
-          id: `area_p${pIdx}_w${idx}`,
-          index: idx,
-          lng: geo.lng,
-          lat: geo.lat,
+          id: `area_p${pIdx}_w${idx0}`,
+          index: idx0,
+          lng: scratchGeo0.lng,
+          lat: scratchGeo0.lat,
           alt: roundedAlt,
           speedMs: pass.speedMs,
           useGlobalSpeed: useGlobalSpd,
-          headingDeg: Number(normalizeHeadingDeg(legHeading).toFixed(2)),
+          headingDeg: sharedHeading,
           headingMode: 'followWayline',
           gimbalPitchDeg: pass.pitchDeg,
           turnMode,
           useStraightLine: true,
-          actions,
+          actions: actions0,
           passIndex: pIdx,
           label: legLabel,
         });
+
+        // Endpoint 1
+        if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+          anyTruncated = true;
+        } else {
+          const idx1 = waypoints.length;
+          const actions1: WaypointAction[] = continuousCapture
+            ? []
+            : [
+                {
+                  id: `act_area_${pIdx}_${lIdx}_1`,
+                  type: 'takePhoto',
+                  payloadLensIndex: lensFormat,
+                },
+              ];
+          waypoints.push({
+            id: `area_p${pIdx}_w${idx1}`,
+            index: idx1,
+            lng: scratchGeo1.lng,
+            lat: scratchGeo1.lat,
+            alt: roundedAlt,
+            speedMs: pass.speedMs,
+            useGlobalSpeed: useGlobalSpd,
+            headingDeg: sharedHeading,
+            headingMode: 'followWayline',
+            gimbalPitchDeg: pass.pitchDeg,
+            turnMode,
+            useStraightLine: true,
+            actions: actions1,
+            passIndex: pIdx,
+            label: legLabel,
+          });
+        }
+      } else {
+        const legGeos = leg.map((pt) => frame.toWgs84XY(pt.east, pt.north));
+        for (let ptIdx = 0; ptIdx < legGeos.length; ptIdx++) {
+          if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
+            anyTruncated = true;
+            break;
+          }
+          const geo = legGeos[ptIdx];
+          const idx = waypoints.length;
+
+          const nextGeo = legGeos[ptIdx + 1];
+          const prevGeo = legGeos[ptIdx - 1];
+          let legHeading = pass.angleDeg;
+          if (nextGeo) {
+            legHeading = bearingDeg(geo, nextGeo);
+          } else if (prevGeo) {
+            legHeading = bearingDeg(prevGeo, geo);
+          }
+
+          const actions: WaypointAction[] = [];
+          // Explicit per-pass gimbal angle setup at the start of each survey pass
+          if (lIdx === 0 && ptIdx === 0) {
+            actions.push({
+              id: `act_area_gimbal_p${pIdx}`,
+              type: 'gimbalRotate',
+              gimbalPitchDeg: pass.pitchDeg,
+            });
+          }
+          if (!continuousCapture) {
+            actions.push({
+              id: `act_area_${pIdx}_${lIdx}_${ptIdx}`,
+              type: 'takePhoto',
+              payloadLensIndex: lensFormat,
+            });
+          }
+
+          waypoints.push({
+            id: `area_p${pIdx}_w${idx}`,
+            index: idx,
+            lng: geo.lng,
+            lat: geo.lat,
+            alt: roundedAlt,
+            speedMs: pass.speedMs,
+            useGlobalSpeed: useGlobalSpd,
+            headingDeg: Number(normalizeHeadingDeg(legHeading).toFixed(2)),
+            headingMode: 'followWayline',
+            gimbalPitchDeg: pass.pitchDeg,
+            turnMode,
+            useStraightLine: true,
+            actions,
+            passIndex: pIdx,
+            label: legLabel,
+          });
+        }
       }
 
       const legEndIdx = waypoints.length - 1;
       if (continuousCapture && legEndIdx > legStartIdx) {
-        const isTiming = params.shootMode === 'time';
-        const triggerParam = isTiming
-          ? Number(
-              Math.max(
-                drone.camera.minShutterIntervalSec,
-                photoSpacingM / Math.max(1, pass.speedMs),
-              ).toFixed(2),
-            )
-          : Number(Math.max(1, photoSpacingM).toFixed(2));
         const trig: SegmentActionTrigger = {
           startIndex: legStartIdx,
           endIndex: legEndIdx,
-          triggerType: isTiming ? 'multipleTiming' : 'multipleDistance',
-          triggerParam,
+          triggerType: passTriggerType,
+          triggerParam: passTriggerParam,
           action: {
             id: `trig_area_p${pIdx}_l${lIdx}`,
             type: 'takePhoto',

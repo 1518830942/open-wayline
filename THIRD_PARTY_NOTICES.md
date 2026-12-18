@@ -1,6 +1,6 @@
 # Third-Party Open-Source Notices
 
-OpenWayline (`v1.3.0`) is licensed under the **MIT License** (see [`LICENSE`](./LICENSE)).
+OpenWayline (`v1.3.1`) is licensed under the **MIT License** (see [`LICENSE`](./LICENSE)).
 All third-party packages resolved in `package-lock.json` are permissively licensed open-source software compatible with MIT redistribution. Zero GPL, LGPL, AGPL, source-available, or proprietary packages are included.
 
 ## 1. Dependency License Summary

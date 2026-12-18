@@ -41,7 +41,7 @@ import {
   validateNoFlyZonePayload,
 } from './validators.js';
 
-export const SERVER_VERSION = '1.3.0';
+export const SERVER_VERSION = '1.3.1';
 
 function isTruthyQueryFlag(value: string | null): boolean {
   if (!value) return false;
@@ -404,6 +404,14 @@ export function createOpenWaylineServer(
       const id = normalizeSafeId(decodePathParam(missionByIdMatch[1]!));
 
       if (method === 'GET') {
+        if (storage.getMissionJsonBuffer) {
+          const buf = await storage.getMissionJsonBuffer(id);
+          if (!buf) {
+            throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
+          }
+          sendJsonBuffer(res, 200, buf);
+          return;
+        }
         const mission = await storage.getMission(id);
         if (!mission) {
           throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);

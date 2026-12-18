@@ -27,12 +27,11 @@ import {
   COMP_TURN_PASS_CONT,
   COMP_TURN_STOP_CONT,
   COMP_TURN_STOP_DISCONT,
-  QUICK_NON_FINITE_SUBSTR_RE,
   decodeComplianceSpan,
   hasIllegalXml10Chars,
+  hasIllegalXml10Utf8Bytes,
   parseWaylinesForComplianceBytes,
   parseWpmlBytes,
-  utf8Decoder,
   utf8Encoder,
   type ComplianceWaylinesFolder,
 } from './fastXml.js';
@@ -193,8 +192,8 @@ export function validateDjiWpmlBytesCompliance(
   wlBytes: Uint8Array,
   options?: DjiComplianceOptions,
   prechecked?: {
-    tplXml: string;
-    wlXml: string;
+    tplXml?: string;
+    wlXml?: string;
     tplIllegal?: boolean;
     wlIllegal?: boolean;
   },
@@ -211,18 +210,15 @@ export function validateDjiWpmlBytesCompliance(
     }
   };
 
-  const tplXml = prechecked?.tplXml ?? utf8Decoder.decode(tplBytes);
-  const wlXml = prechecked?.wlXml ?? utf8Decoder.decode(wlBytes);
-
-  // Rule 1: Valid W3C XML 1.0 & WPML 1.0.6 namespaces (including C0 control / U+FFFE-FFFF check for C libexpat, R4-C02)
+  // Rule 1: Valid W3C XML 1.0 & WPML 1.0.6 namespaces (zero-decode SWAR UTF-8 C0 / U+FFFE-FFFF / surrogate check for C libexpat, R4-C02)
   const tplIllegal =
     prechecked?.tplIllegal !== undefined
       ? prechecked.tplIllegal
-      : hasIllegalXml10Chars(tplXml);
+      : hasIllegalXml10Utf8Bytes(tplBytes);
   const wlIllegal =
     prechecked?.wlIllegal !== undefined
       ? prechecked.wlIllegal
-      : hasIllegalXml10Chars(wlXml);
+      : hasIllegalXml10Utf8Bytes(wlBytes);
 
   if (tplIllegal) {
     fail({
@@ -245,9 +241,8 @@ export function validateDjiWpmlBytesCompliance(
 
   const tplParsed = parseWpmlBytes(tplBytes, {
     checkNonFiniteLeaves: true,
-    hasSuspectNonFinite: QUICK_NON_FINITE_SUBSTR_RE.test(tplXml),
     skipPlacemarks: true,
-    rawXmlForFallback: tplXml,
+    rawXmlForFallback: prechecked?.tplXml,
   });
   if (!tplParsed.ok) {
     fail({
@@ -259,8 +254,7 @@ export function validateDjiWpmlBytesCompliance(
   }
   const wlParsed = parseWaylinesForComplianceBytes(wlBytes, {
     checkNonFiniteLeaves: true,
-    hasSuspectNonFinite: QUICK_NON_FINITE_SUBSTR_RE.test(wlXml),
-    rawXmlForFallback: wlXml,
+    rawXmlForFallback: prechecked?.wlXml,
   });
   if (!wlParsed.ok) {
     fail({
@@ -1224,6 +1218,15 @@ export function validateDjiWpmlCompliance(
   }
 
   return validateDjiWpmlBytesCompliance(tplBytes, wlBytes, options);
+}
+
+export function finalizeDjiComplianceReport(
+  checkedRules: number,
+  failedRules: Set<DjiComplianceRuleId>,
+  issues: DjiComplianceIssue[],
+  strictTemplate: boolean,
+): DjiComplianceReport {
+  return finalizeReport(checkedRules, failedRules, issues, strictTemplate);
 }
 
 function finalizeReport(

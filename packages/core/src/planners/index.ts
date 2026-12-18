@@ -1,5 +1,5 @@
 import { getDroneProfile } from '../drones.js';
-import { applyElevationAndTerrainFollowWithMap } from '../elevation.js';
+import { applyElevationForPlanner } from '../elevation.js';
 import { validateMissionSafety } from '../safety.js';
 import { computeFlightStats } from '../stats.js';
 import type {
@@ -68,31 +68,42 @@ export function planMission(
       break;
   }
 
-  const { waypoints, origToNewIndex } = applyElevationAndTerrainFollowWithMap(
+  const origWaypointLen = output.waypoints.length;
+  const { waypoints, origToNewIndex } = applyElevationForPlanner(
     output.waypoints,
     mission.config,
     options?.elevationGrid,
   );
 
-  const remapTrigger = (t: SegmentActionTrigger): SegmentActionTrigger => ({
-    ...t,
-    startIndex: origToNewIndex[t.startIndex] ?? t.startIndex,
-    endIndex: origToNewIndex[t.endIndex] ?? t.endIndex,
-  });
+  let actionTriggers: SegmentActionTrigger[] | undefined;
+  let segments = output.segments;
 
-  const actionTriggers: SegmentActionTrigger[] | undefined =
-    output.actionTriggers && output.actionTriggers.length > 0
-      ? output.actionTriggers.map(remapTrigger)
-      : undefined;
+  if (origToNewIndex !== null) {
+    const remapTrigger = (t: SegmentActionTrigger): SegmentActionTrigger => ({
+      ...t,
+      startIndex: origToNewIndex[t.startIndex] ?? t.startIndex,
+      endIndex: origToNewIndex[t.endIndex] ?? t.endIndex,
+    });
 
-  let segments = output.segments.map((seg) => ({
-    ...seg,
-    startIndex: origToNewIndex[seg.startIndex] ?? seg.startIndex,
-    endIndex: origToNewIndex[seg.endIndex] ?? seg.endIndex,
-    actionTriggers: seg.actionTriggers?.map(remapTrigger),
-  }));
+    actionTriggers =
+      output.actionTriggers && output.actionTriggers.length > 0
+        ? output.actionTriggers.map(remapTrigger)
+        : undefined;
 
-  if (waypoints.length !== output.waypoints.length && waypoints.length > 0 && segments.length === 0) {
+    segments = output.segments.map((seg) => ({
+      ...seg,
+      startIndex: origToNewIndex[seg.startIndex] ?? seg.startIndex,
+      endIndex: origToNewIndex[seg.endIndex] ?? seg.endIndex,
+      actionTriggers: seg.actionTriggers?.map(remapTrigger),
+    }));
+  } else {
+    actionTriggers =
+      output.actionTriggers && output.actionTriggers.length > 0
+        ? output.actionTriggers
+        : undefined;
+  }
+
+  if (waypoints.length !== origWaypointLen && waypoints.length > 0 && segments.length === 0) {
     segments = [
       {
         startIndex: 0,
@@ -110,6 +121,7 @@ export function planMission(
     drone,
     options?.elevationGrid,
     actionTriggers,
+    true,
   );
 
   const safety = validateMissionSafety(mission, waypoints, stats, {

@@ -1,6 +1,6 @@
 {
   "name": "@open-wayline/worker",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Typed Web Worker runtime and Latest-Wins client for OpenWayline planning & KMZ compilation",
   "license": "MIT",
   "type": "module",
@@ -28,6 +28,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@open-wayline/core": "1.3.0"
+    "@open-wayline/core": "1.3.1"
   }
 }
