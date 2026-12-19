@@ -49,6 +49,27 @@ function resolveInitialParentOrigin(allowed: readonly string[], allowedSet: Read
   return allowed[0]!;
 }
 
+function formatUnknownError(err: unknown): string {
+  try {
+    return String(err);
+  } catch {
+    return 'Unknown error';
+  }
+}
+
+function extractErrorInfo(err: unknown): { code: string; message: string; details?: unknown } {
+  let code = 'COMMAND_FAILED';
+  let message: string | undefined;
+  let details: unknown;
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; message?: unknown; details?: unknown };
+    try { if (typeof rec.code === 'string') code = rec.code; } catch { /* ignore */ }
+    try { if (typeof rec.message === 'string') message = rec.message; } catch { /* ignore */ }
+    try { if ('details' in rec) details = rec.details; } catch { /* ignore */ }
+  }
+  return { code, message: message ?? formatUnknownError(err), details };
+}
+
 function packKmzTransfer(kmzBytes: KmzBinaryData): { bytes: Uint8Array; transfer: [ArrayBuffer] } {
   const buf = toTransferableArrayBuffer(kmzBytes);
   return { bytes: new Uint8Array(buf), transfer: [buf] };
@@ -69,19 +90,23 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
     else win.parent.postMessage(message, activeParentOrigin);
   };
 
+  const safePostToParent = (message: BridgeMessage, transfer?: Transferable[]): void => {
+    try { postToParent(message, transfer); } catch { /* detached parent or uncloneable payload */ }
+  };
+
   const onMessage = async (event: MessageEvent): Promise<void> => {
     if (destroyed || !isOriginAllowed(event.origin, allowedOriginSet) || event.source !== win.parent || !isBridgeRequest(event.data)) return;
-    activeParentOrigin = event.origin;
+    activeParentOrigin = normalizeOrigin(event.origin);
     const { id, command, payload } = event.data;
 
     if (command === 'ping' && !options.handlers.ping) {
-      return postToParent(createSuccessResponse(id, 'ping', { protocolVersion: BRIDGE_PROTOCOL_VERSION, ready: true }));
+      return safePostToParent(createSuccessResponse(id, 'ping', { protocolVersion: BRIDGE_PROTOCOL_VERSION, ready: true }));
     }
     const handler = options.handlers[command] as
       | ((p: HostCommandPayloads[HostCommandType]) => Promise<HostCommandResults[HostCommandType]> | HostCommandResults[HostCommandType])
       | undefined;
     if (!handler) {
-      return postToParent(createErrorResponse(id, command, 'UNSUPPORTED_COMMAND', `Command "${command}" is not supported by this editor instance.`));
+      return safePostToParent(createErrorResponse(id, command, 'UNSUPPORTED_COMMAND', `Command "${command}" is not supported by this editor instance.`));
     }
 
     try {
@@ -99,9 +124,12 @@ export function attachChildBridge(options: AttachChildBridgeOptions): ChildBridg
       postToParent(createSuccessResponse<HostCommandType>(id, command, result as HostCommandResults[HostCommandType]));
     } catch (err) {
       if (destroyed) return;
-      const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
-        ? (err as { code: string }).code : 'COMMAND_FAILED';
-      postToParent(createErrorResponse(id, command, code, err instanceof Error ? err.message : String(err)));
+      const { code, message, details } = extractErrorInfo(err);
+      try {
+        postToParent(createErrorResponse(id, command, code, message, details));
+      } catch {
+        if (details !== undefined) safePostToParent(createErrorResponse(id, command, code, message));
+      }
     }
   };
 

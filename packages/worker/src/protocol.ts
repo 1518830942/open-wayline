@@ -14,6 +14,14 @@ export interface WorkerContextPayload {
   revision?: number;
 }
 
+export interface WorkerContextState {
+  elevationGrid?: ElevationGrid;
+  noFlyZones?: NoFlyZone[];
+  revision: number;
+}
+
+export const createWorkerContextState = (): WorkerContextState => ({ revision: 0 });
+
 type MissionPayload<O> = {
   mission: Mission;
   options?: O;

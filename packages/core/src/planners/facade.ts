@@ -2,8 +2,9 @@ import { computeCameraFootprintSize } from '../fov.js';
 import { createEnuFrame, degToRad, normalizeHeadingDeg, radToDeg } from '../geodesy.js';
 import type { DroneProfile, Mission, SegmentActionTrigger, WaylineSegment, Waypoint, WaypointAction } from '../types.js';
 import {
-  MAX_PLANNED_WAYPOINTS, clamp, clampOverlap, clampPitch, filterValidGeoPoints,
-  finiteOr, pushCappedWaypoint, pushSegmentIfNonEmpty, round2, sanitizePositiveSpeed, type PlannerOutput,
+  MAX_PLANNED_WAYPOINTS, MAX_PLANNER_ALTITUDE_M, clamp, clampOverlap, clampPitch, filterValidGeoPoints,
+  finiteOr, posFinite, pushCappedWaypoint, pushSegmentIfNonEmpty, round2, sanitizeHeightBand,
+  sanitizePositiveSpeed, type PlannerOutput,
 } from './common.js';
 
 export function planFacadeMission(mission: Mission, drone: DroneProfile): PlannerOutput {
@@ -15,9 +16,8 @@ export function planFacadeMission(mission: Mission, drone: DroneProfile): Planne
     return { waypoints: [], segments: [], actionTriggers: [], warnings };
   }
 
-  const standoffM = Math.max(3, finiteOr(params.standoffDistanceM, 15));
-  const bottomH = finiteOr(params.bottomHeightM, 10);
-  const topH = Math.max(bottomH + 2, finiteOr(params.topHeightM, bottomH + 20));
+  const standoffM = clamp(posFinite(params.standoffDistanceM, 15), 3, MAX_PLANNER_ALTITUDE_M);
+  const { bottomH, topH } = sanitizeHeightBand(params.bottomHeightM, params.topHeightM, 10, 20, 'Facade', warnings);
   const wallHeight = topH - bottomH;
   const clampedIncDeg = clamp(finiteOr(params.inclinationDeg, 0), -45, 60);
   const incRad = degToRad(clampedIncDeg), cosInc = Math.max(0.2, Math.cos(incRad)), tanInc = Math.tan(incRad);
@@ -31,7 +31,7 @@ export function planFacadeMission(mission: Mission, drone: DroneProfile): Planne
   const speedMs = sanitizePositiveSpeed(
     mission.config.globalSpeedMs, drone.flight.defaultSpeedMs, Math.min(6, drone.flight.maxHorizontalSpeedMs), warnings, 'facade speed',
   );
-  const extendM = Math.max(0, finiteOr(params.extendEndsM, 0));
+  const extendM = clamp(finiteOr(params.extendEndsM, 0), 0, MAX_PLANNER_ALTITUDE_M);
   const rawPitch = Number.isFinite(params.gimbalPitchDeg) && params.gimbalPitchDeg !== 0 ? params.gimbalPitchDeg : -clampedIncDeg;
   const pitchDeg = clampPitch(rawPitch, -clampedIncDeg, drone);
   const continuous = !params.hoverAtWaypoints;
@@ -102,6 +102,7 @@ export function planFacadeMission(mission: Mission, drone: DroneProfile): Planne
     pushSegmentIfNonEmpty(segments, segStart, waypoints.length, `Facade Face ${sIdx + 1}`, sIdx, faceTriggers);
   }
 
+  if (waypoints.length === 0 && !truncated) warnings.push('Facade baseline segments are degenerate (< 0.6m); no waypoints generated.');
   if (truncated) warnings.push(`Facade mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated. Increase standoff distance or reduce overlap.`);
   return { waypoints, segments, actionTriggers: allTriggers, warnings };
 }

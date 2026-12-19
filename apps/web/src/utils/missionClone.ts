@@ -14,14 +14,16 @@ function mapRaw<T, R>(list: readonly T[], fn: (item: T) => R): R[] {
 const clonePt2 = (p: GeoPoint2D): GeoPoint2D => { const r = toRaw(p); return { lng: r.lng, lat: r.lat }; };
 const clonePt3 = (p: GeoPoint3D): GeoPoint3D => { const r = toRaw(p); return { lng: r.lng, lat: r.lat, alt: r.alt }; };
 
-function clonePlainValue(value: unknown, depth = 0): unknown {
+function clonePlainValue(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
   if (value === null || typeof value !== 'object') return value;
   const raw = toRaw(value);
-  if (depth >= 8 || ArrayBuffer.isView(raw)) return raw;
+  if (ArrayBuffer.isView(raw)) return raw;
   if (raw instanceof Date) return new Date(raw.getTime());
-  if (Array.isArray(raw)) return mapRaw(raw, (item) => clonePlainValue(item, depth + 1));
+  if (depth >= 16 || seen.has(raw)) return undefined;
+  seen.add(raw);
+  if (Array.isArray(raw)) return mapRaw(raw, (item) => clonePlainValue(item, depth + 1, seen));
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) out[k] = clonePlainValue(v, depth + 1);
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) out[k] = clonePlainValue(v, depth + 1, seen);
   return out;
 }
 
@@ -42,7 +44,7 @@ const cloneActionFast = (a: WaypointAction): WaypointAction => {
 
 function cloneWaypointFast(wp: Waypoint): Waypoint {
   const rw = toRaw(wp);
-  const actions = mapRaw<WaypointAction, WaypointAction>(rw.actions, cloneActionFast);
+  const actions = Array.isArray(rw.actions) ? mapRaw<WaypointAction, WaypointAction>(rw.actions, cloneActionFast) : [];
   return { ...rw, actions, ...(rw.poiPoint ? { poiPoint: clonePt3(rw.poiPoint) } : {}) };
 }
 

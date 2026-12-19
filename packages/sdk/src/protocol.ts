@@ -138,6 +138,14 @@ export const isBridgeRequest = (d: unknown): d is BridgeRequestMessage => isBrid
 export const isBridgeResponse = (d: unknown): d is BridgeResponseMessage => isBridgeMessage(d) && d.kind === 'response';
 export const isBridgeEvent = (d: unknown): d is BridgeEventMessage => isBridgeMessage(d) && d.kind === 'event';
 
+export function isBridgeResponseEnvelope(data: unknown): data is {
+  channel: typeof BRIDGE_CHANNEL; version: string; kind: 'response';
+  id: string; command: HostCommandType; ok: boolean; result?: unknown; error?: unknown;
+} {
+  return isRecord(data) && data.channel === BRIDGE_CHANNEL && typeof data.version === 'string'
+    && data.kind === 'response' && hasCmdHeader(data) && typeof data.ok === 'boolean';
+}
+
 export function normalizeOrigin(urlOrOrigin: string): string {
   const trimmed = urlOrOrigin.trim();
   if (!trimmed || trimmed === '*') {
@@ -155,31 +163,152 @@ export function isOriginAllowed(
   actualOrigin: string,
   expectedOrigins: string | readonly string[] | ReadonlySet<string>,
 ): boolean {
-  if (!actualOrigin || actualOrigin === 'null' || actualOrigin === '*') return false;
-  if (expectedOrigins instanceof Set) return expectedOrigins.has(actualOrigin);
-  const list = typeof expectedOrigins === 'string' ? [expectedOrigins] : expectedOrigins;
-  for (const candidate of list) {
-    if (!candidate || candidate === '*' || candidate === 'null') continue;
-    try { if (normalizeOrigin(candidate) === actualOrigin) return true; } catch { /* ignore */ }
+  if (typeof actualOrigin !== 'string') return false;
+  let normalizedActual: string;
+  try { normalizedActual = normalizeOrigin(actualOrigin); } catch { return false; }
+  if (expectedOrigins instanceof Set && expectedOrigins.has(normalizedActual)) return true;
+  const candidates = typeof expectedOrigins === 'string' ? [expectedOrigins] : expectedOrigins;
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || !candidate || candidate === '*' || candidate === 'null') continue;
+    try { if (normalizeOrigin(candidate) === normalizedActual) return true; } catch { /* ignore */ }
   }
   return false;
 }
 
-export function asReceivedUint8Array(input: KmzBinaryData | number[]): Uint8Array {
-  if (input instanceof Uint8Array) {
-    return input.byteOffset === 0 && input.byteLength === input.buffer.byteLength
-      ? input : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+const arrayBufferDetachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
+const sharedArrayBufferByteLengthGetter = typeof SharedArrayBuffer !== 'undefined'
+  ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+  : undefined;
+
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayBufferGetter = Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer')?.get as
+  | ((this: ArrayBufferView) => ArrayBufferLike)
+  | undefined;
+const typedArrayByteOffsetGetter = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteOffset')?.get as
+  | ((this: ArrayBufferView) => number)
+  | undefined;
+const typedArrayByteLengthGetter = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteLength')?.get as
+  | ((this: ArrayBufferView) => number)
+  | undefined;
+const typedArrayToStringTagGetter = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag)?.get as
+  | ((this: unknown) => string | undefined)
+  | undefined;
+const dataViewBufferGetter = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer')?.get as
+  | ((this: DataView) => ArrayBufferLike)
+  | undefined;
+const dataViewByteOffsetGetter = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset')?.get as
+  | ((this: DataView) => number)
+  | undefined;
+const dataViewByteLengthGetter = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength')?.get as
+  | ((this: DataView) => number)
+  | undefined;
+
+const getArrayBufferByteLength = (v: unknown): number => {
+  if (!arrayBufferByteLengthGetter || typeof v !== 'object' || v === null) return -1;
+  try {
+    const byteLength = arrayBufferByteLengthGetter.call(v);
+    if (arrayBufferDetachedGetter) {
+      if (arrayBufferDetachedGetter.call(v)) return -1;
+    } else {
+      new Uint8Array(v as ArrayBuffer, 0, 0);
+    }
+    return byteLength;
+  } catch {
+    return -1;
   }
-  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+};
+
+const getSharedArrayBufferByteLength = (v: unknown): number => {
+  if (!sharedArrayBufferByteLengthGetter || typeof v !== 'object' || v === null) return -1;
+  try { return sharedArrayBufferByteLengthGetter.call(v); } catch { return -1; }
+};
+
+const getBinaryBufferByteLength = (v: unknown): number => {
+  const abLen = getArrayBufferByteLength(v);
+  return abLen >= 0 ? abLen : getSharedArrayBufferByteLength(v);
+};
+
+const isBinaryBuffer = (v: unknown): v is ArrayBufferLike =>
+  getBinaryBufferByteLength(v) >= 0;
+
+function extractArrayBufferView(view: ArrayBufferView): {
+  buffer: ArrayBufferLike; bufLen: number; byteOffset: number; byteLength: number; isUint8Array: boolean;
+} {
+  const tag = typedArrayToStringTagGetter ? typedArrayToStringTagGetter.call(view) : undefined;
+  if (tag !== undefined && typedArrayBufferGetter && typedArrayByteOffsetGetter && typedArrayByteLengthGetter) {
+    const buffer = typedArrayBufferGetter.call(view);
+    const bufLen = getBinaryBufferByteLength(buffer);
+    if (bufLen < 0) throw new TypeError('Cannot read binary data from a detached ArrayBuffer.');
+    return {
+      buffer,
+      bufLen,
+      byteOffset: typedArrayByteOffsetGetter.call(view),
+      byteLength: typedArrayByteLengthGetter.call(view),
+      isUint8Array: tag === 'Uint8Array',
+    };
+  }
+  if (dataViewBufferGetter && dataViewByteOffsetGetter && dataViewByteLengthGetter) {
+    const buffer = dataViewBufferGetter.call(view as DataView);
+    const bufLen = getBinaryBufferByteLength(buffer);
+    if (bufLen < 0) throw new TypeError('Cannot read binary data from a detached ArrayBuffer.');
+    return {
+      buffer,
+      bufLen,
+      byteOffset: dataViewByteOffsetGetter.call(view as DataView),
+      byteLength: dataViewByteLengthGetter.call(view as DataView),
+      isUint8Array: false,
+    };
+  }
+  const buffer = view.buffer;
+  const bufLen = getBinaryBufferByteLength(buffer);
+  if (bufLen < 0) throw new TypeError('Cannot read binary data from a detached ArrayBuffer.');
+  return {
+    buffer,
+    bufLen,
+    byteOffset: view.byteOffset,
+    byteLength: view.byteLength,
+    isUint8Array: Object.prototype.toString.call(view) === '[object Uint8Array]',
+  };
+}
+
+function copyToFreshArrayBuffer(src: ArrayBufferView | ArrayBufferLike): ArrayBuffer {
+  let view: Uint8Array;
+  if (ArrayBuffer.isView(src)) {
+    const { buffer, byteOffset, byteLength } = extractArrayBufferView(src);
+    view = new Uint8Array(buffer, byteOffset, byteLength);
+  } else {
+    view = new Uint8Array(src);
+  }
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(view);
+  return copy.buffer;
+}
+
+export function asReceivedUint8Array(input: KmzBinaryData | number[]): Uint8Array {
+  if (ArrayBuffer.isView(input)) {
+    const { buffer, bufLen, byteOffset, byteLength, isUint8Array } = extractArrayBufferView(input);
+    if (
+      isUint8Array
+      && input instanceof Uint8Array
+      && Object.getPrototypeOf(input) === Uint8Array.prototype
+      && !Object.prototype.hasOwnProperty.call(input, 'buffer')
+      && !Object.prototype.hasOwnProperty.call(input, 'byteOffset')
+      && !Object.prototype.hasOwnProperty.call(input, 'byteLength')
+      && byteOffset === 0
+      && byteLength === bufLen
+    ) {
+      return input;
+    }
+    return new Uint8Array(buffer, byteOffset, byteLength);
+  }
+  if (isBinaryBuffer(input)) return new Uint8Array(input);
   if (Array.isArray(input)) return Uint8Array.from(input);
   throw new TypeError('Expected Uint8Array or ArrayBuffer for binary KMZ data.');
 }
 
 export function toTransferableArrayBuffer(input: KmzBinaryData | number[]): ArrayBuffer {
-  if (input instanceof Uint8Array) {
-    return input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength) as ArrayBuffer;
-  }
-  if (input instanceof ArrayBuffer) return input.slice(0);
+  if (ArrayBuffer.isView(input) || isBinaryBuffer(input)) return copyToFreshArrayBuffer(input);
   if (Array.isArray(input)) return Uint8Array.from(input).buffer;
   throw new TypeError('Expected Uint8Array or ArrayBuffer for transferable binary data.');
 }

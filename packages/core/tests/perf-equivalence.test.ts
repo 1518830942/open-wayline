@@ -75,9 +75,9 @@ describe('Phase 2 Performance Optimization Mathematical & Spec Equivalence', () 
           expect(Math.abs(a - b)).toBeLessThan(tol);
         }
         const e1 = wgs84ToEnu(w1, origin), e2 = frame.toEnu(w1);
-        const eXY = frame.toEnuXY(w1.lng, w1.lat, w1.alt), eXY0 = frame.toEnuXY(w1.lng, w1.lat);
-        const e1Zero = wgs84ToEnu({ lng: w1.lng, lat: w1.lat, alt: 0 }, origin);
-        for (const [a, b] of [[e1.east, e2.east], [e1.north, e2.north], [e1.up, e2.up], [e1.east, eXY.east], [e1.north, eXY.north], [e1Zero.east, eXY0.east], [e1Zero.north, eXY0.north]]) {
+        const eXY = frame.toEnuXY(w1.lng, w1.lat, w1.alt), eXYOrigin = frame.toEnuXY(w1.lng, w1.lat);
+        const e1Origin = wgs84ToEnu({ lng: w1.lng, lat: w1.lat, alt: origin.alt }, origin);
+        for (const [a, b] of [[e1.east, e2.east], [e1.north, e2.north], [e1.up, e2.up], [e1.east, eXY.east], [e1.north, eXY.north], [e1Origin.east, eXYOrigin.east], [e1Origin.north, eXYOrigin.north]]) {
           expect(Math.abs(a - b)).toBeLessThan(1e-9);
         }
         expect(Number.isFinite(degToRad(origin.lat))).toBe(true);

@@ -15,8 +15,8 @@ function openDb(): Promise<IDBDatabase | null> {
   dbPromise = new Promise((resolve) => {
     let settled = false;
     const finish = (db: IDBDatabase | null) => { if (!settled) { settled = true; resolve(db); } };
-    const fail = () => { window.clearTimeout(timer); dbPromise = null; finish(null); };
-    const timer = window.setTimeout(fail, 1500);
+    const fail = () => { globalThis.clearTimeout(timer); dbPromise = null; finish(null); };
+    const timer = globalThis.setTimeout(fail, 1500);
     try {
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -24,29 +24,38 @@ function openDb(): Promise<IDBDatabase | null> {
           if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => { window.clearTimeout(timer); finish(req.result); };
+      req.onsuccess = () => { globalThis.clearTimeout(timer); finish(req.result); };
       req.onerror = req.onblocked = fail;
     } catch { fail(); }
   });
   return dbPromise;
 }
 
-function lsRead<T>(key: string): T[] {
-  try { const raw = localStorage.getItem(key); return raw ? (JSON.parse(raw) as T[]) : []; }
-  catch { return []; }
+function filterValidRecords<T extends { id: string }>(data: unknown): T[] {
+  if (!Array.isArray(data)) return [];
+  return data.filter(
+    (item): item is T => Boolean(item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string'),
+  );
+}
+
+function lsRead<T extends { id: string }>(key: string): T[] {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? filterValidRecords<T>(JSON.parse(raw)) : [];
+  } catch { return []; }
 }
 
 function lsWrite(key: string, value: unknown): void {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore quota errors */ }
 }
 
-async function idbReadAll<T>(store: string, lsKey: string): Promise<T[]> {
+async function idbReadAll<T extends { id: string }>(store: string, lsKey: string): Promise<T[]> {
   const db = await openDb();
   if (!db) return lsRead<T>(lsKey);
   return new Promise((resolve) => {
     try {
       const req = db.transaction(store, 'readonly').objectStore(store).getAll();
-      req.onsuccess = () => resolve((req.result as T[]) ?? []);
+      req.onsuccess = () => resolve(filterValidRecords<T>(req.result));
       req.onerror = () => resolve([]);
     } catch { resolve([]); }
   });
@@ -56,11 +65,13 @@ async function idbWrite(store: string, mutate: (os: IDBObjectStore) => void, lsF
   const db = await openDb();
   if (!db) return lsFallback?.();
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => { if (!settled) { settled = true; resolve(); } };
     try {
       const tx = db.transaction(store, 'readwrite');
       mutate(tx.objectStore(store));
-      tx.oncomplete = tx.onerror = () => resolve();
-    } catch { resolve(); }
+      tx.oncomplete = tx.onerror = tx.onabort = done;
+    } catch { done(); }
   });
 }
 

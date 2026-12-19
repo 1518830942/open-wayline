@@ -8,6 +8,7 @@ interface FrustumMaterials {
 }
 
 const toCar = (p: GeoPoint3D): Cesium.Cartesian3 => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, p.alt);
+const normalizeTheme = (t: EditorTheme): EditorTheme => (t === 'light' ? 'light' : 'dark');
 
 function buildMats(rayHex: string, faceHex: string, fpHex: string, faceA: number, fpA: number): FrustumMaterials {
   const ray = Cesium.Color.fromCssColorString(rayHex);
@@ -46,12 +47,14 @@ export class FovFrustumRenderer {
   private readonly faceEntities: Cesium.Entity[] = [];
   private readonly footprintEntity: Cesium.Entity;
   private readonly mats: Record<EditorTheme, FrustumMaterials>;
+  private theme: EditorTheme;
   private visible = true;
   private lastFrustum: CameraFrustum | null = null;
   private lastRenderedFrustum: CameraFrustum | null | undefined;
   private lastRenderedTheme: EditorTheme | null = null;
 
-  constructor(private readonly viewer: Cesium.Viewer, private theme: EditorTheme = 'dark') {
+  constructor(private readonly viewer: Cesium.Viewer, theme: EditorTheme = 'dark') {
+    this.theme = normalizeTheme(theme);
     this.dataSource = new Cesium.CustomDataSource('openwayline-fov-frustum');
     void viewer.dataSources.add(this.dataSource);
     this.polylines = viewer.scene.primitives.add(new Cesium.PolylineCollection());
@@ -86,8 +89,9 @@ export class FovFrustumRenderer {
   }
 
   setTheme(theme: EditorTheme): void {
-    if (this.theme === theme) return;
-    this.theme = theme;
+    const next = normalizeTheme(theme);
+    if (this.theme === next) return;
+    this.theme = next;
     this.lastFrustum ? this.render(this.lastFrustum) : this.requestRender();
   }
 
@@ -99,13 +103,14 @@ export class FovFrustumRenderer {
 
   render(frustum: CameraFrustum | null): void {
     this.lastFrustum = frustum;
-    if (frustum === this.lastRenderedFrustum && this.theme === this.lastRenderedTheme) return;
+    const safeTheme = normalizeTheme(this.theme);
+    if (frustum === this.lastRenderedFrustum && safeTheme === this.lastRenderedTheme) return;
     this.lastRenderedFrustum = frustum;
-    this.lastRenderedTheme = this.theme;
+    this.lastRenderedTheme = safeTheme;
     if (!frustum) { this.hideGeometry(); return this.requestRender(); }
 
-    const isLight = this.theme === 'light';
-    const m = this.mats[this.theme];
+    const isLight = safeTheme === 'light';
+    const m = this.mats[safeTheme];
     const origin = toCar(frustum.origin);
     const far = frustum.farCorners.map(toCar);
     const near = frustum.nearCorners.map(toCar);

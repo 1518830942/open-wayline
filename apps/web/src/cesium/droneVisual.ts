@@ -20,18 +20,21 @@ export function createDroneSvgDataUrl(accent = '#38bdf8'): string {
       `<polygon points="48,26 60,44 56,64 40,64 36,44" fill="#0f172a" stroke="#f8fafc" stroke-width="2.5"/>` +
       `<polygon points="48,14 55,28 48,24 41,28" fill="#f59e0b"/><circle cx="48" cy="46" r="4.5" fill="${accent}"/></svg>`,
   );
+  if (droneSvgCache.size >= 256) droneSvgCache.clear();
   droneSvgCache.set(accent, url);
   return url;
 }
 
 export function createWaypointBadgeDataUrl(index: number, selected: boolean, hasError = false, theme: EditorTheme = 'dark'): string {
-  const key = `${index}:${selected ? 1 : 0}:${hasError ? 1 : 0}:${theme}`;
+  const safeIdx = Number.isFinite(index) ? Math.max(0, Math.trunc(index)) : 0;
+  const safeTheme: EditorTheme = theme === 'light' ? 'light' : 'dark';
+  const key = `${safeIdx}:${selected ? 1 : 0}:${hasError ? 1 : 0}:${safeTheme}`;
   const cached = badgeSvgCache.get(key);
   if (cached) return cached;
-  const isLight = theme === 'light';
+  const isLight = safeTheme === 'light';
   const fill = hasError ? '#dc2626' : selected ? (isLight ? '#d97706' : '#f59e0b') : isLight ? '#0369a1' : '#0ea5e9';
   const ring = selected ? '#fef3c7' : isLight ? '#ffffff' : '#e0f2fe';
-  const label = String(index + 1);
+  const label = String(safeIdx + 1);
   const url = toSvgUri(
     `<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44">` +
       `<circle cx="22" cy="22" r="${selected ? 18 : 15}" fill="${fill}" stroke="${ring}" stroke-width="${selected ? 3.5 : 2.5}"/>` +

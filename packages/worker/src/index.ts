@@ -1,9 +1,9 @@
-import type { WorkerMethod, WorkerRequestMap, WorkerResultMap } from './protocol.js';
+import type { WorkerContextState, WorkerMethod, WorkerRequestMap, WorkerResultMap } from './protocol.js';
 
 export { WaylineWorkerClient, type RequestCallOptions, type WaylineWorkerClientOptions } from './client.js';
 export {
-  WorkerCancelledError, isWorkerCancelledError,
-  type WorkerContextPayload, type WorkerMethod, type WorkerRequest,
+  WorkerCancelledError, createWorkerContextState, isWorkerCancelledError,
+  type WorkerContextPayload, type WorkerContextState, type WorkerMethod, type WorkerRequest,
   type WorkerRequestMap, type WorkerResponse, type WorkerResultMap,
 } from './protocol.js';
 export {
@@ -17,7 +17,8 @@ export {
 export async function executeWorkerTask<M extends WorkerMethod>(
   method: M,
   payload: WorkerRequestMap[M],
+  contextState?: WorkerContextState,
 ): Promise<{ result: WorkerResultMap[M]; transferables: Transferable[] }> {
   const { executeWorkerTask: run } = await import('./executor.js');
-  return run(method, payload);
+  return run(method, payload, contextState);
 }

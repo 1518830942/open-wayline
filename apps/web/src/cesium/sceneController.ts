@@ -19,6 +19,7 @@ export interface SceneCallbacks {
   onFinishDraw: () => void;
   onCursorMove: (pos: CursorReadout | null) => void;
   onWaypointDrag: (index: number, pos: GeoPoint3D, axis: EnuAxis, final: boolean) => void;
+  onDragCancel?: () => void;
   onViewModeChange?: (mode: SceneViewMode) => void;
 }
 
@@ -33,18 +34,33 @@ const PASS_COLORS: Record<EditorTheme, readonly string[]> = {
   light: ['#0369a1', '#047857', '#b45309', '#6d28d9', '#be123c'],
 };
 const NON_3D_CAMPUS_IDS = new Set(['campus-plaza', 'campus-courtyard', 'campus-takeoff-pad']);
+let assetIdSeq = 0;
+
+const normalizeTheme = (t: EditorTheme): EditorTheme => (t === 'light' ? 'light' : 'dark');
+const normPassIndex = (raw: number | undefined): number =>
+  typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.trunc(raw)) : 0;
+const finiteOr = (v: number | undefined, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+const isFiniteLngLat = (lng: number, lat: number): boolean =>
+  Number.isFinite(lng) && Number.isFinite(lat) && lng >= -180 && lng <= 180 && lat >= -90 && lat <= 90;
+const isFiniteWp = (wp: Pick<Waypoint, 'lng' | 'lat'> | null | undefined): boolean =>
+  Boolean(wp && isFiniteLngLat(wp.lng, wp.lat));
+const safePts2D = (pts: readonly GeoPoint2D[] | undefined): GeoPoint2D[] =>
+  Array.isArray(pts) ? pts.filter((p) => Boolean(p && isFiniteLngLat(p.lng, p.lat))) : [];
+
 const css = (hex: string) => Cesium.Color.fromCssColorString(hex);
 const car = (lng: number, lat: number, alt = 0) => Cesium.Cartesian3.fromDegrees(lng, lat, alt);
 const ptsCar = (pts: readonly GeoPoint2D[], alt = 0) => pts.map((p) => car(p.lng, p.lat, alt));
 
 function buildMissionMaterials(theme: EditorTheme): ThemeMissionMaterials {
-  const light = theme === 'light';
+  const safeTheme = normalizeTheme(theme);
+  const light = safeTheme === 'light';
   const spineColor = css(light ? '#0369a1' : '#38bdf8');
   return {
     spineColor,
     outlineColor: css(light ? '#ffffff' : '#090e17'),
     spineMat: Cesium.Material.fromType('Color', { color: spineColor.withAlpha(light ? 0.55 : 0.35) }),
-    passMats: PASS_COLORS[theme].map((hex) =>
+    passMats: PASS_COLORS[safeTheme].map((hex) =>
       light
         ? Cesium.Material.fromType('Color', { color: css(hex) })
         : Cesium.Material.fromType('PolylineGlow', { glowPower: 0.16, color: css(hex) }),
@@ -55,9 +71,10 @@ function buildMissionMaterials(theme: EditorTheme): ThemeMissionMaterials {
 }
 
 export function getWaypointVisualAlt(wp: Waypoint, heightMode: HeightMode): number {
+  const baseAlt = finiteOr(wp.alt, 0);
   return (heightMode === 'aboveGroundLevel' || heightMode === 'realTimeFollowSurface') &&
     typeof wp.groundAlt === 'number' && Number.isFinite(wp.groundAlt)
-    ? wp.groundAlt + wp.alt : wp.alt;
+    ? wp.groundAlt + baseAlt : baseAlt;
 }
 
 export function getAllowedGizmoAxesForMission(type: Mission['type']): EnuAxis[] {
@@ -72,18 +89,23 @@ export function partitionWaylinePolylines<T>(
 ): { passPolylines: Array<{ passIndex: number; positions: T[] }>; transitionSegments: Array<[T, T]> } {
   const count = Math.min(positions.length, waypoints.length);
   if (count < 2) return { passPolylines: [], transitionSegments: [] };
-  const firstPass = waypoints[0]!.passIndex ?? 0;
+  const firstPass = normPassIndex(waypoints[0]!.passIndex);
   let firstSplit = -1;
   for (let i = 1; i < count; i += 1) {
-    if ((waypoints[i]!.passIndex ?? 0) !== firstPass) { firstSplit = i; break; }
+    if (normPassIndex(waypoints[i]!.passIndex) !== firstPass) { firstSplit = i; break; }
   }
-  if (firstSplit === -1) return { passPolylines: [{ passIndex: firstPass, positions: positions as T[] }], transitionSegments: [] };
+  if (firstSplit === -1) {
+    return {
+      passPolylines: [{ passIndex: firstPass, positions: positions.length === count ? (positions as T[]) : positions.slice(0, count) }],
+      transitionSegments: [],
+    };
+  }
 
   const passPolylines: Array<{ passIndex: number; positions: T[] }> = [];
   const transitionSegments: Array<[T, T]> = [];
   let runStart = 0, runPass = firstPass;
   for (let i = firstSplit; i <= count; i += 1) {
-    const pass = i < count ? (waypoints[i]!.passIndex ?? 0) : Number.NaN;
+    const pass = i < count ? normPassIndex(waypoints[i]!.passIndex) : -1;
     if (i === count || pass !== runPass) {
       if (i - runStart >= 2) passPolylines.push({ passIndex: runPass, positions: positions.slice(runStart, i) });
       if (i < count) { transitionSegments.push([positions[i - 1]!, positions[i]!]); runStart = i; runPass = pass; }
@@ -95,7 +117,10 @@ export function partitionWaylinePolylines<T>(
 function hashPts2D(pts: readonly GeoPoint2D[] | undefined): string {
   if (!pts?.length) return '0';
   let acc = `${pts.length}:`;
-  for (let i = 0; i < pts.length; i += 1) acc += `${pts[i]!.lng.toFixed(7)},${pts[i]!.lat.toFixed(7)};`;
+  for (let i = 0; i < pts.length; i += 1) {
+    const p = pts[i];
+    acc += p && isFiniteLngLat(p.lng, p.lat) ? `${p.lng.toFixed(7)},${p.lat.toFixed(7)};` : 'nan;';
+  }
   return acc;
 }
 
@@ -109,7 +134,8 @@ function computeGuideSignature(m: Mission, theme: EditorTheme): string {
     case 'mappingPrism':
     case 'mappingCylinder': {
       const s = m.solidParams;
-      return s ? `${base}${s.shape}:${s.center.lng.toFixed(7)},${s.center.lat.toFixed(7)}:${s.radiusM}:${s.bottomHeightM}:${s.topHeightM}:${hashPts2D(s.footprint)}` : base;
+      const cStr = s?.center && isFiniteLngLat(s.center.lng, s.center.lat) ? `${s.center.lng.toFixed(7)},${s.center.lat.toFixed(7)}` : 'nan';
+      return s ? `${base}${s.shape}:${cStr}:${s.radiusM}:${s.bottomHeightM}:${s.topHeightM}:${hashPts2D(s.footprint)}` : base;
     }
     case 'surfaceInspect': {
       const vols = m.surfaceInspectParams?.volumes;
@@ -158,8 +184,9 @@ export class WaylineSceneController {
   private readonly unsubs: Array<() => void> = [];
 
   private wpMarkerRefs: Array<Cesium.Billboard | Cesium.PointPrimitive | null> = [];
-  private wpVisualPositions: Cesium.Cartesian3[] = [];
+  private wpVisualPositions: Array<Cesium.Cartesian3 | undefined> = [];
   private wpGroundPositions: Array<Cesium.Cartesian3 | undefined> = [];
+  private dragCancelHandler: (() => void) | null = null;
   private droneBillboard: Cesium.Billboard | null = null;
   private droneSimActive = false;
   private baseOfflineLayer: Cesium.ImageryLayer | null = null;
@@ -184,7 +211,8 @@ export class WaylineSceneController {
   constructor(container: HTMLElement, callbacks: SceneCallbacks, initialTheme: EditorTheme = 'dark') {
     Cesium.Ion.defaultAccessToken = '';
     this.callbacks = callbacks;
-    this.currentTheme = initialTheme;
+    const safeInitialTheme = normalizeTheme(initialTheme);
+    this.currentTheme = safeInitialTheme;
 
     const hiddenCredit = Object.assign(document.createElement('div'), { className: 'cesium-credit-hidden' });
     container.appendChild(hiddenCredit);
@@ -199,14 +227,14 @@ export class WaylineSceneController {
     this.viewer.scene.globe.depthTestAgainstTerrain = false;
     this.viewer.scene.globe.enableLighting = false;
     this.viewer.scene.highDynamicRange = false;
-    this.applySceneThemeColors(initialTheme);
+    this.applySceneThemeColors(safeInitialTheme);
 
     this.mats = { dark: buildMissionMaterials('dark'), light: buildMissionMaterials('light') };
-    this.installOfflineBaseLayer(initialTheme);
+    this.installOfflineBaseLayer(safeInitialTheme);
 
     const addDs = (d: Cesium.CustomDataSource) => { void this.viewer.dataSources.add(d); return d; };
     this.ds = {
-      campus: addDs(buildDemoCampusDataSource(initialTheme)),
+      campus: addDs(buildDemoCampusDataSource(safeInitialTheme)),
       nfz: addDs(new Cesium.CustomDataSource('openwayline-nfz')),
       mission: addDs(new Cesium.CustomDataSource('openwayline-mission')),
       draft: addDs(new Cesium.CustomDataSource('openwayline-draft')),
@@ -225,12 +253,12 @@ export class WaylineSceneController {
     });
     this.selectedDropPolyline = this.prims.polylines.add({ show: false, positions: [zeroA, zeroB], width: 1.4, material: this.mats.dark.selectedDropMat });
     this.selectedOverlayBillboard = this.prims.billboards.add({
-      show: false, position: zeroB, image: createWaypointBadgeDataUrl(0, true, false, initialTheme),
+      show: false, position: zeroB, image: createWaypointBadgeDataUrl(0, true, false, safeInitialTheme),
       width: 30, height: 30, verticalOrigin: Cesium.VerticalOrigin.CENTER,
       disableDepthTestDistance: Number.POSITIVE_INFINITY, id: this.getWaypointPickId(0),
     });
 
-    this.fovRenderer = new FovFrustumRenderer(this.viewer, initialTheme);
+    this.fovRenderer = new FovFrustumRenderer(this.viewer, safeInitialTheme);
     this.gizmo = new EnuGizmoController(this.viewer, {
       onDragStart: () => {
         const idx = this.selectedWaypointIndex;
@@ -247,6 +275,11 @@ export class WaylineSceneController {
         const valid = this.isDragLockValid(idx);
         this.dragLock = null;
         if (valid) this.callbacks.onWaypointDrag(idx!, pos, axis, true);
+        else this.notifyDragCancelled();
+      },
+      onDragCancel: () => {
+        this.dragLock = null;
+        this.notifyDragCancelled();
       },
     });
 
@@ -299,7 +332,7 @@ export class WaylineSceneController {
   private emitViewMode(next: SceneViewMode): void {
     if (this.currentViewMode === next) return;
     this.currentViewMode = next;
-    this.callbacks.onViewModeChange?.(next);
+    this.callbacks?.onViewModeChange?.(next);
   }
   private syncViewModeFromCamera(): void {
     if (this.is2D()) return this.emitViewMode('2d');
@@ -329,15 +362,26 @@ export class WaylineSceneController {
     this.requestRender();
   }
 
+  setDragCancelHandler(handler: (() => void) | null): void { this.dragCancelHandler = handler; }
+  private notifyDragCancelled(): void {
+    this.callbacks?.onDragCancel?.();
+    this.dragCancelHandler?.();
+  }
   private getActiveFramingTarget(): { lng: number; lat: number; radiusM: number } {
     const wps = this.last.waypoints;
     if (wps.length > 0) {
-      const pts = this.wpVisualPositions.length === wps.length
-        ? this.wpVisualPositions : wps.map((w) => car(w.lng, w.lat, getWaypointVisualAlt(w, this.last.heightMode)));
-      const sphere = Cesium.BoundingSphere.fromPoints(pts);
-      const c = Cesium.Cartographic.fromCartesian(sphere.center);
-      if (c && Number.isFinite(c.longitude) && Number.isFinite(c.latitude)) {
-        return { lng: Cesium.Math.toDegrees(c.longitude), lat: Cesium.Math.toDegrees(c.latitude), radiusM: Math.max(85, sphere.radius) };
+      const pts: Cesium.Cartesian3[] = [];
+      for (let i = 0; i < wps.length; i += 1) {
+        const cached = this.wpVisualPositions[i];
+        if (cached) pts.push(cached);
+        else if (isFiniteWp(wps[i])) pts.push(car(wps[i]!.lng, wps[i]!.lat, getWaypointVisualAlt(wps[i]!, this.last.heightMode)));
+      }
+      if (pts.length > 0) {
+        const sphere = Cesium.BoundingSphere.fromPoints(pts);
+        const c = Cesium.Cartographic.fromCartesian(sphere.center);
+        if (c && Number.isFinite(c.longitude) && Number.isFinite(c.latitude)) {
+          return { lng: Cesium.Math.toDegrees(c.longitude), lat: Cesium.Math.toDegrees(c.latitude), radiusM: Math.max(85, sphere.radius) };
+        }
       }
     }
     return { lng: DEMO_CAMPUS_CENTER.lng, lat: DEMO_CAMPUS_CENTER.lat, radiusM: 95 };
@@ -345,20 +389,21 @@ export class WaylineSceneController {
 
   private installOfflineBaseLayer(theme: EditorTheme): void {
     if (this.baseOfflineLayer) this.viewer.imageryLayers.remove(this.baseOfflineLayer, true);
-    this.baseOfflineLayer = this.viewer.imageryLayers.addImageryProvider(createOfflineImageryProvider(theme), 0);
+    this.baseOfflineLayer = this.viewer.imageryLayers.addImageryProvider(createOfflineImageryProvider(normalizeTheme(theme)), 0);
     this.requestRender();
   }
 
   setTheme(theme: EditorTheme): void {
-    const changed = this.currentTheme !== theme;
-    this.currentTheme = theme;
-    this.applySceneThemeColors(theme);
-    this.installOfflineBaseLayer(theme);
-    this.fovRenderer.setTheme(theme);
-    if (this.droneBillboard) this.droneBillboard.image = createDroneSvgDataUrl(theme === 'light' ? '#0284c7' : '#38bdf8');
+    const safeTheme = normalizeTheme(theme);
+    const changed = this.currentTheme !== safeTheme;
+    this.currentTheme = safeTheme;
+    this.applySceneThemeColors(safeTheme);
+    this.installOfflineBaseLayer(safeTheme);
+    this.fovRenderer.setTheme(safeTheme);
+    if (this.droneBillboard) this.droneBillboard.image = createDroneSvgDataUrl(safeTheme === 'light' ? '#0284c7' : '#38bdf8');
     if (changed) {
       const wasVisible = this.ds.campus.show;
-      populateDemoCampusDataSource(this.ds.campus, theme);
+      populateDemoCampusDataSource(this.ds.campus, safeTheme);
       this.ds.campus.show = wasVisible;
       if (this.last.mission) this.renderMission(this.last.mission, this.last.compiled, this.selectedWaypointIndex, this.last.errors);
     }
@@ -368,7 +413,7 @@ export class WaylineSceneController {
   setBasemap(config: BasemapConfig): void {
     if (this.activeOnlineLayer) { this.viewer.imageryLayers.remove(this.activeOnlineLayer, true); this.activeOnlineLayer = null; }
     if (config.provider !== 'offline-grid') {
-      const provider = createBasemapImageryProvider(config, this.currentTheme);
+      const provider = createBasemapImageryProvider(config, normalizeTheme(this.currentTheme));
       if (provider) { provider.errorEvent.addEventListener(() => {}); this.activeOnlineLayer = this.viewer.imageryLayers.addImageryProvider(provider); }
     }
     this.requestRender();
@@ -383,7 +428,13 @@ export class WaylineSceneController {
   }
   setGizmoVisible(visible: boolean): void { this.userGizmoVisible = visible; this.gizmo.setVisible(visible && !this.fpvActive); }
   isGizmoDragging(): boolean { return this.gizmo.isDragging(); }
-  cancelGizmoDrag(): boolean { this.dragLock = null; return this.gizmo.cancelDrag(); }
+  cancelGizmoDrag(): boolean {
+    const hadLock = this.dragLock !== null;
+    this.dragLock = null;
+    const wasDragging = this.gizmo.cancelDrag();
+    if (!wasDragging && hadLock) this.notifyDragCancelled();
+    return wasDragging;
+  }
   setFovVisible(visible: boolean): void { this.userFovVisible = visible; this.fovRenderer.setVisible(visible && !this.fpvActive); }
   renderFrustum(frustum: CameraFrustum | null): void { this.fovRenderer.render(frustum); }
 
@@ -424,6 +475,7 @@ export class WaylineSceneController {
   }
 
   flyToPoint(pos: GeoPoint3D, rangeM = 110): void {
+    if (!isFiniteLngLat(pos.lng, pos.lat) || !Number.isFinite(pos.alt)) return;
     this.viewer.camera.cancelFlight();
     if (this.is2D()) return this.set2DView(pos.lng, pos.lat, Math.max(180, rangeM * 2.2));
     this.fly3DSphere(new Cesium.BoundingSphere(car(pos.lng, pos.lat, pos.alt), 18), 22, -32, rangeM, 0.7);
@@ -433,8 +485,14 @@ export class WaylineSceneController {
     if (this.fpvActive) return;
     if (waypoints.length === 0) return this.flyToCampus(0.7);
     this.viewer.camera.cancelFlight();
-    const pts = waypoints === this.last.waypoints && heightMode === this.last.heightMode && this.wpVisualPositions.length === waypoints.length
-      ? this.wpVisualPositions : waypoints.map((wp) => car(wp.lng, wp.lat, getWaypointVisualAlt(wp, heightMode)));
+    const useCache = waypoints === this.last.waypoints && heightMode === this.last.heightMode && this.wpVisualPositions.length === waypoints.length;
+    const pts: Cesium.Cartesian3[] = [];
+    for (let i = 0; i < waypoints.length; i += 1) {
+      const cached = useCache ? this.wpVisualPositions[i] : undefined;
+      if (cached) pts.push(cached);
+      else if (isFiniteWp(waypoints[i])) pts.push(car(waypoints[i]!.lng, waypoints[i]!.lat, getWaypointVisualAlt(waypoints[i]!, heightMode)));
+    }
+    if (pts.length === 0) return this.flyToCampus(0.7);
     const sphere = Cesium.BoundingSphere.fromPoints(pts);
     if (this.is2D()) {
       const c = Cesium.Cartographic.fromCartesian(sphere.center);
@@ -453,12 +511,13 @@ export class WaylineSceneController {
   }
 
   private applyFpvCameraPose(pos: GeoPoint3D, headingDeg: number, gimbalPitchDeg: number, vfovDeg = 48): void {
+    if (!isFiniteLngLat(pos.lng, pos.lat) || !Number.isFinite(pos.alt)) return;
     if (this.viewer.camera.frustum instanceof Cesium.PerspectiveFrustum) {
-      this.viewer.camera.frustum.fov = Cesium.Math.toRadians(Math.max(20, Math.min(110, vfovDeg)));
+      this.viewer.camera.frustum.fov = Cesium.Math.toRadians(Math.max(20, Math.min(110, finiteOr(vfovDeg, 48))));
     }
     this.viewer.camera.setView({
       destination: car(pos.lng, pos.lat, pos.alt),
-      orientation: { heading: Cesium.Math.toRadians(headingDeg), pitch: Cesium.Math.toRadians(Math.max(-89, Math.min(30, gimbalPitchDeg))), roll: 0 },
+      orientation: { heading: Cesium.Math.toRadians(finiteOr(headingDeg, 0)), pitch: Cesium.Math.toRadians(Math.max(-89, Math.min(30, finiteOr(gimbalPitchDeg, -20)))), roll: 0 },
     });
     this.requestRender();
   }
@@ -519,14 +578,14 @@ export class WaylineSceneController {
     let cached = this.wpGroundPositions[idx];
     if (!cached) {
       const wp = this.last.waypoints[idx]!;
-      cached = this.wpGroundPositions[idx] = car(wp.lng, wp.lat, Math.max(0.5, wp.groundAlt ?? 0.5));
+      cached = this.wpGroundPositions[idx] = car(wp.lng, wp.lat, Math.max(0.5, finiteOr(wp.groundAlt, 0.5)));
     }
     return cached;
   }
 
   private syncGizmoAnchor(idx: number | null): void {
     const wp = idx !== null && idx >= 0 && idx < this.last.waypoints.length ? this.last.waypoints[idx]! : null;
-    this.gizmo.setAnchor(wp ? { lng: wp.lng, lat: wp.lat, alt: getWaypointVisualAlt(wp, this.last.heightMode) } : null);
+    this.gizmo.setAnchor(wp && isFiniteWp(wp) ? { lng: wp.lng, lat: wp.lat, alt: getWaypointVisualAlt(wp, this.last.heightMode) } : null);
   }
 
   private applySelectedOverlay(nextIndex: number | null): void {
@@ -534,17 +593,19 @@ export class WaylineSceneController {
       const prev = this.wpMarkerRefs[this.activeOverlayIndex];
       if (prev) prev.show = true;
     }
-    if (nextIndex !== null && nextIndex >= 0 && nextIndex < this.last.waypoints.length) {
+    const posCar = nextIndex !== null && nextIndex >= 0 && nextIndex < this.last.waypoints.length ? this.wpVisualPositions[nextIndex] : undefined;
+    if (nextIndex !== null && posCar) {
+      const safeTheme = normalizeTheme(this.currentTheme);
+      const mats = this.mats[safeTheme] ?? this.mats.dark;
       const nextBase = this.wpMarkerRefs[nextIndex];
       if (nextBase) nextBase.show = false;
-      const posCar = this.wpVisualPositions[nextIndex]!;
-      const image = createWaypointBadgeDataUrl(nextIndex, true, this.last.errors.has(nextIndex), this.currentTheme);
+      const image = createWaypointBadgeDataUrl(nextIndex, true, this.last.errors.has(nextIndex), safeTheme);
       this.selectedOverlayBillboard.position = posCar;
       if (this.selectedOverlayBillboard.image !== image) this.selectedOverlayBillboard.image = image;
       this.selectedOverlayBillboard.id = this.getWaypointPickId(nextIndex);
       this.selectedOverlayBillboard.show = true;
       this.selectedDropPolyline.positions = [this.getWaypointGroundPosition(nextIndex), posCar];
-      this.selectedDropPolyline.material = this.mats[this.currentTheme].selectedDropMat;
+      this.selectedDropPolyline.material = mats.selectedDropMat;
       this.selectedDropPolyline.show = true;
       this.activeOverlayIndex = nextIndex;
     } else {
@@ -561,13 +622,14 @@ export class WaylineSceneController {
   }
 
   renderMission(mission: Mission, compiled: CompiledWayline | null, selectedIndex: number | null, errorWaypointIndices: Set<number>): void {
+    const safeTheme = normalizeTheme(this.currentTheme);
     const heightMode = mission.config.heightMode;
     const waypoints = compiled?.waypoints ?? mission.waypoints;
     this.last = { mission, compiled, waypoints, errors: new Set(errorWaypointIndices), heightMode };
     this.selectedWaypointIndex = selectedIndex;
     this.gizmo.setAllowedAxes(getAllowedGizmoAxesForMission(mission.type));
 
-    const guideSig = computeGuideSignature(mission, this.currentTheme);
+    const guideSig = computeGuideSignature(mission, safeTheme);
     if (guideSig !== this.lastGuideSignature) {
       this.lastGuideSignature = guideSig;
       this.ds.mission.entities.removeAll();
@@ -576,8 +638,9 @@ export class WaylineSceneController {
     }
 
     const takeoff = mission.config.takeoffPoint;
-    this.takeoffPointPrim.show = Boolean(takeoff);
-    if (takeoff) this.takeoffPointPrim.position = car(takeoff.lng, takeoff.lat, Math.max(1.2, takeoff.alt));
+    const hasValidTakeoff = Boolean(takeoff && isFiniteLngLat(takeoff.lng, takeoff.lat));
+    this.takeoffPointPrim.show = hasValidTakeoff;
+    if (hasValidTakeoff && takeoff) this.takeoffPointPrim.position = car(takeoff.lng, takeoff.lat, Math.max(1.2, finiteOr(takeoff.alt, 0)));
 
     const count = waypoints.length;
     if (count === 0) {
@@ -589,36 +652,66 @@ export class WaylineSceneController {
       return this.requestRender();
     }
 
-    const isLight = this.currentTheme === 'light';
-    const mats = this.mats[this.currentTheme];
+    const isLight = safeTheme === 'light';
+    const mats = this.mats[safeTheme] ?? this.mats.dark;
     this.wpVisualPositions.length = this.wpMarkerRefs.length = count;
     this.wpGroundPositions.length = 0;
     this.wpGroundPositions.length = count;
-    for (let i = 0; i < count; i += 1) this.wpVisualPositions[i] = car(waypoints[i]!.lng, waypoints[i]!.lat, getWaypointVisualAlt(waypoints[i]!, heightMode));
+    let hasInvalid = false;
+    for (let i = 0; i < count; i += 1) {
+      const wp = waypoints[i]!;
+      if (isFiniteWp(wp)) {
+        this.wpVisualPositions[i] = car(wp.lng, wp.lat, getWaypointVisualAlt(wp, heightMode));
+      } else {
+        this.wpVisualPositions[i] = undefined;
+        hasInvalid = true;
+      }
+    }
 
     let usedPolylines = 0, usedPoints = 0, usedBillboards = 0;
-    if (count >= 2) {
-      const { passPolylines, transitionSegments } = partitionWaylinePolylines(this.wpVisualPositions, waypoints);
-      for (const seg of transitionSegments) this.acquirePolyline(usedPolylines++, seg, isLight ? 2.5 : 2.2, mats.spineMat);
-      const pmLen = mats.passMats.length;
-      for (const run of passPolylines) {
-        this.acquirePolyline(usedPolylines++, run.positions, isLight ? 3.2 : 3.4, mats.passMats[((run.passIndex % pmLen) + pmLen) % pmLen]!);
+    const pmLen = mats?.passMats?.length ?? 0;
+    if (count >= 2 && pmLen > 0) {
+      let linePositions: Cesium.Cartesian3[];
+      let lineWaypoints: readonly Waypoint[];
+      if (!hasInvalid) {
+        linePositions = this.wpVisualPositions as Cesium.Cartesian3[];
+        lineWaypoints = waypoints;
+      } else {
+        linePositions = [];
+        const validWps: Waypoint[] = [];
+        for (let i = 0; i < count; i += 1) {
+          const p = this.wpVisualPositions[i];
+          if (p) { linePositions.push(p); validWps.push(waypoints[i]!); }
+        }
+        lineWaypoints = validWps;
+      }
+      if (linePositions.length >= 2) {
+        const { passPolylines, transitionSegments } = partitionWaylinePolylines(linePositions, lineWaypoints);
+        for (const seg of transitionSegments) this.acquirePolyline(usedPolylines++, seg, isLight ? 2.5 : 2.2, mats.spineMat);
+        for (const run of passPolylines) {
+          const passIdx = normPassIndex(run.passIndex);
+          this.acquirePolyline(usedPolylines++, run.positions, isLight ? 3.2 : 3.4, mats.passMats[passIdx % pmLen]!);
+        }
       }
     }
 
     const dense = count > 80, veryDense = count > 350, step = veryDense ? 15 : 5, badgeSize = dense ? 20 : 25;
     const isManualWp = mission.type === 'waypoint';
-    for (let i = 0; i < count; i += 1) {
-      const hasError = errorWaypointIndices.has(i), posCar = this.wpVisualPositions[i]!, pickId = this.getWaypointPickId(i);
-      if (!dense || hasError || i === 0 || i === count - 1 || i % step === 0) {
-        this.wpMarkerRefs[i] = this.acquireBillboard(usedBillboards++, posCar, createWaypointBadgeDataUrl(i, false, hasError, this.currentTheme), badgeSize, pickId, i !== selectedIndex);
-      } else if (!veryDense || i % 2 === 0) {
-        this.wpMarkerRefs[i] = this.acquirePoint(usedPoints++, posCar, mats.spineColor, mats.outlineColor, pickId, i !== selectedIndex);
-      } else {
-        this.wpMarkerRefs[i] = null;
-      }
-      if (i === 0 || i === count - 1 || (isManualWp && !dense)) {
-        this.acquirePolyline(usedPolylines++, [this.getWaypointGroundPosition(i), posCar], 1, mats.dropMat);
+    if (this.prims) {
+      for (let i = 0; i < count; i += 1) {
+        const posCar = this.wpVisualPositions[i];
+        if (!posCar) { this.wpMarkerRefs[i] = null; continue; }
+        const hasError = errorWaypointIndices.has(i), pickId = this.getWaypointPickId(i);
+        if (!dense || hasError || i === 0 || i === count - 1 || i % step === 0) {
+          this.wpMarkerRefs[i] = this.acquireBillboard(usedBillboards++, posCar, createWaypointBadgeDataUrl(i, false, hasError, safeTheme), badgeSize, pickId, i !== selectedIndex);
+        } else if (!veryDense || i % 2 === 0) {
+          this.wpMarkerRefs[i] = this.acquirePoint(usedPoints++, posCar, mats.spineColor, mats.outlineColor, pickId, i !== selectedIndex);
+        } else {
+          this.wpMarkerRefs[i] = null;
+        }
+        if (i === 0 || i === count - 1 || (isManualWp && !dense)) {
+          this.acquirePolyline(usedPolylines++, [this.getWaypointGroundPosition(i), posCar], 1, mats.dropMat);
+        }
       }
     }
     this.hideUnusedMissionPrimitives(usedPolylines, usedPoints, usedBillboards);
@@ -632,12 +725,15 @@ export class WaylineSceneController {
     ds: Cesium.CustomDataSource, id: string, pts: GeoPoint2D[], height: number, color: Cesium.Color,
     alpha: number, opts: { name?: string; extrudedHeight?: number; outlineColor?: Cesium.Color; outlineWidth?: number } = {},
   ): void {
-    if (pts.length < 3) return;
+    const valid = safePts2D(pts);
+    if (valid.length < 3) return;
+    const safeH = finiteOr(height, 0);
+    const safeExt = opts.extrudedHeight !== undefined ? finiteOr(opts.extrudedHeight, safeH) : undefined;
     ds.entities.add({
       id, ...(opts.name ? { name: opts.name } : {}),
       polygon: {
-        hierarchy: new Cesium.PolygonHierarchy(ptsCar(pts, opts.extrudedHeight === undefined ? height : 0)),
-        height, ...(opts.extrudedHeight !== undefined ? { extrudedHeight: opts.extrudedHeight } : {}),
+        hierarchy: new Cesium.PolygonHierarchy(ptsCar(valid, safeExt === undefined ? safeH : 0)),
+        height: safeH, ...(safeExt !== undefined ? { extrudedHeight: safeExt } : {}),
         material: color.withAlpha(alpha), outline: true, outlineColor: opts.outlineColor ?? color,
         ...(opts.outlineWidth ? { outlineWidth: opts.outlineWidth } : {}),
       },
@@ -645,30 +741,39 @@ export class WaylineSceneController {
   }
 
   private addGuideDashLine(id: string, pts: GeoPoint2D[], color: Cesium.Color, width: number, dashLength: number): void {
-    if (pts.length < 2) return;
-    this.ds.mission.entities.add({ id, polyline: { positions: ptsCar(pts, 2.5), width, material: new Cesium.PolylineDashMaterialProperty({ color, dashLength }) } });
+    const valid = safePts2D(pts);
+    if (valid.length < 2) return;
+    this.ds.mission.entities.add({ id, polyline: { positions: ptsCar(valid, 2.5), width, material: new Cesium.PolylineDashMaterialProperty({ color, dashLength }) } });
   }
 
   private renderMissionGuides(m: Mission): void {
-    const isLight = this.currentTheme === 'light';
+    const isLight = normalizeTheme(this.currentTheme) === 'light';
     const [cyan, emerald, amber] = [css(isLight ? '#0369a1' : '#38bdf8'), css(isLight ? '#047857' : '#10b981'), css(isLight ? '#c2410c' : '#f59e0b')];
     if ((m.type === 'mapping2d' || m.type === 'mapping3d') && m.areaParams) {
       this.addGuidePoly(this.ds.mission, 'guide-area-poly', m.areaParams.polygon, 1.5, cyan, isLight ? 0.14 : 0.11, { outlineWidth: 2 });
     } else if (m.type === 'mappingStrip' && m.stripParams) {
       this.addGuideDashLine('guide-strip-centerline', m.stripParams.polyline, amber, 3, 12);
-    } else if (m.type === 'facade' && m.facadeParams && m.facadeParams.baseline.length >= 2) {
+    } else if (m.type === 'facade' && m.facadeParams) {
       const fp = m.facadeParams;
-      this.ds.mission.entities.add({
-        id: 'guide-facade-wall',
-        wall: { positions: ptsCar(fp.baseline, fp.topHeightM), minimumHeights: fp.baseline.map(() => fp.bottomHeightM), material: amber.withAlpha(0.22), outline: true, outlineColor: amber },
-      });
+      const valid = safePts2D(fp.baseline);
+      if (valid.length >= 2) {
+        const bot = finiteOr(fp.bottomHeightM, 0), top = Math.max(bot + 1, finiteOr(fp.topHeightM, 30));
+        this.ds.mission.entities.add({
+          id: 'guide-facade-wall',
+          wall: { positions: ptsCar(valid, top), minimumHeights: valid.map(() => bot), material: amber.withAlpha(0.22), outline: true, outlineColor: amber },
+        });
+      }
     } else if ((m.type === 'mappingPrism' || m.type === 'mappingCylinder') && m.solidParams) {
       const sp = m.solidParams;
       if (sp.shape === 'cylinder') {
-        this.ds.mission.entities.add({
-          id: 'guide-orbit-cyl', position: car(sp.center.lng, sp.center.lat, (sp.bottomHeightM + sp.topHeightM) / 2),
-          cylinder: { length: Math.max(4, sp.topHeightM - sp.bottomHeightM), topRadius: sp.radiusM, bottomRadius: sp.radiusM, material: emerald.withAlpha(0.12), outline: true, outlineColor: emerald.withAlpha(0.8) },
-        });
+        if (sp.center && isFiniteLngLat(sp.center.lng, sp.center.lat)) {
+          const bot = finiteOr(sp.bottomHeightM, 0), top = finiteOr(sp.topHeightM, bot + 10);
+          const radius = Math.max(0.5, finiteOr(sp.radiusM, 10));
+          this.ds.mission.entities.add({
+            id: 'guide-orbit-cyl', position: car(sp.center.lng, sp.center.lat, (bot + top) / 2),
+            cylinder: { length: Math.max(4, Math.abs(top - bot)), topRadius: radius, bottomRadius: radius, material: emerald.withAlpha(0.12), outline: true, outlineColor: emerald.withAlpha(0.8) },
+          });
+        }
       } else if (sp.footprint) {
         this.addGuidePoly(this.ds.mission, 'guide-orbit-prism', sp.footprint, sp.bottomHeightM, emerald, 0.14, { extrudedHeight: sp.topHeightM });
       }
@@ -728,14 +833,21 @@ export class WaylineSceneController {
   renderNoFlyZones(nfzs: NoFlyZone[]): void {
     this.ds.nfz.entities.removeAll();
     const danger = css('#dc2626');
+    const deduped = new Map<string, { zone: NoFlyZone; poly: GeoPoint2D[] }>();
     for (const z of nfzs) {
-      if (z.polygon.length < 3) continue;
-      const top = z.maxAltM ?? 140;
-      this.addGuidePoly(this.ds.nfz, `nfz:${z.id}`, z.polygon, z.minAltM ?? 0, danger, 0.28, {
+      if (!z || typeof z !== 'object' || typeof z.id !== 'string' || !z.id) continue;
+      const poly = safePts2D(z.polygon);
+      if (poly.length < 3) continue;
+      deduped.set(z.id, { zone: z, poly });
+    }
+    for (const { zone: z, poly } of deduped.values()) {
+      const bottom = finiteOr(z.minAltM, 0);
+      const top = Math.max(bottom, finiteOr(z.maxAltM, 140));
+      this.addGuidePoly(this.ds.nfz, `nfz:${z.id}`, poly, bottom, danger, 0.28, {
         name: z.name, extrudedHeight: top, outlineColor: danger.withAlpha(0.95), outlineWidth: 2,
       });
-      const avgLng = z.polygon.reduce((s, p) => s + p.lng, 0) / z.polygon.length;
-      const avgLat = z.polygon.reduce((s, p) => s + p.lat, 0) / z.polygon.length;
+      const avgLng = poly.reduce((s, p) => s + p.lng, 0) / poly.length;
+      const avgLat = poly.reduce((s, p) => s + p.lat, 0) / poly.length;
       this.ds.nfz.entities.add({
         id: `nfz-label:${z.id}`, position: car(avgLng, avgLat, top + 4),
         label: {
@@ -748,17 +860,17 @@ export class WaylineSceneController {
   }
 
   updateSimulatedDrone(pos: GeoPoint3D | null, headingDeg = 0): void {
-    if (!pos) {
+    if (!pos || !isFiniteLngLat(pos.lng, pos.lat) || !Number.isFinite(pos.alt)) {
       this.droneSimActive = false;
       if (this.droneBillboard?.show) { this.droneBillboard.show = false; this.requestRender(); }
       return;
     }
     this.droneSimActive = true;
-    const position = car(pos.lng, pos.lat, pos.alt), rotation = Cesium.Math.toRadians(-headingDeg);
+    const position = car(pos.lng, pos.lat, pos.alt), rotation = Cesium.Math.toRadians(-finiteOr(headingDeg, 0));
     if (!this.droneBillboard) {
       this.droneBillboard = this.prims.simBillboards.add({
         show: !this.fpvActive, position, rotation, width: 44, height: 44, verticalOrigin: Cesium.VerticalOrigin.CENTER,
-        image: createDroneSvgDataUrl(this.currentTheme === 'light' ? '#0284c7' : '#38bdf8'),
+        image: createDroneSvgDataUrl(normalizeTheme(this.currentTheme) === 'light' ? '#0284c7' : '#38bdf8'),
         disableDepthTestDistance: Number.POSITIVE_INFINITY, id: { id: 'simulated-drone' },
       });
     } else {
@@ -773,7 +885,7 @@ export class WaylineSceneController {
     const tileset = await Cesium.Cesium3DTileset.fromUrl(url);
     this.viewer.scene.primitives.add(tileset);
     tileset.tileLoad.addEventListener(() => this.requestRender());
-    const id = `tiles_${Date.now().toString(36)}`;
+    const id = `tiles_${Date.now().toString(36)}_${++assetIdSeq}`;
     this.tilesets.set(id, tileset);
     void this.viewer.zoomTo(tileset);
     this.requestRender();
@@ -781,15 +893,28 @@ export class WaylineSceneController {
   }
 
   loadLocalGltfFile(file: File, center: GeoPoint3D = DEMO_CAMPUS_CENTER): LoadedAssetItem {
-    const url = URL.createObjectURL(file), id = `gltf_${Date.now().toString(36)}`;
-    this.gltfAssets.set(id, { url, center: { ...center } });
-    const position = car(center.lng, center.lat, center.alt);
-    this.ds.gltf.entities.add({
-      id, name: file.name, position,
-      orientation: Cesium.Transforms.headingPitchRollQuaternion(position, new Cesium.HeadingPitchRoll(0, 0, 0)),
-      model: { uri: url, minimumPixelSize: 64, maximumScale: 2000 },
-    });
-    this.flyToPoint({ ...center, alt: center.alt + 20 }, 160);
+    const url = URL.createObjectURL(file);
+    const id = `gltf_${Date.now().toString(36)}_${++assetIdSeq}`;
+    const prev = this.gltfAssets.get(id);
+    if (prev) {
+      URL.revokeObjectURL(prev.url);
+      this.ds.gltf.entities.removeById(id);
+    }
+    const safeCenter = isFiniteLngLat(center.lng, center.lat) && Number.isFinite(center.alt) ? center : DEMO_CAMPUS_CENTER;
+    this.gltfAssets.set(id, { url, center: { ...safeCenter } });
+    const position = car(safeCenter.lng, safeCenter.lat, safeCenter.alt);
+    try {
+      this.ds.gltf.entities.add({
+        id, name: file.name, position,
+        orientation: Cesium.Transforms.headingPitchRollQuaternion(position, new Cesium.HeadingPitchRoll(0, 0, 0)),
+        model: { uri: url, minimumPixelSize: 64, maximumScale: 2000 },
+      });
+    } catch (err) {
+      this.gltfAssets.delete(id);
+      URL.revokeObjectURL(url);
+      throw err;
+    }
+    this.flyToPoint({ ...safeCenter, alt: safeCenter.alt + 20 }, 160);
     this.requestRender();
     return { id, name: file.name, kind: 'gltf', url, visible: true };
   }

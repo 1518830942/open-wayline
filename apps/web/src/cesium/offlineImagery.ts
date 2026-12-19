@@ -96,13 +96,31 @@ const ONLINE_SPECS: Record<string, [url: string, credit: string, subdomains?: st
   'esri-imagery': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Tiles © Esri'],
 };
 
+function isValidCustomTileUrl(rawUrl: string): boolean {
+  if (!rawUrl.includes('{z}') || !rawUrl.includes('{x}') || (!rawUrl.includes('{y}') && !rawUrl.includes('{reverseY}'))) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.replace(/\{[^}]+\}/g, 'x'));
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+const clampZoomLevel = (v: number | undefined, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(22, Math.floor(v))) : fallback;
+
 export function createBasemapImageryProvider(config: BasemapConfig, theme: EditorTheme): Cesium.ImageryProvider | null {
   if (config.provider === 'custom') {
     const rawUrl = config.url?.trim();
-    if (!rawUrl) return null;
+    if (!rawUrl || !isValidCustomTileUrl(rawUrl)) return null;
+    const rawMin = clampZoomLevel(config.minZoom, 0);
+    const rawMax = clampZoomLevel(config.maxZoom, 20);
     return new Cesium.UrlTemplateImageryProvider({
-      url: config.scheme === 'tms' ? rawUrl.replace('{y}', '{reverseY}') : rawUrl,
-      minimumLevel: config.minZoom ?? 0, maximumLevel: config.maxZoom ?? 20,
+      url: config.scheme === 'tms' ? rawUrl.replaceAll('{y}', '{reverseY}') : rawUrl,
+      minimumLevel: Math.min(rawMin, rawMax),
+      maximumLevel: Math.max(rawMin, rawMax),
       credit: config.attribution || 'Custom XYZ/TMS Imagery',
     });
   }

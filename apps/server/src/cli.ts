@@ -26,9 +26,14 @@ function buildStorageFromEnv(): StorageAdapter {
 }
 
 async function main(): Promise<void> {
+  const rawPort = process.env.PORT?.trim();
+  const port = rawPort ? Number(rawPort) : 3100;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid PORT "${process.env.PORT}". Expected an integer between 0 and 65535.`);
+  }
   const storage = buildStorageFromEnv();
   const handle = createOpenWaylineServer({ storage, corsOrigin: process.env.OPENWAYLINE_CORS_ORIGIN ?? '*' });
-  const info = await handle.listen(Number(process.env.PORT ?? 3100), process.env.HOST?.trim() || undefined);
+  const info = await handle.listen(port, process.env.HOST?.trim() || undefined);
   console.log(`[open-wayline/server] Listening on ${info.url} (storage: ${storage.kind})`);
 
   for (const sig of ['SIGINT', 'SIGTERM'] as const) {

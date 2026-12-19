@@ -7,6 +7,7 @@ import type {
 
 export const MAX_PLANNED_WAYPOINTS = 10_000;
 export const MIN_CUTTING_DISTANCE_M = 20;
+export const MAX_PLANNER_ALTITUDE_M = 10_000;
 
 export interface PlannerOutput {
   waypoints: Waypoint[];
@@ -18,10 +19,25 @@ export interface PlannerOutput {
 export const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
 export const finiteOr = (v: number | undefined, fb: number): number => (v !== undefined && Number.isFinite(v) ? v : fb);
 export const posFinite = (v: number | undefined, fb: number): number => (v !== undefined && Number.isFinite(v) && v > 0 ? v : fb);
+export const sanitizeAltitudeM = (raw: number | undefined, globalAlt: number | undefined, fallback = 80): number =>
+  clamp(posFinite(raw, posFinite(globalAlt, fallback)), 5, MAX_PLANNER_ALTITUDE_M);
 export const round2 = (v: number): number => Number(v.toFixed(2));
 export const clampOverlap = (pct: number | undefined, fb: number): number => clamp(finiteOr(pct, fb), 10, 95);
 export const clampPitch = (raw: number | undefined, fb: number, drone: DroneProfile): number =>
   clamp(finiteOr(raw, fb), drone.gimbal.minPitchDeg, drone.gimbal.maxPitchDeg);
+
+export function sanitizeHeightBand(
+  rawBottom: number | undefined, rawTop: number | undefined,
+  defBottom: number, defSpan: number, label: string, warnings: string[],
+): { bottomH: number; topH: number } {
+  const bIn = finiteOr(rawBottom, defBottom);
+  const bottomH = clamp(bIn, 2, MAX_PLANNER_ALTITUDE_M - 2);
+  if (bIn < 2) warnings.push(`${label} bottomHeightM (${bIn}m) clamped to minimum 2m.`);
+  const tIn = finiteOr(rawTop, bottomH + defSpan);
+  const topH = clamp(Math.max(bottomH + 2, tIn), bottomH + 2, MAX_PLANNER_ALTITUDE_M);
+  if (tIn < bottomH + 2) warnings.push(`${label} topHeightM (${tIn}m) adjusted to ${topH}m.`);
+  return { bottomH, topH };
+}
 
 export function sanitizePositiveSpeed(
   rawSpeed: number | undefined, fallbackMs: number, maxCapMs: number, warnings: string[], label = 'flight speed',

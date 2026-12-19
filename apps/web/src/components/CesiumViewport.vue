@@ -121,7 +121,7 @@ onUnmounted(() => { registerSceneController(null); ctrl?.destroy(); ctrl = null;
 
 <template>
   <div
-    class="viewport-wrap" data-testid="cesium-viewport"
+    class="viewport-wrap cesium-viewport" data-testid="cesium-viewport"
     @dragover.prevent="dragOver = true" @dragleave.prevent="dragOver = false" @drop.prevent="onDropFile"
   >
     <div ref="containerRef" class="cesium-mount" />
@@ -130,10 +130,28 @@ onUnmounted(() => { registerSceneController(null); ctrl?.destroy(); ctrl = null;
       <AppIcon name="upload" :size="26" /><span>{{ messages.viewport.dropHint }}</span>
     </div>
 
-    <div v-if="kpiItems.length" class="hud-card hud-kpi-strip" data-testid="hud-stats">
-      <div v-for="k in kpiItems" :key="k.label" class="kpi-cell" :class="{ 'kpi-hide-xs': k.hideXs }">
-        <span class="kpi-label">{{ k.label }}</span>
-        <span class="kpi-val mono" :data-testid="k.testId">{{ k.val }}</span>
+    <div class="hud-top-stack">
+      <div v-if="kpiItems.length" class="hud-card hud-kpi-strip" data-testid="hud-stats">
+        <div v-for="k in kpiItems" :key="k.label" class="kpi-cell" :class="{ 'kpi-hide-xs': k.hideXs }">
+          <span class="kpi-label">{{ k.label }}</span>
+          <span class="kpi-val mono" :data-testid="k.testId">{{ k.val }}</span>
+        </div>
+      </div>
+
+      <div v-if="interactionTool !== 'select' || fpvActive" class="hud-banner" data-testid="hud-banner">
+        <template v-if="fpvActive">
+          <AppIcon name="eye" :size="14" />
+          <button type="button" class="btn btn-sm" :title="messages.viewport.prevWp" :aria-label="messages.viewport.prevWp" data-testid="btn-fpv-prev" @click="stepFpvWaypoint(-1)">‹</button>
+          <span class="mono">FPV · #{{ fpvWpNumber }} / {{ activeWaypoints.length }}</span>
+          <span v-if="simPlaying" class="badge badge-pass mono">{{ messages.viewport.fpvSimLive }}</span>
+          <button type="button" class="btn btn-sm" :title="messages.viewport.nextWp" :aria-label="messages.viewport.nextWp" data-testid="btn-fpv-next" @click="stepFpvWaypoint(1)">›</button>
+          <button type="button" class="btn btn-sm btn-primary" data-testid="btn-exit-fpv" @click="toggleFpv">{{ messages.viewport.exitFpv }}</button>
+        </template>
+        <template v-else>
+          <span>{{ bannerHint }}</span>
+          <button v-if="isDrawingShape" type="button" class="btn btn-sm btn-primary" data-testid="btn-finish-draw" @click="finishDrawing">{{ messages.viewport.finish }}</button>
+          <button type="button" class="btn btn-sm" data-testid="btn-cancel-draw" @click="setTool('select')">{{ messages.viewport.cancel }}</button>
+        </template>
       </div>
     </div>
 
@@ -165,85 +183,79 @@ onUnmounted(() => { registerSceneController(null); ctrl?.destroy(); ctrl = null;
       </div>
     </div>
 
-    <div v-if="interactionTool !== 'select' || fpvActive" class="hud-banner" data-testid="hud-banner">
-      <template v-if="fpvActive">
-        <AppIcon name="eye" :size="14" />
-        <button type="button" class="btn btn-sm" :title="messages.viewport.prevWp" :aria-label="messages.viewport.prevWp" data-testid="btn-fpv-prev" @click="stepFpvWaypoint(-1)">‹</button>
-        <span class="mono">FPV · #{{ fpvWpNumber }} / {{ activeWaypoints.length }}</span>
-        <span v-if="simPlaying" class="badge badge-pass mono">{{ messages.viewport.fpvSimLive }}</span>
-        <button type="button" class="btn btn-sm" :title="messages.viewport.nextWp" :aria-label="messages.viewport.nextWp" data-testid="btn-fpv-next" @click="stepFpvWaypoint(1)">›</button>
-        <button type="button" class="btn btn-sm btn-primary" data-testid="btn-exit-fpv" @click="toggleFpv">{{ messages.viewport.exitFpv }}</button>
-      </template>
-      <template v-else>
-        <span>{{ bannerHint }}</span>
-        <button v-if="isDrawingShape" type="button" class="btn btn-sm btn-primary" data-testid="btn-finish-draw" @click="finishDrawing">{{ messages.viewport.finish }}</button>
-        <button type="button" class="btn btn-sm" data-testid="btn-cancel-draw" @click="setTool('select')">{{ messages.viewport.cancel }}</button>
-      </template>
-    </div>
-
-    <div class="hud-card hud-playback" data-testid="hud-playback">
-      <div class="playback-controls">
-        <button type="button" class="btn btn-sm btn-primary" :disabled="activeWaypoints.length < 2" data-testid="btn-sim-play" @click="toggleSimulationPlayback">
-          <AppIcon :name="simPlaying ? 'pause' : 'play'" :size="12" />
-          <span>{{ simPlaying ? messages.viewport.pauseSim : messages.viewport.playSim }}</span>
-        </button>
-        <button
-          type="button" class="btn btn-sm btn-icon" :disabled="activeWaypoints.length < 2"
-          :title="messages.viewport.stopSim" :aria-label="messages.viewport.stopSim"
-          data-testid="btn-sim-stop" @click="stopSimulation"
-        >
-          <AppIcon name="stop" :size="11" />
-        </button>
-        <input
-          class="sim-slider" type="range" min="0" max="1000" :disabled="activeWaypoints.length < 2"
-          :value="Math.round(simProgress * 1000)" :aria-label="messages.viewport.simScrubberAria"
-          data-testid="slider-sim-progress" @input="onScrub"
-        />
-        <button
-          type="button" class="btn btn-sm mono" :title="messages.viewport.simSpeedTitle"
-          :aria-label="messages.viewport.simSpeedTitle" data-testid="btn-sim-speed" @click="cycleSimSpeed"
-        >
-          {{ simSpeedMultiplier }}x
-        </button>
+    <div class="hud-bottom-bar">
+      <div class="hud-card hud-playback" data-testid="hud-playback">
+        <div class="playback-controls">
+          <button type="button" class="btn btn-sm btn-primary" :disabled="activeWaypoints.length < 2" data-testid="btn-sim-play" @click="toggleSimulationPlayback">
+            <AppIcon :name="simPlaying ? 'pause' : 'play'" :size="12" />
+            <span>{{ simPlaying ? messages.viewport.pauseSim : messages.viewport.playSim }}</span>
+          </button>
+          <button
+            type="button" class="btn btn-sm btn-icon" :disabled="activeWaypoints.length < 2"
+            :title="messages.viewport.stopSim" :aria-label="messages.viewport.stopSim"
+            data-testid="btn-sim-stop" @click="stopSimulation"
+          >
+            <AppIcon name="stop" :size="11" />
+          </button>
+          <input
+            class="sim-slider" type="range" min="0" max="1000" :disabled="activeWaypoints.length < 2"
+            :value="Math.round(simProgress * 1000)" :aria-label="messages.viewport.simScrubberAria"
+            data-testid="slider-sim-progress" @input="onScrub"
+          />
+          <button
+            type="button" class="btn btn-sm mono" :title="messages.viewport.simSpeedTitle"
+            :aria-label="messages.viewport.simSpeedTitle" data-testid="btn-sim-speed" @click="cycleSimSpeed"
+          >
+            {{ simSpeedMultiplier }}x
+          </button>
+        </div>
+        <div v-if="simTelemetry" class="sim-telemetry mono" data-testid="sim-telemetry-hud">
+          <span>{{ messages.viewport.alt }} {{ simTelemetry.altitudeM.toFixed(1) }}m</span>
+          <span>{{ messages.viewport.spd }} {{ simTelemetry.speedMs.toFixed(1) }}m/s</span>
+          <span>{{ messages.viewport.hdg }} {{ Math.round(simTelemetry.headingDeg) }}°</span>
+          <span>{{ messages.viewport.pitch }} {{ Math.round(simTelemetry.gimbalPitchDeg) }}°</span>
+          <span>{{ formatDistance(simTelemetry.distanceTraveledM) }}</span>
+          <span>{{ messages.viewport.etaShort }} {{ formatDuration(simTelemetry.etaSec) }}</span>
+          <span>📷 {{ simTelemetry.photosTaken }}</span>
+        </div>
       </div>
-      <div v-if="simTelemetry" class="sim-telemetry mono" data-testid="sim-telemetry-hud">
-        <span>{{ messages.viewport.alt }} {{ simTelemetry.altitudeM.toFixed(1) }}m</span>
-        <span>{{ messages.viewport.spd }} {{ simTelemetry.speedMs.toFixed(1) }}m/s</span>
-        <span>{{ messages.viewport.hdg }} {{ Math.round(simTelemetry.headingDeg) }}°</span>
-        <span>{{ messages.viewport.pitch }} {{ Math.round(simTelemetry.gimbalPitchDeg) }}°</span>
-        <span>{{ formatDistance(simTelemetry.distanceTraveledM) }}</span>
-        <span>{{ messages.viewport.etaShort }} {{ formatDuration(simTelemetry.etaSec) }}</span>
-        <span>📷 {{ simTelemetry.photosTaken }}</span>
-      </div>
-    </div>
 
-    <div class="hud-card hud-coords mono" data-testid="hud-coords">
-      <template v-if="cursorReadout">
-        <span>{{ cursorReadout.lng.toFixed(5) }}°, {{ cursorReadout.lat.toFixed(5) }}°</span>
-        <span>{{ cursorReadout.alt.toFixed(1) }}m</span>
-      </template>
-      <span v-else>{{ messages.viewport.datumFooter }}</span>
+      <div class="hud-card hud-coords mono" data-testid="hud-coords">
+        <template v-if="cursorReadout">
+          <span>{{ cursorReadout.lng.toFixed(5) }}°, {{ cursorReadout.lat.toFixed(5) }}°</span>
+          <span>{{ cursorReadout.alt.toFixed(1) }}m</span>
+        </template>
+        <span v-else>{{ messages.viewport.datumFooter }}</span>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.viewport-wrap { position: relative; flex: 1; min-height: 0; min-width: 0; width: 100%; overflow: hidden; background: var(--bg-app); }
+.viewport-wrap {
+  position: relative; flex: 1; min-height: 0; min-width: 0; width: 100%;
+  overflow: hidden; background: var(--bg-app); container-type: inline-size;
+}
 .cesium-mount { width: 100%; height: 100%; }
 .drop-overlay {
   position: absolute; inset: 12px; display: flex; flex-direction: column; align-items: center;
   justify-content: center; gap: 8px; border-radius: var(--radius-lg); border: 2px dashed var(--accent);
   background: var(--bg-hud); color: var(--accent); font-weight: 600; z-index: 30; pointer-events: none;
 }
-.hud-kpi-strip {
-  position: absolute; top: 10px; left: 10px; display: flex; align-items: center;
-  gap: 10px; padding: 6px 11px; z-index: 10; max-width: calc(100% - 170px); overflow: hidden;
+.hud-top-stack {
+  position: absolute; top: 10px; left: 10px; right: 86px;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  z-index: 15; pointer-events: none;
 }
-.kpi-cell { display: flex; flex-direction: column; line-height: 1.2; }
+.hud-kpi-strip {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: 6px 10px; padding: 6px 11px; max-width: 100%; pointer-events: auto;
+}
+.kpi-cell { display: flex; flex-direction: column; line-height: 1.2; white-space: nowrap; }
 .kpi-label { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
 .kpi-val { font-size: 12px; font-weight: 700; color: var(--text-primary); }
-.hud-tool-rail { position: absolute; top: 10px; right: 10px; display: flex; flex-direction: column; gap: 6px; z-index: 12; }
-.tool-group { display: flex; flex-direction: column; overflow: hidden; }
+.hud-tool-rail { position: absolute; top: 10px; right: 10px; display: flex; flex-direction: column; gap: 6px; z-index: 12; pointer-events: none; }
+.tool-group { display: flex; flex-direction: column; overflow: hidden; pointer-events: auto; }
 .hud-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   min-width: 34px; height: 30px; padding: 0 7px; border: none; border-bottom: 1px solid var(--border-subtle);
@@ -254,31 +266,39 @@ onUnmounted(() => { registerSceneController(null); ctrl?.destroy(); ctrl = null;
 .hud-btn.active { background: var(--accent-soft); color: var(--accent); }
 .hud-btn-label { font-size: 10px; }
 .hud-banner {
-  position: absolute; top: 62px; left: 50%; transform: translateX(-50%); display: flex; align-items: center;
-  gap: 8px; padding: 6px 12px; border-radius: 999px; background: var(--bg-hud-solid);
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  padding: 6px 12px; border-radius: 16px; background: var(--bg-hud-solid);
   border: 1px solid var(--border-accent); box-shadow: var(--shadow-md);
-  font-size: 12px; font-weight: 500; z-index: 15; max-width: calc(100% - 24px);
+  font-size: 12px; font-weight: 500; max-width: 100%; pointer-events: auto;
+}
+.hud-bottom-bar {
+  position: absolute; left: 10px; right: 10px; bottom: 10px;
+  display: flex; flex-wrap: wrap-reverse; align-items: flex-end; justify-content: space-between;
+  gap: 8px; z-index: 10; pointer-events: none;
 }
 .hud-playback {
-  position: absolute; bottom: 10px; left: 10px; display: flex; flex-direction: column;
-  gap: 5px; padding: 6px 9px; z-index: 10; max-width: calc(100% - 20px);
+  display: flex; flex-direction: column; gap: 5px; padding: 6px 9px;
+  flex: 0 1 auto; min-width: 0; max-width: 100%; pointer-events: auto;
 }
-.playback-controls { display: flex; align-items: center; gap: 6px; }
-.sim-slider { width: 115px; accent-color: var(--accent); cursor: pointer; }
+.playback-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.sim-slider { width: 115px; min-width: 60px; accent-color: var(--accent); cursor: pointer; }
 .sim-slider:disabled { opacity: 0.42; cursor: not-allowed; }
 .sim-telemetry {
-  display: flex; flex-wrap: wrap; gap: 8px; font-size: 10.5px; color: var(--accent);
+  display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 10.5px; color: var(--accent);
   padding-top: 3px; border-top: 1px solid var(--border-subtle);
 }
 .hud-coords {
-  position: absolute; bottom: 10px; right: 10px; display: flex; align-items: center;
-  gap: 8px; padding: 5px 9px; border-radius: var(--radius-sm);
-  font-size: 11px; color: var(--text-secondary); z-index: 10;
+  display: flex; align-items: center; gap: 8px; padding: 5px 9px; border-radius: var(--radius-sm);
+  font-size: 11px; color: var(--text-secondary); white-space: nowrap;
+  flex: 0 0 auto; margin-left: auto; pointer-events: auto;
 }
-@media (max-width: 700px) {
-  .hud-kpi-strip { top: 8px; left: 8px; gap: 8px; padding: 5px 8px; max-width: calc(100% - 70px); }
+@container (max-width: 640px) {
+  .hud-top-stack { top: 8px; left: 8px; right: 58px; gap: 6px; }
+  .hud-kpi-strip { gap: 4px 8px; padding: 5px 8px; }
+  .hud-banner { padding: 5px 10px; font-size: 11.5px; }
   .kpi-hide-xs, .hud-btn-label, .hud-coords { display: none; }
-  .hud-tool-rail { top: 56px; right: 8px; }
+  .hud-tool-rail { top: 8px; right: 8px; }
+  .hud-bottom-bar { left: 8px; right: 8px; bottom: 8px; }
   .sim-slider { width: 82px; }
 }
 </style>

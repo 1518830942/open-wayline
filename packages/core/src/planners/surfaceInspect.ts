@@ -4,8 +4,8 @@ import {
 } from '../geodesy.js';
 import type { DroneProfile, GeoPoint3D, Mission, SurfaceInspectParams, WaylineSegment, Waypoint, WaypointAction } from '../types.js';
 import {
-  MAX_PLANNED_WAYPOINTS, clamp, clampPitch, filterValidGeoPoints, finiteOr,
-  pushCappedWaypoint, pushSegmentIfNonEmpty, round2, sanitizePositiveSpeed, type PlannerOutput,
+  MAX_PLANNED_WAYPOINTS, MAX_PLANNER_ALTITUDE_M, clamp, clampPitch, filterValidGeoPoints, finiteOr,
+  posFinite, pushCappedWaypoint, pushSegmentIfNonEmpty, round2, sanitizePositiveSpeed, type PlannerOutput,
 } from './common.js';
 
 function createInspectionActions(
@@ -14,16 +14,20 @@ function createInspectionActions(
 ): WaypointAction[] {
   const actions: WaypointAction[] = [];
   const fileSuffix = `inspect_${String(index + 1).padStart(3, '0')}`;
-  if (params.zoomRatio && params.zoomRatio > 1) {
-    actions.push({ id: `act_si_zoom_${index}`, type: 'zoom', zoomRatio: params.zoomRatio, focalLengthMm: round2(drone.camera.focalLengthMm * params.zoomRatio) });
+  const safeZoom = clamp(posFinite(params.zoomRatio, 1), 1, 1000);
+  const safeHover = params.hoverTimeSec !== undefined && Number.isFinite(params.hoverTimeSec) && params.hoverTimeSec > 0
+    ? Math.min(3600, params.hoverTimeSec)
+    : 0;
+  if (safeZoom > 1) {
+    actions.push({ id: `act_si_zoom_${index}`, type: 'zoom', zoomRatio: safeZoom, focalLengthMm: round2(drone.camera.focalLengthMm * safeZoom) });
   }
-  if (params.hoverTimeSec && params.hoverTimeSec > 0) {
-    actions.push({ id: `act_si_hover_${index}`, type: 'hover', hoverTimeSec: params.hoverTimeSec });
+  if (safeHover > 0) {
+    actions.push({ id: `act_si_hover_${index}`, type: 'hover', hoverTimeSec: safeHover });
   }
   if (params.useOrientedShoot) {
     actions.push({
       id: `act_si_shoot_${index}`, type: 'orientedShoot', gimbalPitchDeg, gimbalYawDeg: headingDeg,
-      aircraftHeadingDeg: headingDeg, focalLengthMm: round2(drone.camera.focalLengthMm * Math.max(1, params.zoomRatio ?? 1)),
+      aircraftHeadingDeg: headingDeg, focalLengthMm: round2(drone.camera.focalLengthMm * safeZoom),
       targetPoint, imageWidthPx: drone.camera.imageWidthPx, imageHeightPx: drone.camera.imageHeightPx,
       orientedPhotoMode: 'normalPhoto', fileSuffix,
     });
@@ -45,12 +49,18 @@ export function planSurfaceInspectMission(mission: Mission, drone: DroneProfile)
     return { waypoints: [], segments: [], warnings };
   }
 
-  const standoffM = Math.max(
-    Number.isFinite(params.minClearanceM) ? (params.minClearanceM || 3) : 3,
-    Number.isFinite(params.standoffDistanceM) ? (params.standoffDistanceM || 12) : 12,
+  if (
+    (params.standoffDistanceM !== undefined && (!Number.isFinite(params.standoffDistanceM) || params.standoffDistanceM <= 0)) ||
+    (params.minClearanceM !== undefined && (!Number.isFinite(params.minClearanceM) || params.minClearanceM <= 0))
+  ) {
+    warnings.push('Invalid non-positive standoffDistanceM/minClearanceM; sanitized to safe positive clearance.');
+  }
+  const standoffM = clamp(
+    Math.max(3, posFinite(params.minClearanceM, 3), posFinite(params.standoffDistanceM, 12)),
+    3, MAX_PLANNER_ALTITUDE_M,
   );
-  const hStep = Math.max(2, Number.isFinite(params.horizontalSpacingM) ? (params.horizontalSpacingM || 10) : 10);
-  const vStep = Math.max(2, Number.isFinite(params.verticalSpacingM) ? (params.verticalSpacingM || 8) : 8);
+  const hStep = clamp(Math.max(2, posFinite(params.horizontalSpacingM, 10)), 2, MAX_PLANNER_ALTITUDE_M);
+  const vStep = clamp(Math.max(2, posFinite(params.verticalSpacingM, 8)), 2, MAX_PLANNER_ALTITUDE_M);
   const speedMs = sanitizePositiveSpeed(
     mission.config.globalSpeedMs, 5, Math.min(5, drone.flight.maxHorizontalSpeedMs), warnings, 'surface inspection speed',
   );
@@ -73,17 +83,24 @@ export function planSurfaceInspectMission(mission: Mission, drone: DroneProfile)
     return ok;
   };
 
-  for (let vIdx = 0; vIdx < (params.volumes ?? []).length && !truncated; vIdx++) {
-    const vol = params.volumes[vIdx];
+  const volumes = params.volumes ?? [];
+  for (let vIdx = 0; vIdx < volumes.length && !truncated; vIdx++) {
+    const vol = volumes[vIdx];
     const footprint = filterValidGeoPoints(vol?.footprint, `volume ${vIdx + 1} footprint`, warnings);
     if (!vol || footprint.length < 3) continue;
+
+    const probeFrame = createEnuFrame({ lng: footprint[0].lng, lat: footprint[0].lat, alt: 0 });
+    if (Math.abs(polygonSignedAreaEnu(footprint.map((p) => probeFrame.toEnuXY(p.lng, p.lat)))) < 1e-3) {
+      warnings.push(`Ignored degenerate zero-area footprint for volume ${vIdx + 1}.`);
+      continue;
+    }
 
     const center = polygonCentroid(footprint);
     const frame = createEnuFrame({ lng: center.lng, lat: center.lat, alt: 0 });
     const rawEnu = footprint.map((p) => frame.toEnuXY(p.lng, p.lat));
     const ccwEnu = polygonSignedAreaEnu(rawEnu) >= 0 ? rawEnu : [...rawEnu].reverse();
-    const baseH = Math.max(2, finiteOr(vol.baseHeightM, 10));
-    const topH = Math.max(baseH + 2, finiteOr(vol.topHeightM, baseH + 20));
+    const baseH = clamp(finiteOr(vol.baseHeightM, 10), 2, MAX_PLANNER_ALTITUDE_M - 2);
+    const topH = clamp(Math.max(baseH + 2, finiteOr(vol.topHeightM, baseH + 20)), baseH + 2, MAX_PLANNER_ALTITUDE_M);
     const layers = clamp(Math.ceil((topH - baseH) / vStep) + 1, 2, 500);
     const segStart = waypoints.length, wallPitch = clampPitch(-5, -5, drone);
     const volLabel = vol.name || `Structure ${vIdx + 1}`;
@@ -116,17 +133,19 @@ export function planSurfaceInspectMission(mission: Mission, drone: DroneProfile)
   }
 
   if (params.samplePoints?.length && !truncated) {
-    const segStart = waypoints.length, passIdx = segments.length;
+    const segStart = waypoints.length, passIdx = volumes.length;
     for (let i = 0; i < params.samplePoints.length; i++) {
       const sp = params.samplePoints[i];
       if (!sp?.position || !isValidWgs84Coord(sp.position.lng, sp.position.lat) || !Number.isFinite(sp.position.alt)) {
         warnings.push(`Ignored invalid surface sample point #${i + 1}.`);
         continue;
       }
-      const nLen = Math.hypot(sp.normal.east, sp.normal.north, sp.normal.up);
-      const nx = nLen > 1e-6 ? sp.normal.east / nLen : 0;
-      const ny = nLen > 1e-6 ? sp.normal.north / nLen : 0;
-      const nz = nLen > 1e-6 ? sp.normal.up / nLen : 1;
+      const rawN = sp.normal;
+      const nValid = rawN && Number.isFinite(rawN.east) && Number.isFinite(rawN.north) && Number.isFinite(rawN.up);
+      const nLen = nValid ? Math.hypot(rawN.east, rawN.north, rawN.up) : 0;
+      const nx = nLen > 1e-6 ? rawN!.east / nLen : 0;
+      const ny = nLen > 1e-6 ? rawN!.north / nLen : 0;
+      const nz = nLen > 1e-6 ? rawN!.up / nLen : 1;
       const wpGeo = enuToWgs84({ east: nx * standoffM, north: ny * standoffM, up: nz * standoffM }, sp.position);
       const horizLen = Math.hypot(-nx, -ny);
       const headingDeg = horizLen > 1e-4 ? normalizeHeadingDeg(radToDeg(Math.atan2(-nx, -ny))) : 0;

@@ -4,24 +4,39 @@ import {
   DRONE_CATALOG, compileMissionToKmz,
   type DjiComplianceIssue, type MissionType, type SafetyDomain, type SafetyIssue,
 } from '@open-wayline/core';
+import { createRequestMessage } from '@open-wayline/sdk/protocol';
 import {
   DEMO_CAMPUS_CENTER, DEMO_CAMPUS_VOLUMES, DEMO_MAIN_TOWER, DEMO_NFZ_POLYGON, offsetFromCampus,
 } from '../cesium/demoCampus';
 import { CAMPUS_SAMPLE_PRESETS, createCampusPresetMission } from '../data/sampleMissions';
+import {
+  deleteMissionFromDb, loadAllMissionsFromDb, loadNfzsFromDb, saveMissionToDb,
+} from '../data/indexedDb';
+import {
+  ServerHttpError, fetchMissionByIdFromServer, fetchMissionsFromServer, fetchNfzFromServer,
+} from '../data/serverSync';
 import { createDroneSvgDataUrl, createWaypointBadgeDataUrl } from '../cesium/droneVisual';
-import { resolveBridgeAllowedParentOrigins, resolveBridgeExportStrictMode } from '../bridge/sdkBridge';
+import { createBasemapImageryProvider } from '../cesium/offlineImagery';
+import {
+  destroySdkBridge, initSdkBridge, resolveBridgeAllowedParentOrigins, resolveBridgeExportStrictMode,
+} from '../bridge/sdkBridge';
 import { cloneMissionFast } from '../utils/missionClone';
 import {
-  addWaypointAction, addWaypointAt, applyAreaAltitudeM, applyDemoGeometryForActiveMode,
-  canExportKmz, canUndo, cancelActiveGizmoDrag, clearUndoHistory, compileCurrentMission,
-  compileKmzSnapshot, compiled, createNewMission, deleteWaypoint, djiCompliance, djiStrictMode,
-  draftVertices, endCoalescedUndo, ensureNonBlankMissionName, exportCurrentKmz, handleMapClick,
-  handleWaypointEnuDrag, importKmzBytes, interactionTool, kmzBytes, kmzModalOpen,
-  loadCampusSample, loadMissionIntoEditor, materializeKmzArtifacts, mission, recordCoalescedEdit,
-  redoMission, sanitizeKmzFileName, savedMissions, setTool, switchMissionMode,
-  targetAllCampusVolumes, templateKml, triggerUiKmzExport, undoMission,
-  updateWaypointAction, updateWaypointAt,
+  activeWaypoints, addDemoNfzNearCampus, addWaypointAction, addWaypointAt, applyAreaAltitudeM,
+  applyDemoGeometryForActiveMode, applyTheme, canExportKmz, canUndo, cancelActiveGizmoDrag,
+  clearUndoHistory, compileCurrentMission, compileKmzSnapshot, compiled, createNewMission,
+  deleteSelectedWaypoint, deleteWaypoint, djiCompliance, djiStrictMode, draftVertices,
+  endCoalescedUndo, ensureNonBlankMissionName, exportCurrentKmz, flushPendingAutoSave, fpvActive,
+  handleMapClick, handleWaypointEnuDrag, importKmzBytes, initStudio, interactionTool, isCompiling,
+  kmzBytes, kmzModalOpen, load3DTilesUrl, loadCampusSample, loadMissionIntoEditor,
+  materializeKmzArtifacts, mission, nfzs, recordCoalescedEdit, redoMission,
+  registerSceneController, removeSavedMission, sanitizeKmzFileName, savedMissions, selectWaypoint,
+  selectedWaypointIndex, setBridgeObserver, setNoFlyZones, setSimulationProgress, setTool,
+  simPlaying, simProgress, simTelemetry, stopSimulation, switchMissionMode,
+  targetAllCampusVolumes, templateKml, theme, toasts, toggleFpv, toggleSimulationPlayback,
+  triggerUiKmzExport, undoMission, updateWaypointAction, updateWaypointAt, workerClient,
 } from '../store/studioStore';
+import { locale, setLocale } from '../i18n';
 import { localizeDjiComplianceIssue, localizeSafetyIssue } from '../i18n/safetyI18n';
 import { zh } from '../i18n/zh';
 import { getAllowedGizmoAxesForMission, getWaypointVisualAlt, partitionWaylinePolylines } from '../cesium/sceneController';
@@ -362,5 +377,285 @@ describe('OpenWayline Web Studio helpers & hardening', () => {
     tpCloned.waypoints[0]!.actions[0]!.targetPoint!.alt = 999;
     tpCloned.actionTriggers![0]!.action.targetPoint!.alt = 888;
     expect([tpMission.waypoints[0]!.actions[0]!.targetPoint!.alt, tpMission.actionTriggers![0]!.action.targetPoint!.alt]).toEqual([45, 45]);
+  });
+
+  it('invalidates KMZ cache on mission load/edit, prevents delete-vs-autosave/undo resurrection, and guards boot race & importKmz NFZ/async races (P0-1..P1-2)', async () => {
+    const storage = new Map<string, string>();
+    const prevLs = (globalThis as { localStorage?: unknown }).localStorage;
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)); },
+      removeItem: (k: string) => { storage.delete(k); },
+      clear: () => storage.clear(),
+    };
+    try {
+      // P0-1: stale KMZ cache invalidated on loadMissionIntoEditor and scheduleCompile
+      const mA = createCampusPresetMission('waypoint', 'm4e', 'cache_a');
+      loadMissionIntoEditor(mA, false, false);
+      await compileCurrentMission();
+      const emptyB = createCampusPresetMission('waypoint', 'm4e', 'cache_empty_b');
+      emptyB.waypoints = [];
+      loadMissionIntoEditor(emptyB, false, false);
+      expect((await compileKmzSnapshot()).waypointCount).toBe(0);
+      loadMissionIntoEditor(mA, false, false);
+      await compileCurrentMission();
+      updateWaypointAt(0, { alt: 222 }, false);
+      expect((await compileKmzSnapshot()).waylinesWpml).toContain('222');
+
+      // P0-2: delete-vs-autosave + undo pruning
+      createNewMission('waypoint');
+      const delId = mission.value.id;
+      await flushPendingAutoSave();
+      mission.value.name = 'To Be Deleted';
+      recordCoalescedEdit('mission.name');
+      createNewMission('mapping2d');
+      await removeSavedMission(delId);
+      await flushPendingAutoSave();
+      expect(savedMissions.value.some((m) => m.id === delId)).toBe(false);
+      expect((await loadAllMissionsFromDb()).some((m) => m.id === delId)).toBe(false);
+      undoMission();
+      expect(mission.value.id).not.toBe(delId);
+
+      // P0-3: embedded boot race does not overwrite host mission loaded before IDB resolves
+      storage.clear();
+      const oldDb = createCampusPresetMission('facade', 'm4e', 'old_db_boot');
+      await saveMissionToDb(oldDb);
+      const initP = initStudio();
+      const hostM = createCampusPresetMission('waypoint', 'm4e', 'host_boot_mission');
+      loadMissionIntoEditor(hostM, false, false);
+      await initP;
+      expect(mission.value.id).toBe('host_boot_mission');
+
+      // P0-4 & P1-1: importKmzBytes validates active NFZs & supersedes in-flight compile
+      const tour = createCampusPresetMission('waypoint', 'm4e', 'nfz_tour');
+      const wp0 = tour.waypoints[0]!;
+      const d = 0.001;
+      setNoFlyZones([{
+        id: 'nfz_test', name: 'Airport', minAltM: 0, maxAltM: 500, severity: 'prohibited', source: 'test',
+        polygon: [{ lng: wp0.lng - d, lat: wp0.lat - d }, { lng: wp0.lng + d, lat: wp0.lat - d }, { lng: wp0.lng + d, lat: wp0.lat + d }, { lng: wp0.lng - d, lat: wp0.lat + d }],
+      }]);
+      const facadeKmz = compileMissionToKmz(createCampusPresetMission('facade', 'm4e', 'imp_facade')).kmzBytes;
+      const tourKmz = compileMissionToKmz(tour).kmzBytes;
+      await importKmzBytes(tourKmz);
+      expect(compiled.value?.safety.passed).toBe(false);
+      expect(compiled.value?.safety.issues.some((i) => i.domain === 'NFZ_CONFLICT')).toBe(true);
+      setNoFlyZones([]);
+
+      loadMissionIntoEditor(mA, false, false);
+      await compileCurrentMission();
+      const origCompileKmz = workerClient.compileKmz.bind(workerClient);
+      let releaseSlow!: () => void;
+      let delayedOnce = false;
+      (workerClient as unknown as { compileKmz: typeof workerClient.compileKmz }).compileKmz = (m, opts, callOpts) => {
+        const p = origCompileKmz(m, opts, callOpts);
+        if (!delayedOnce) {
+          delayedOnce = true;
+          return new Promise((resolve, reject) => { void p.then((res) => { releaseSlow = () => resolve(res); }, reject); });
+        }
+        return p;
+      };
+      try {
+        const slowCompile = compileCurrentMission();
+        await new Promise((r) => setTimeout(r, 20));
+        await importKmzBytes(facadeKmz);
+        const importedCount = compiled.value?.waypoints.length ?? 0;
+        releaseSlow?.();
+        await slowCompile;
+        expect([mission.value.type, compiled.value?.waypoints.length, isCompiling.value]).toEqual(['facade', importedCount, false]);
+      } finally {
+        (workerClient as unknown as { compileKmz: typeof workerClient.compileKmz }).compileKmz = origCompileKmz;
+      }
+
+      // P1-2: materializeKmzArtifacts runs finalizeCompiledMission when superseding compileCurrentMission
+      loadMissionIntoEditor(createCampusPresetMission('mapping3d'), false, false);
+      await compileCurrentMission();
+      selectWaypoint(activeWaypoints.value.length - 1);
+      setSimulationProgress(0.5);
+      simPlaying.value = true;
+      let rendered = 0;
+      let observed = 0;
+      setBridgeObserver({ onMissionCompiled: () => { observed += 1; } });
+      registerSceneController({
+        setTheme() {}, setBasemap() {}, setDemoCampusVisible() {}, setGizmoVisible() {}, setFovVisible() {},
+        setInteractionTool() {}, renderNoFlyZones() {}, renderFrustum() {}, updateSimulatedDrone() {},
+        cancelGizmoDrag: () => false, exitFpvView() {}, renderDraftVertices() {}, updateSelectedWaypointVisual() {},
+        setDragCancelHandler() {}, renderMission() { rendered += 1; },
+      } as unknown as Parameters<typeof registerSceneController>[0]);
+      rendered = 0;
+      const oneWp = createCampusPresetMission('waypoint');
+      oneWp.waypoints = [oneWp.waypoints[0]!];
+      mission.value = oneWp;
+      kmzModalOpen.value = false;
+      await materializeKmzArtifacts();
+      expect([selectedWaypointIndex.value, simPlaying.value, rendered >= 1, observed >= 1]).toEqual([0, false, true, true]);
+    } finally {
+      setBridgeObserver(null);
+      registerSceneController(null);
+      setNoFlyZones([]);
+      stopSimulation();
+      (globalThis as { localStorage?: unknown }).localStorage = prevLs;
+    }
+  });
+
+  it('hardens sdkBridge payloads, theme/locale/NFZ sanitization, IndexedDB/serverSync parsing, simulation/FPV/ENU undo, imagery URLs, and 3D Tiles error formatting (P1-3..UI-D6)', async () => {
+    const prevLs = (globalThis as { localStorage?: unknown }).localStorage;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevFetch = globalThis.fetch;
+    const storage = new Map<string, string>();
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)); },
+      removeItem: (k: string) => { storage.delete(k); },
+      clear: () => storage.clear(),
+    };
+    (globalThis as { document?: unknown }).document = { documentElement: { dataset: {}, lang: 'en' } };
+    try {
+      // P1-6: indexedDb resilient to corrupt non-array / [null] JSON
+      for (const bad of ['{}', '123', '[null]']) {
+        storage.set('openwayline:missions:fallback', bad);
+        expect(await loadAllMissionsFromDb()).toEqual([]);
+        await saveMissionToDb(createCampusPresetMission('waypoint', 'm4e', 'ok_id'));
+        storage.set('openwayline:missions:fallback', bad);
+        await deleteMissionFromDb('ok_id');
+      }
+      storage.set('openwayline:nfz:fallback', '{"bad":1}');
+      expect(await loadNfzsFromDb()).toEqual([]);
+
+      // P2-5: serverSync trimBase, invalid JSON in fetchNfz, null mission / null items
+      const urls: string[] = [];
+      globalThis.fetch = (async (u: RequestInfo | URL) => {
+        urls.push(String(u));
+        return new Response(JSON.stringify({ items: [null] }), { status: 200 });
+      }) as typeof fetch;
+      expect(await fetchMissionsFromServer('http://127.0.0.1:3100/api/ ')).toEqual([]);
+      expect(urls[0]).toBe('http://127.0.0.1:3100/api/missions');
+      globalThis.fetch = (async () => new Response('<html>502</html>', { status: 200 })) as typeof fetch;
+      expect(await fetchNfzFromServer('http://127.0.0.1:3100/api')).toEqual([]);
+      globalThis.fetch = (async () => new Response('null', { status: 200 })) as typeof fetch;
+      await expect(fetchMissionByIdFromServer('m1', 'http://127.0.0.1:3100/api')).rejects.toBeInstanceOf(ServerHttpError);
+
+      // P1-3, P1-4, P1-5: sdkBridge validation, deep-merge, NFZ dedup & monotonic demo IDs
+      const listeners: Array<(ev: unknown) => Promise<void> | void> = [];
+      const posted: Array<Record<string, unknown>> = [];
+      const mockParent = { postMessage: (msg: Record<string, unknown>) => posted.push(msg) };
+      (globalThis as { window?: unknown }).window = {
+        location: { origin: 'http://localhost:4173', hostname: 'localhost', search: '?embed=1' },
+        parent: mockParent,
+        addEventListener: (t: string, fn: (ev: unknown) => void) => { if (t === 'message') listeners.push(fn); },
+        removeEventListener: (t: string, fn: (ev: unknown) => void) => {
+          if (t === 'message') { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); }
+        },
+      };
+      expect(initSdkBridge()).not.toBeNull();
+      const send = async (id: string, cmd: Parameters<typeof createRequestMessage>[1], payload: unknown) => {
+        const before = posted.length;
+        const req = createRequestMessage(id, cmd, payload as never);
+        for (const fn of [...listeners]) await fn({ origin: 'http://localhost:4173', source: mockParent, data: req });
+        return posted.slice(before).find((m) => m.kind === 'response' && m.id === id);
+      };
+      expect((await send('c1', 'loadMission', { mission: { type: 'mapping2d', areaParams: { altitudeM: 80 } } }))?.ok).toBe(true);
+      expect(mission.value.areaParams?.polygon.length).toBeGreaterThanOrEqual(3);
+      expect((await send('c2', 'loadMission', { mission: { type: 'mapping2d', areaParams: undefined } }))?.ok).toBe(true);
+      expect(mission.value.areaParams).toBeDefined();
+      expect((await send('c3', 'loadMission', { mission: { type: 'waypoint', config: { takeoffPoint: undefined }, waypoints: [{ lng: 113.94, lat: 22.53, alt: 50 }] } }))?.ok).toBe(true);
+      expect(mission.value.config.takeoffPoint).toBeDefined();
+      expect(mission.value.waypoints[0]?.actions).toEqual([]);
+      expect((await send('c4', 'setTheme', { theme: 'invalid' }))?.ok).toBe(false);
+      expect((await send('c5', 'setLocale', { locale: 'fr' }))?.ok).toBe(false);
+      applyTheme('dark');
+      applyTheme('invalid' as never);
+      expect([theme.value, locale.value]).toEqual(['dark', 'en']);
+      const nfzResp = await send('c6', 'setNoFlyZones', {
+        nfzs: [
+          { id: 'bad1', name: 'Bad', polygon: [{ lng: 113.9, lat: 22.5 }] },
+          { id: 'bad2', name: 'NaN', polygon: [{ lng: NaN, lat: 22.5 }, { lng: 113.9, lat: 22.5 }, { lng: 113.9, lat: 22.6 }] },
+          { id: 'dup', name: 'A', polygon: [{ lng: 113.9, lat: 22.5 }, { lng: 113.91, lat: 22.5 }, { lng: 113.91, lat: 22.51 }] },
+          { id: 'dup', name: 'B', polygon: [{ lng: 113.92, lat: 22.5 }, { lng: 113.93, lat: 22.5 }, { lng: 113.93, lat: 22.51 }] },
+        ],
+      });
+      expect([nfzResp?.ok, nfzs.value.length]).toEqual([true, 1]);
+      setNoFlyZones([]);
+      const origNow = Date.now;
+      Date.now = () => 1700000123456;
+      try {
+        addDemoNfzNearCampus();
+        addDemoNfzNearCampus();
+        expect(nfzs.value).toHaveLength(2);
+        expect(nfzs.value[0]!.id).not.toBe(nfzs.value[1]!.id);
+      } finally { Date.now = origNow; setNoFlyZones([]); }
+      destroySdkBridge();
+
+      // P1-7, P2-1, P2-2, P2-3, UI-D6: simulation NaN/unmount, FPV exit on 0 WPs, updateWaypointAction/ENU undo, tilesError
+      loadPreset('waypoint');
+      await compileCurrentMission();
+      const actId = mission.value.waypoints[0]!.actions[0]!.id;
+      const origSuffix = mission.value.waypoints[0]!.actions[0]!.fileSuffix;
+      updateWaypointAction(0, actId, { fileSuffix: 'changed_discrete' });
+      expect([canUndo.value, undoMission(), mission.value.waypoints[0]!.actions[0]!.fileSuffix]).toEqual([true, true, origSuffix]);
+
+      loadPreset('facade');
+      await compileCurrentMission();
+      clearUndoHistory();
+      handleWaypointEnuDrag(0, { lng: 113.94, lat: 22.53, alt: 90 }, 'up', false);
+      expect(canUndo.value).toBe(false);
+
+      loadPreset('waypoint');
+      mission.value.waypoints = mission.value.waypoints.slice(0, 1);
+      await compileCurrentMission();
+      let exitedFpv = 0;
+      registerSceneController({
+        setTheme() {}, setBasemap() {}, setDemoCampusVisible() {}, setGizmoVisible() {}, setFovVisible() {},
+        setInteractionTool() {}, renderNoFlyZones() {}, renderFrustum() {}, updateSimulatedDrone() {},
+        cancelGizmoDrag: () => false, renderDraftVertices() {}, renderMission() {}, updateSelectedWaypointVisual() {},
+        enterFpvView() {}, enterFpvPose() {}, updateFpvPose() {}, setDragCancelHandler() {},
+        exitFpvView() { exitedFpv += 1; },
+        load3DTileset: async () => { throw { statusCode: 404 }; },
+      } as unknown as Parameters<typeof registerSceneController>[0]);
+      toggleFpv();
+      expect(fpvActive.value).toBe(true);
+      deleteSelectedWaypoint();
+      await compileCurrentMission();
+      expect([fpvActive.value, exitedFpv]).toEqual([false, 1]);
+
+      expect(await load3DTilesUrl('http://invalid.test/tileset.json')).toBe(false);
+      expect(toasts.value[toasts.value.length - 1]?.text).toContain('HTTP 404');
+
+      loadPreset('waypoint');
+      await compileCurrentMission();
+      setSimulationProgress(Number.NaN);
+      expect([simProgress.value, simTelemetry.value]).toEqual([0, null]);
+      toggleSimulationPlayback();
+      expect(simPlaying.value).toBe(true);
+      registerSceneController(null);
+      expect(simPlaying.value).toBe(false);
+
+      // P1-8 & P2-4: offlineImagery URL/zoom/TMS + partitionWaylinePolylines + getWaypointVisualAlt + badge indices
+      expect(createBasemapImageryProvider({ provider: 'custom', url: 'javascript:alert(1)' }, 'dark')).toBeNull();
+      expect(createBasemapImageryProvider({ provider: 'custom', url: 'file:///etc/passwd/{z}/{x}/{y}.png' }, 'dark')).toBeNull();
+      expect(createBasemapImageryProvider({ provider: 'custom', url: 'https://example.com/no-placeholders.png' }, 'dark')).toBeNull();
+      const tms = createBasemapImageryProvider({
+        provider: 'custom', url: 'https://tiles.example.com/{z}/{x}/{y}.png?row={y}', scheme: 'tms', minZoom: 18, maxZoom: 5,
+      }, 'dark') as unknown as { url: string; minimumLevel: number; maximumLevel: number } | null;
+      expect(tms).toMatchObject({ url: 'https://tiles.example.com/{z}/{x}/{reverseY}.png?row={reverseY}', minimumLevel: 5, maximumLevel: 18 });
+
+      const sliced = partitionWaylinePolylines(['p0', 'p1', 'p2', 'p3'], [{ passIndex: 1.5 }, { passIndex: Number.POSITIVE_INFINITY }]);
+      expect(sliced.passPolylines).toEqual([]);
+      expect(sliced.transitionSegments).toEqual([['p0', 'p1']]);
+      const singleSliced = partitionWaylinePolylines(['p0', 'p1', 'p2', 'p3'], [{ passIndex: Number.NaN }, { passIndex: Number.NaN }]);
+      expect(singleSliced.passPolylines).toEqual([{ passIndex: 0, positions: ['p0', 'p1'] }]);
+      expect(getWaypointVisualAlt({ id: 'w', index: 0, lng: 113.9, lat: 22.5, alt: Number.NaN, groundAlt: 20, actions: [] }, 'aboveGroundLevel')).toBe(20);
+      expect(decodeURIComponent(createWaypointBadgeDataUrl(Number.NaN, false, false, 'dark'))).toContain('>1<');
+    } finally {
+      destroySdkBridge();
+      registerSceneController(null);
+      setLocale('en');
+      applyTheme('dark');
+      setNoFlyZones([]);
+      globalThis.fetch = prevFetch;
+      (globalThis as { localStorage?: unknown }).localStorage = prevLs;
+      (globalThis as { window?: unknown }).window = prevWin;
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
   });
 });

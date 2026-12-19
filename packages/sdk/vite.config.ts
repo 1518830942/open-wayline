@@ -12,9 +12,12 @@ export default defineConfig({
     lib: {
       entry: resolve(currentDir, 'src/index.ts'),
       name: 'OpenWayline',
-      formats: ['es', 'umd'],
-      fileName: (format) =>
-        format === 'umd' ? 'open-wayline-sdk.umd.js' : 'open-wayline-sdk.es.js',
+      formats: ['es', 'cjs', 'umd'],
+      fileName: (format) => {
+        if (format === 'umd') return 'open-wayline-sdk.umd.js';
+        if (format === 'cjs') return 'open-wayline-sdk.cjs';
+        return 'open-wayline-sdk.es.js';
+      },
     },
   },
 });

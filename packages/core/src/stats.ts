@@ -1,4 +1,17 @@
-import { resolveTakeoffEgm96, sampleElevationEgm96 } from './elevation.js';
+import {
+  canUseLinearDemStep,
+  createDemLegScanResult,
+  findDemLegLngShift,
+  hasPreparedDemMissionCoverage,
+  latToDemV,
+  lngToDemU,
+  prepareDemGrid,
+  resolveTakeoffEgm96,
+  samplePreparedDemAtUVOrNaN,
+  samplePreparedDemEgm96,
+  samplePreparedDemEgm96OrNaN,
+  scanPreparedDemLegFastInto,
+} from './elevation.js';
 import { computeAltitudeForGsd, computeCameraFootprintSize, computeGsdCm } from './fov.js';
 import {
   bearingDeg,
@@ -9,6 +22,7 @@ import {
   polygonAreaSqm,
   resolveEgm96AltScalar,
 } from './geodesy.js';
+import { MAX_PLANNER_ALTITUDE_M, clamp, finiteOr, posFinite, sanitizeAltitudeM } from './planners/common.js';
 import type {
   AreaMappingParams,
   CameraSpec,
@@ -23,20 +37,26 @@ import type {
   WaypointActionType,
 } from './types.js';
 
-const finiteOr = (v: number | undefined, fb: number): number => (v !== undefined && Number.isFinite(v) ? v : fb);
+const MAX_DURATION_SEC = 1e9;
+const STATS_COMPILED_TRIGGERS = new WeakMap<FlightStats, boolean>();
+export const getStatsHasCompiledTriggers = (stats: FlightStats): boolean | undefined => STATS_COMPILED_TRIGGERS.get(stats);
+
 const finiteNonNeg = (v: number | undefined, fb = 0): number => (v !== undefined && Number.isFinite(v) ? Math.max(0, v) : fb);
-const posFinite = (v: number | undefined, fb: number): number => (v !== undefined && Number.isFinite(v) && v > 0 ? v : fb);
+const clampDur = (v: number): number => (Number.isNaN(v) || v <= 0 ? 0 : v >= MAX_DURATION_SEC ? MAX_DURATION_SEC : v);
+const addDur = (curr: number, delta: number): number => Math.min(MAX_DURATION_SEC, curr + clampDur(delta));
+const wrapFastLng = (lng: number): number => (lng > 180 ? lng - 360 : lng < -180 ? lng + 360 : lng);
 const isPhotoAction = (t: WaypointActionType): boolean =>
   t === 'takePhoto' || t === 'orientedShoot' || t === 'accurateShoot' || t === 'panoShot';
 
 function estimateActionDurationSec(wp: Waypoint): number {
   let total = 0;
   for (const act of wp.actions) {
-    if (act.type === 'hover') total += finiteNonNeg(act.hoverTimeSec, 2);
-    else if (act.type === 'panoShot') total += 12;
-    else if (act.type === 'orientedShoot' || act.type === 'accurateShoot') total += 1.5;
-    else if (act.type === 'takePhoto') total += 0.3;
-    else if (act.type === 'gimbalRotate' || act.type === 'rotateYaw' || act.type === 'zoom' || act.type === 'focus') total += 0.5;
+    if (act.type === 'hover') total = addDur(total, finiteNonNeg(act.hoverTimeSec, 2));
+    else if (act.type === 'panoShot') total = addDur(total, 12);
+    else if (act.type === 'orientedShoot' || act.type === 'accurateShoot') total = addDur(total, 1.5);
+    else if (act.type === 'takePhoto') total = addDur(total, 0.3);
+    else if (act.type === 'gimbalRotate' || act.type === 'rotateYaw' || act.type === 'zoom' || act.type === 'focus') total = addDur(total, 0.5);
+    if (total >= MAX_DURATION_SEC) return MAX_DURATION_SEC;
   }
   return total;
 }
@@ -70,10 +90,11 @@ function estimateMissionAreaSqm(mission: Mission): number {
   return Number.isFinite(raw) && raw >= 0 ? raw : 0;
 }
 
-function resolveAreaAlt(ap: AreaMappingParams, fallbackAlt: number, camera: CameraSpec): number {
-  return ap.useGsd && ap.targetGsdCm && Number.isFinite(ap.targetGsdCm) && ap.targetGsdCm > 0
+function resolveAreaAlt(ap: AreaMappingParams, globalAlt: number | undefined, camera: CameraSpec, fallbackAlt = 80): number {
+  const rawAlt = ap.useGsd && ap.targetGsdCm && Number.isFinite(ap.targetGsdCm) && ap.targetGsdCm > 0
     ? computeAltitudeForGsd(ap.targetGsdCm, camera)
-    : Math.max(5, fallbackAlt);
+    : sanitizeAltitudeM(ap.altitudeM, globalAlt, fallbackAlt);
+  return clamp(Number.isFinite(rawAlt) ? rawAlt : fallbackAlt, 5, MAX_PLANNER_ALTITUDE_M);
 }
 
 function estimateOverlapPhotos(
@@ -91,40 +112,33 @@ export function computeFlightStats(
   actionTriggers?: SegmentActionTrigger[],
   preSampledGround = false,
 ): FlightStats {
+  const trackCompiledTriggers = preSampledGround || actionTriggers !== undefined;
+  const hasCompiledTriggers = Boolean(actionTriggers && actionTriggers.length > 0);
   if (waypoints.length === 0) {
-    return {
+    const empty: FlightStats = {
       totalDistanceM: 0, horizontalDistanceM: 0, verticalDistanceM: 0, estimatedDurationSec: 0,
       waypointCount: 0, photoCount: 0, estimatedGsdCm: 0, areaSqm: Number(estimateMissionAreaSqm(mission).toFixed(1)),
       minAltitudeM: 0, maxAltitudeM: 0, minAglM: 0, estimatedBatteryPct: 0,
       recommendedBatteries: 1, batterySplitWaypointIndices: [], elevationProfile: [],
     };
+    if (trackCompiledTriggers) STATS_COMPILED_TRIGGERS.set(empty, hasCompiledTriggers);
+    return empty;
   }
 
+  const rawDem = prepareDemGrid(elevationGrid);
+  const prepDem = rawDem && hasPreparedDemMissionCoverage(rawDem, waypoints) ? rawDem : null;
   const takeoff = mission.config.takeoffPoint;
   const takeoffEgm96 = resolveTakeoffEgm96(takeoff, elevationGrid);
-  const usableSec = Math.max(60, drone.flight.maxFlightTimeMin * 60 * drone.flight.usableBatteryRatio);
-  const fullSec = Math.max(60, drone.flight.maxFlightTimeMin * 60);
+  const flightMin = posFinite(drone.flight.maxFlightTimeMin, 30);
+  const usableRatio = Math.min(1, posFinite(drone.flight.usableBatteryRatio, 0.8));
+  const usableSec = Math.max(60, flightMin * 60 * usableRatio);
+  const fullSec = Math.max(60, flightMin * 60);
   const heightMode = mission.config.heightMode;
-  const maxAsc = Math.max(1, drone.flight.maxAscentSpeedMs);
-  const maxDesc = Math.max(1, drone.flight.maxDescentSpeedMs);
-  const transitSpeed = Math.max(1, posFinite(mission.config.transitionalSpeedMs, drone.flight.defaultSpeedMs));
-
-  const firstWp = waypoints[0];
-  const firstGnd = isValidWgs84Coord(firstWp.lng, firstWp.lat)
-    ? preSampledGround
-      ? (Number.isFinite(firstWp.groundAlt) ? firstWp.groundAlt : undefined)
-      : sampleElevationEgm96(elevationGrid, firstWp.lng, firstWp.lat)
-    : undefined;
-  const firstEgm96 = firstWp.egm96Alt ?? resolveEgm96AltScalar(
-    finiteOr(firstWp.alt, 0), heightMode, takeoffEgm96, firstGnd ?? takeoffEgm96, getEgm96UndulationM(firstWp.lat, firstWp.lng),
-  );
-  const approachHoriz = isValidWgs84Coord(takeoff.lng, takeoff.lat) && isValidWgs84Coord(firstWp.lng, firstWp.lat)
-    ? haversineDistanceM(takeoff, firstWp) : 0;
-  let estimatedDurationSec =
-    (approachHoriz > 1 && approachHoriz < 50000
-      ? Math.max(0, firstEgm96 - takeoffEgm96, finiteOr(mission.config.takeoffSecurityHeightM, 0)) / maxAsc + approachHoriz / transitSpeed
-      : Math.max(0, firstEgm96 - takeoffEgm96) / maxAsc) + estimateActionDurationSec(firstWp);
-  let legAccumSec = estimatedDurationSec;
+  const isRealTimeSurface = heightMode === 'realTimeFollowSurface';
+  const maxAsc = Math.max(1, posFinite(drone.flight.maxAscentSpeedMs, 5));
+  const maxDesc = Math.max(1, posFinite(drone.flight.maxDescentSpeedMs, 4));
+  const defaultSpeed = posFinite(drone.flight.defaultSpeedMs, 8);
+  const transitSpeed = Math.max(1, posFinite(mission.config.transitionalSpeedMs, defaultSpeed));
 
   const elevationProfile: ElevationSample[] = [];
   const batterySplitWaypointIndices: number[] = [];
@@ -132,77 +146,244 @@ export function computeFlightStats(
   let minAltM = Infinity, maxAltM = -Infinity, minAglM = Infinity;
   const MAX_INTER_SAMPLES = 360;
 
-  const sampleAt = (lng: number, lat: number, alt: number, distM: number, wpIdx?: number): ElevationSample => {
-    const wpGnd = wpIdx !== undefined && Number.isFinite(waypoints[wpIdx]?.groundAlt) ? waypoints[wpIdx]!.groundAlt : undefined;
-    const gnd = preSampledGround && wpIdx !== undefined
-      ? (wpGnd ?? takeoffEgm96)
-      : ((isValidWgs84Coord(lng, lat) ? sampleElevationEgm96(elevationGrid, lng, lat) : undefined) ?? wpGnd ?? takeoffEgm96);
-    const geoidN = getEgm96UndulationM(lat, lng);
-    const flightMsl = resolveEgm96AltScalar(finiteOr(alt, 0), heightMode, takeoffEgm96, gnd, geoidN);
-    const aglM = flightMsl - gnd;
+  const sampleWpGround = (lng: number, lat: number, wpIdx: number): number | undefined => {
+    const wpGnd = Number.isFinite(waypoints[wpIdx]?.groundAlt) ? waypoints[wpIdx]!.groundAlt : undefined;
+    if (preSampledGround) return wpGnd;
+    return (prepDem && isValidWgs84Coord(lng, lat) ? samplePreparedDemEgm96(prepDem, lng, lat) : undefined) ?? wpGnd;
+  };
+  const noteAlt = (flightMsl: number): void => {
+    if (flightMsl < minAltM) minAltM = flightMsl;
+    if (flightMsl > maxAltM) maxAltM = flightMsl;
+  };
+  const noteExtremes = (flightMsl: number, aglM: number): void => {
     if (flightMsl < minAltM) minAltM = flightMsl;
     if (flightMsl > maxAltM) maxAltM = flightMsl;
     if (aglM < minAglM) minAglM = aglM;
-    return {
-      distanceM: Math.round(distM * 10) / 10, lng, lat,
-      flightAltM: Math.round(flightMsl * 100) / 100,
-      flightEllipsoidAltM: Math.round((flightMsl + geoidN) * 100) / 100,
-      groundAltM: Math.round(gnd * 100) / 100,
-      aglM: Math.round(aglM * 100) / 100,
-      waypointIndex: wpIdx,
-    };
   };
+  const makeSample = (
+    distM: number, lng: number, lat: number, flightMsl: number, geoidN: number, gnd: number, aglM: number, wpIdx?: number,
+  ): ElevationSample => ({
+    distanceM: Math.round(distM * 10) / 10, lng, lat,
+    flightAltM: Math.round(flightMsl * 100) / 100,
+    flightEllipsoidAltM: Math.round((flightMsl + geoidN) * 100) / 100,
+    groundAltM: Math.round(gnd * 100) / 100,
+    aglM: Math.round(aglM * 100) / 100,
+    waypointIndex: wpIdx,
+  });
 
-  elevationProfile.push(sampleAt(firstWp.lng, firstWp.lat, firstWp.alt, 0, 0));
-  const hasTriggers = Boolean(actionTriggers && actionTriggers.length > 0);
-  const cumDist3d = hasTriggers ? new Float64Array(waypoints.length) : null;
-  const cumDurSec = hasTriggers ? new Float64Array(waypoints.length) : null;
-  const fallbackSpeed = posFinite(mission.config.globalSpeedMs, drone.flight.defaultSpeedMs);
+  const firstWp = waypoints[0];
+  const firstSampledGnd = sampleWpGround(firstWp.lng, firstWp.lat, 0);
+  const firstHasGround = !prepDem || firstSampledGnd !== undefined;
+  const firstGnd = firstSampledGnd ?? takeoffEgm96;
+  const firstGeoidN = getEgm96UndulationM(firstWp.lat, firstWp.lng);
+  let prevMsl = resolveEgm96AltScalar(finiteOr(firstWp.alt, 0), heightMode, takeoffEgm96, firstGnd, firstGeoidN);
+  let prevGnd = firstGnd;
+  let prevAgl = prevMsl - firstGnd;
+  let prevHasGround = firstHasGround;
+  if (firstHasGround) {
+    noteExtremes(prevMsl, prevAgl);
+    elevationProfile.push(makeSample(0, firstWp.lng, firstWp.lat, prevMsl, firstGeoidN, firstGnd, prevAgl, 0));
+  } else {
+    noteAlt(prevMsl);
+  }
+
+  const approachHoriz = isValidWgs84Coord(takeoff.lng, takeoff.lat) && isValidWgs84Coord(firstWp.lng, firstWp.lat)
+    ? haversineDistanceM(takeoff, firstWp) : 0;
+  const approachDur = approachHoriz > 1 && approachHoriz < 50000
+    ? Math.max(0, prevMsl - takeoffEgm96, finiteOr(mission.config.takeoffSecurityHeightM, 0)) / maxAsc + approachHoriz / transitSpeed
+    : Math.max(0, prevMsl - takeoffEgm96) / maxAsc;
+  let estimatedDurationSec = addDur(addDur(0, approachDur), estimateActionDurationSec(firstWp));
+  let legAccumSec = estimatedDurationSec;
+
+  const recordSplits = (wpIdx: number): void => {
+    if (!Number.isFinite(legAccumSec) || legAccumSec <= usableSec) return;
+    const count = Math.ceil(legAccumSec / usableSec) - 1;
+    legAccumSec = Math.max(0, legAccumSec - count * usableSec);
+    const toPush = Math.min(count, Math.max(0, 256 - batterySplitWaypointIndices.length));
+    for (let k = 0; k < toPush; k++) batterySplitWaypointIndices.push(wpIdx);
+  };
+  recordSplits(0);
+
+  const demStepM = prepDem ? clamp(prepDem.cellM, 1, 25) : 25;
+  const cumDist3d = hasCompiledTriggers ? new Float64Array(waypoints.length) : null;
+  const cumDurSec = hasCompiledTriggers ? new Float64Array(waypoints.length) : null;
+  const fallbackSpeed = posFinite(mission.config.globalSpeedMs, defaultSpeed);
   const scratch: GeoPoint2D = { lng: 0, lat: 0 };
+  const legScan = createDemLegScanResult();
 
   for (let i = 0; i < waypoints.length - 1; i++) {
     const a = waypoints[i], b = waypoints[i + 1];
     const validPair = isValidWgs84Coord(a.lng, a.lat) && isValidWgs84Coord(b.lng, b.lat);
     const horiz = validPair ? haversineDistanceM(a, b) : 0;
-    const dz = (b.egm96Alt ?? finiteOr(b.alt, 0)) - (a.egm96Alt ?? finiteOr(a.alt, 0));
+    const bSampledGnd = sampleWpGround(b.lng, b.lat, i + 1);
+    const bHasGround = !prepDem || bSampledGnd !== undefined;
+    const bGnd = bSampledGnd ?? takeoffEgm96;
+    const bGeoidN = getEgm96UndulationM(b.lat, b.lng);
+    const bMsl = resolveEgm96AltScalar(finiteOr(b.alt, 0), heightMode, takeoffEgm96, bGnd, bGeoidN);
+    const bAgl = bMsl - bGnd;
+    const aMsl = prevMsl, aAgl = prevAgl, aGnd = prevGnd, aHasGround = prevHasGround;
+    const dz = bMsl - aMsl;
     const dist3d = Math.hypot(horiz, dz);
     horizDistM += horiz; vertDistM += Math.abs(dz); totalDistM += dist3d;
 
-    const segSpeed = Math.max(0.5, posFinite(a.speedMs, fallbackSpeed));
+    const segSpeed = Math.max(0.5, a.useGlobalSpeed ? fallbackSpeed : posFinite(a.speedMs, fallbackSpeed));
     if (cumDist3d && cumDurSec) {
       cumDist3d[i + 1] = cumDist3d[i] + dist3d;
       cumDurSec[i + 1] = cumDurSec[i] + dist3d / segSpeed;
     }
 
     const turnOverhead = b.turnMode === 'coordinateTurn' || b.turnMode === 'toPointAndPassWithContinuityCurvature' ? 0.4 : 1.4;
-    const segDur = Math.max(horiz / segSpeed, dz >= 0 ? dz / maxAsc : Math.abs(dz) / maxDesc) + turnOverhead + estimateActionDurationSec(b);
-    estimatedDurationSec += segDur;
-    legAccumSec += segDur;
-    if (legAccumSec >= usableSec) { batterySplitWaypointIndices.push(i + 1); legAccumSec = 0; }
+    const legTravel = Math.max(horiz / segSpeed, dz >= 0 ? dz / maxAsc : Math.abs(dz) / maxDesc) + turnOverhead;
+    const actDur = estimateActionDurationSec(b);
+    estimatedDurationSec = addDur(addDur(estimatedDurationSec, legTravel), actDur);
+    legAccumSec = addDur(legAccumSec, legTravel);
+    recordSplits(i);
+    legAccumSec = addDur(legAccumSec, actDur);
+    recordSplits(i + 1);
 
-    if (validPair && horiz > 25 && (elevationGrid || interCount < MAX_INTER_SAMPLES)) {
-      const steps = Math.min(80, Math.ceil(horiz / 25)), brng = bearingDeg(a, b);
-      const aAlt = finiteOr(a.alt, 0), dAlt = finiteOr(b.alt, 0) - aAlt;
-      let worstLeg: ElevationSample | null = null;
-      for (let s = 1; s < steps; s++) {
-        const f = s / steps;
-        destinationPointInto(a.lng, a.lat, horiz * f, brng, scratch);
-        const prevMinAgl = minAglM;
-        const sample = sampleAt(scratch.lng, scratch.lat, aAlt + dAlt * f, cumDistM + dist3d * f);
-        if (interCount < MAX_INTER_SAMPLES) { elevationProfile.push(sample); interCount++; }
-        else if ((sample.aglM < prevMinAgl || sample.aglM < 15) && (!worstLeg || sample.aglM < worstLeg.aglM)) worstLeg = sample;
+    if (validPair && ((prepDem !== null && horiz >= 0.6) || (horiz > 25 && interCount < MAX_INTER_SAMPLES))) {
+      const useGreatCircle = !canUseLinearDemStep(a.lat, b.lat, horiz, prepDem ? prepDem.cellM : 25);
+      let dLng = b.lng - a.lng;
+      if (dLng > 180) dLng -= 360;
+      else if (dLng < -180) dLng += 360;
+      const dLat = b.lat - a.lat;
+      const lngShift = prepDem !== null && !useGreatCircle
+        ? findDemLegLngShift(a.lng, a.lat, b.lat, dLng, prepDem)
+        : 0;
+
+      if (prepDem === null || useGreatCircle || lngShift !== null) {
+        const steps = prepDem !== null
+          ? Math.max(2, Math.min(1000, Math.ceil(horiz / demStepM)))
+          : Math.min(80, Math.ceil(horiz / 25));
+        const brng = useGreatCircle ? bearingDeg(a, b) : 0;
+        const aAlt = finiteOr(a.alt, 0), dAlt = finiteOr(b.alt, 0) - aAlt;
+        const dMsl = bMsl - aMsl;
+        const chartStride = Math.max(1, Math.floor(steps / 40));
+        const emitChart = horiz > 25 && interCount < MAX_INTER_SAMPLES;
+        const legStartIdx = elevationProfile.length;
+        const endMinAgl = aHasGround && bHasGround ? Math.min(aAgl, bAgl) : aHasGround ? aAgl : bHasGround ? bAgl : Infinity;
+        let worstAgl = Infinity, worstPushed = false;
+        let wF = -1, wLng = 0, wLat = 0, wMsl = 0, wGnd = 0;
+
+        const aLngAligned = a.lng + (lngShift ?? 0);
+        const endLngAligned = aLngAligned + dLng;
+        const insideDem = prepDem !== null && !useGreatCircle &&
+          aLngAligned >= prepDem.minLng && aLngAligned <= prepDem.maxLng &&
+          endLngAligned >= prepDem.minLng && endLngAligned <= prepDem.maxLng &&
+          a.lat >= prepDem.minLat && a.lat <= prepDem.maxLat &&
+          b.lat >= prepDem.minLat && b.lat <= prepDem.maxLat;
+        const u0 = insideDem ? lngToDemU(prepDem!, aLngAligned) : 0;
+        const dU = insideDem ? lngToDemU(prepDem!, endLngAligned) - u0 : 0;
+        const v0 = insideDem ? latToDemV(prepDem!, a.lat) : 0;
+        const dV = insideDem ? latToDemV(prepDem!, b.lat) - v0 : 0;
+        const invSteps = 1 / steps;
+
+        if (insideDem && !prepDem!.isWgs84 && !emitChart) {
+          scanPreparedDemLegFastInto(
+            prepDem!, u0, dU, v0, dV, steps, isRealTimeSurface,
+            isRealTimeSurface ? aAlt : aMsl, isRealTimeSurface ? dAlt : dMsl, legScan,
+          );
+          if (legScan.hasSample) {
+            if (legScan.minMsl < minAltM) minAltM = legScan.minMsl;
+            if (legScan.maxMsl > maxAltM) maxAltM = legScan.maxMsl;
+            if (legScan.minAgl < minAglM) minAglM = legScan.minAgl;
+            worstAgl = legScan.minAgl;
+            wF = legScan.minAglStep * invSteps;
+            wMsl = legScan.minAglMsl;
+            wGnd = legScan.minAglGnd;
+          }
+        } else {
+          for (let s = 1; s < steps; s++) {
+            const f = s * invSteps;
+            let gnd: number;
+            let sLng = 0, sLat = 0;
+            if (insideDem) {
+              const raw = samplePreparedDemAtUVOrNaN(prepDem!, u0 + dU * f, v0 + dV * f);
+              if (Number.isNaN(raw)) continue;
+              if (prepDem!.isWgs84) {
+                sLng = wrapFastLng(a.lng + dLng * f);
+                sLat = a.lat + dLat * f;
+                gnd = raw - getEgm96UndulationM(sLat, sLng);
+              } else {
+                gnd = raw;
+              }
+            } else {
+              if (useGreatCircle) {
+                destinationPointInto(a.lng, a.lat, horiz * f, brng, scratch);
+                sLng = scratch.lng; sLat = scratch.lat;
+              } else {
+                sLng = wrapFastLng(a.lng + dLng * f);
+                sLat = a.lat + dLat * f;
+              }
+              if (prepDem !== null) {
+                gnd = samplePreparedDemEgm96OrNaN(prepDem, sLng, sLat);
+                if (Number.isNaN(gnd)) continue;
+              } else {
+                gnd = aGnd + (bGnd - aGnd) * f;
+              }
+            }
+
+            const flightMsl = isRealTimeSurface ? gnd + aAlt + dAlt * f : aMsl + dMsl * f;
+            const aglM = flightMsl - gnd;
+            if (flightMsl < minAltM) minAltM = flightMsl;
+            if (flightMsl > maxAltM) maxAltM = flightMsl;
+            if (aglM < minAglM) minAglM = aglM;
+
+            const pushChart = emitChart && interCount < MAX_INTER_SAMPLES && s % chartStride === 0;
+            if (pushChart) {
+              if (insideDem && !prepDem!.isWgs84) {
+                sLng = wrapFastLng(a.lng + dLng * f);
+                sLat = a.lat + dLat * f;
+              }
+              elevationProfile.push(
+                makeSample(cumDistM + dist3d * f, sLng, sLat, flightMsl, getEgm96UndulationM(sLat, sLng), gnd, aglM),
+              );
+              interCount++;
+            }
+            if (aglM < worstAgl) {
+              worstAgl = aglM;
+              worstPushed = pushChart;
+              if (!pushChart) {
+                wF = f; wMsl = flightMsl; wGnd = gnd;
+                if (!insideDem) { wLng = sLng; wLat = sLat; }
+              }
+            }
+          }
+        }
+        if (!worstPushed && worstAgl < Infinity && (worstAgl < endMinAgl - 0.5 || worstAgl < 15)) {
+          if (insideDem) {
+            wLng = wrapFastLng(a.lng + dLng * wF);
+            wLat = a.lat + dLat * wF;
+          }
+          const worstSample = makeSample(cumDistM + dist3d * wF, wLng, wLat, wMsl, getEgm96UndulationM(wLat, wLng), wGnd, worstAgl);
+          let insertPos = elevationProfile.length;
+          while (insertPos > legStartIdx && elevationProfile[insertPos - 1].distanceM > worstSample.distanceM) insertPos--;
+          if (insertPos === elevationProfile.length) elevationProfile.push(worstSample);
+          else elevationProfile.splice(insertPos, 0, worstSample);
+        }
       }
-      if (worstLeg) elevationProfile.push(worstLeg);
     }
 
     cumDistM += dist3d;
-    elevationProfile.push(sampleAt(b.lng, b.lat, b.alt, cumDistM, i + 1));
+    if (bHasGround) {
+      noteExtremes(bMsl, bAgl);
+      elevationProfile.push(makeSample(cumDistM, b.lng, b.lat, bMsl, bGeoidN, bGnd, bAgl, i + 1));
+    } else {
+      noteAlt(bMsl);
+    }
+    prevMsl = bMsl;
+    prevGnd = bGnd;
+    prevAgl = bAgl;
+    prevHasGround = bHasGround;
   }
 
   if (mission.config.finishAction === 'goHome') {
     const lastWp = waypoints[waypoints.length - 1];
     const rthH = isValidWgs84Coord(lastWp.lng, lastWp.lat) && isValidWgs84Coord(takeoff.lng, takeoff.lat) ? haversineDistanceM(lastWp, takeoff) : 0;
-    estimatedDurationSec += rthH > 1 && rthH < 50000 ? rthH / transitSpeed + 12 : 12;
+    const rthDur = rthH > 1 && rthH < 50000 ? rthH / transitSpeed + 12 : 12;
+    estimatedDurationSec = addDur(estimatedDurationSec, rthDur);
+    legAccumSec = addDur(legAccumSec, rthDur);
+    recordSplits(waypoints.length - 1);
   }
 
   let explicitPhotos = 0;
@@ -211,45 +392,44 @@ export function computeFlightStats(
   let photoCount = explicitPhotos;
   if (actionTriggers && actionTriggers.length > 0 && cumDist3d && cumDurSec) {
     for (const trig of actionTriggers) {
-      if (!isPhotoAction(trig.action.type)) continue;
+      if (!trig?.action || !isPhotoAction(trig.action.type)) continue;
+      if (!Number.isInteger(trig.startIndex) || !Number.isInteger(trig.endIndex)) continue;
       const s = Math.max(0, Math.min(waypoints.length - 1, trig.startIndex));
       const e = Math.max(s, Math.min(waypoints.length - 1, trig.endIndex));
       const span = trig.triggerType === 'multipleDistance' ? cumDist3d[e] - cumDist3d[s] : cumDurSec[e] - cumDurSec[s];
+      if (!Number.isFinite(span) || span < 0) continue;
       photoCount += Math.floor(span / Math.max(0.1, posFinite(trig.triggerParam, 10))) + 1;
     }
   } else if ((mission.type === 'mapping2d' || mission.type === 'mapping3d') && mission.areaParams) {
-    const ap = mission.areaParams;
-    const alt = resolveAreaAlt(ap, posFinite(ap.altitudeM, posFinite(mission.config.globalAltitudeM, 80)), drone.camera);
-    photoCount = estimateOverlapPhotos(alt, ap.frontOverlapPct, horizDistM, drone.camera, explicitPhotos);
+    const alt = resolveAreaAlt(mission.areaParams, mission.config.globalAltitudeM, drone.camera, 80);
+    photoCount = estimateOverlapPhotos(alt, mission.areaParams.frontOverlapPct, horizDistM, drone.camera, explicitPhotos);
   } else if (mission.type === 'mappingStrip' && mission.stripParams) {
-    const alt = Math.max(5, posFinite(mission.stripParams.altitudeM, posFinite(mission.config.globalAltitudeM, 80)));
+    const alt = sanitizeAltitudeM(mission.stripParams.altitudeM, mission.config.globalAltitudeM, 80);
     photoCount = estimateOverlapPhotos(alt, mission.stripParams.frontOverlapPct, horizDistM, drone.camera, explicitPhotos);
   }
 
   let gsdDistM: number;
-  const standoffParam =
-    mission.type === 'facade' ? mission.facadeParams?.standoffDistanceM
-    : mission.type === 'mappingPrism' || mission.type === 'mappingCylinder' ? mission.solidParams?.standoffDistanceM
-    : mission.type === 'surfaceInspect' ? mission.surfaceInspectParams?.standoffDistanceM
-    : undefined;
-  if (
-    (mission.type === 'facade' && mission.facadeParams) ||
-    ((mission.type === 'mappingPrism' || mission.type === 'mappingCylinder') && mission.solidParams) ||
-    (mission.type === 'surfaceInspect' && mission.surfaceInspectParams)
-  ) {
-    gsdDistM = Math.max(2, posFinite(standoffParam, 15));
+  if (mission.type === 'facade' && mission.facadeParams) {
+    gsdDistM = clamp(posFinite(mission.facadeParams.standoffDistanceM, 15), 3, MAX_PLANNER_ALTITUDE_M);
+  } else if ((mission.type === 'mappingPrism' || mission.type === 'mappingCylinder') && mission.solidParams) {
+    gsdDistM = clamp(posFinite(mission.solidParams.standoffDistanceM, 15), 3, MAX_PLANNER_ALTITUDE_M);
+  } else if (mission.type === 'surfaceInspect' && mission.surfaceInspectParams) {
+    const sp = mission.surfaceInspectParams;
+    gsdDistM = clamp(Math.max(3, posFinite(sp.minClearanceM, 3), posFinite(sp.standoffDistanceM, 12)), 3, MAX_PLANNER_ALTITUDE_M);
   } else if ((mission.type === 'mapping2d' || mission.type === 'mapping3d') && mission.areaParams) {
-    gsdDistM = resolveAreaAlt(mission.areaParams, posFinite(firstWp.alt, posFinite(mission.areaParams.altitudeM, 80)), drone.camera);
+    gsdDistM = resolveAreaAlt(mission.areaParams, mission.config.globalAltitudeM, drone.camera, posFinite(firstWp.alt, 80));
   } else if (mission.type === 'mappingStrip' && mission.stripParams) {
-    gsdDistM = Math.max(5, posFinite(mission.stripParams.altitudeM, 80));
-  } else {
+    gsdDistM = sanitizeAltitudeM(mission.stripParams.altitudeM, mission.config.globalAltitudeM, 80);
+  } else if (elevationProfile.length > 0) {
     let aglSum = 0;
     for (let i = 0; i < elevationProfile.length; i++) aglSum += Math.max(1, elevationProfile[i].aglM);
-    gsdDistM = aglSum / Math.max(1, elevationProfile.length);
+    gsdDistM = aglSum / elevationProfile.length;
+  } else {
+    gsdDistM = posFinite(mission.config.globalAltitudeM, 50);
   }
 
-  const safeDur = finiteNonNeg(estimatedDurationSec);
-  return {
+  const safeDur = clampDur(estimatedDurationSec);
+  const result: FlightStats = {
     totalDistanceM: Number(finiteNonNeg(totalDistM).toFixed(1)),
     horizontalDistanceM: Number(finiteNonNeg(horizDistM).toFixed(1)),
     verticalDistanceM: Number(finiteNonNeg(vertDistM).toFixed(1)),
@@ -266,4 +446,6 @@ export function computeFlightStats(
     batterySplitWaypointIndices,
     elevationProfile,
   };
+  if (trackCompiledTriggers) STATS_COMPILED_TRIGGERS.set(result, hasCompiledTriggers);
+  return result;
 }

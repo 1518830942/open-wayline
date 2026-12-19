@@ -4,8 +4,19 @@
  */
 
 export const utf8Encoder = new TextEncoder();
-export const utf8Decoder = new TextDecoder('utf-8');
+export const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 export const MAX_XML_NESTING_DEPTH = 256;
+
+const isAsciiXmlWsCode = (c: number): boolean => c === 32 || c === 9 || c === 10 || c === 13;
+
+/** Trims ONLY W3C XML 1.0 ASCII whitespace (SP, HTAB, LF, CR); preserves non-ASCII whitespace & U+FEFF. */
+export function trimAsciiXmlWs(str: string): string {
+  const len = str.length;
+  let start = 0, end = len;
+  while (start < end && isAsciiXmlWsCode(str.charCodeAt(start))) start++;
+  while (end > start && isAsciiXmlWsCode(str.charCodeAt(end - 1))) end--;
+  return start === 0 && end === len ? str : str.slice(start, end);
+}
 
 const FAST_SUSPECT_XML10_CHAR_RE =
   // eslint-disable-next-line no-control-regex
@@ -31,17 +42,37 @@ function hasIllegalC0Word(w: number): boolean {
   );
 }
 
-function hasIllegalUtf8Range(buf: Uint8Array, start: number, end: number, len: number): boolean {
-  for (let i = start; i < end; i++) {
-    const b = buf[i];
-    if (b < 0x20) { if (C0_ILLEGAL_TABLE[b]) return true; }
-    else if (b === 0xed && i + 2 < len && buf[i + 1] >= 0xa0 && buf[i + 1] <= 0xbf) return true;
-    else if (b === 0xef && i + 2 < len && buf[i + 1] === 0xbf && (buf[i + 2] === 0xbe || buf[i + 2] === 0xbf)) return true;
+function validateUtf8Range(buf: Uint8Array, start: number, end: number, len: number): number {
+  let i = start;
+  while (i < end) {
+    const b0 = buf[i];
+    if (b0 < 0x80) {
+      if (b0 < 0x20 && C0_ILLEGAL_TABLE[b0]) return -1;
+      i++;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len || (buf[i + 1] & 0xc0) !== 0x80) return -1;
+      i += 2;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 2 >= len) return -1;
+      const b1 = buf[i + 1], b2 = buf[i + 2];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return -1;
+      if ((b0 === 0xe0 && b1 < 0xa0) || (b0 === 0xed && b1 >= 0xa0)) return -1;
+      if (b0 === 0xef && b1 === 0xbf && (b2 === 0xbe || b2 === 0xbf)) return -1;
+      i += 3;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 3 >= len) return -1;
+      const b1 = buf[i + 1], b2 = buf[i + 2], b3 = buf[i + 3];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return -1;
+      if ((b0 === 0xf0 && b1 < 0x90) || (b0 === 0xf4 && b1 >= 0x90)) return -1;
+      i += 4;
+    } else {
+      return -1;
+    }
   }
-  return false;
+  return i;
 }
 
-/** 16-byte SWAR `Uint32Array` W3C XML 1.0 §2.2 UTF-8 byte validator (~5 GB/s, zero allocations). */
+/** 16-byte SWAR `Uint32Array` W3C XML 1.0 §2.2 + RFC 3629 UTF-8 byte validator (~5 GB/s, zero allocations). */
 export function hasIllegalXml10Utf8Bytes(buf: Uint8Array): boolean {
   const len = buf.length;
   let byteIdx = 0;
@@ -50,19 +81,27 @@ export function hasIllegalXml10Utf8Bytes(buf: Uint8Array): boolean {
     const u32 = new Uint32Array(buf.buffer, buf.byteOffset, u32Len);
     let wIdx = 0;
     const wLim = u32Len - 3;
+    const wLimBytes = wLim << 2;
     while (wIdx < wLim) {
       const w0 = u32[wIdx], w1 = u32[wIdx + 1], w2 = u32[wIdx + 2], w3 = u32[wIdx + 3];
       if (((w0 | w1 | w2 | w3) & 0x80808080) === 0) {
         const lo = ((w0 - 0x20202020) | (w1 - 0x20202020) | (w2 - 0x20202020) | (w3 - 0x20202020)) & 0x80808080;
         if (lo !== 0 && (hasIllegalC0Word(w0) || hasIllegalC0Word(w1) || hasIllegalC0Word(w2) || hasIllegalC0Word(w3))) return true;
-      } else if (hasIllegalUtf8Range(buf, wIdx << 2, (wIdx << 2) + 16, len)) {
-        return true;
+        wIdx += 4;
+      } else {
+        let cur = validateUtf8Range(buf, wIdx << 2, (wIdx + 4) << 2, len);
+        if (cur === -1) return true;
+        while (cur < wLimBytes && (cur & 15) !== 0) {
+          cur = validateUtf8Range(buf, cur, Math.min(len, (cur + 15) & ~15), len);
+          if (cur === -1) return true;
+        }
+        if (cur >= wLimBytes) { byteIdx = cur; return validateUtf8Range(buf, byteIdx, len, len) === -1; }
+        wIdx = cur >>> 2;
       }
-      wIdx += 4;
     }
     byteIdx = wIdx << 2;
   }
-  return hasIllegalUtf8Range(buf, byteIdx, len, len);
+  return validateUtf8Range(buf, byteIdx, len, len) === -1;
 }
 
 export const FREE_TEXT_STRING_TAGS = new Set([
@@ -72,15 +111,27 @@ export const FREE_TEXT_STRING_TAGS = new Set([
 ]);
 
 export const QUICK_NON_FINITE_SUBSTR_RE = /nan|infinity/i;
-const NON_FINITE_TOKEN_RE = /(?:^|[\s,])(?:NaN|[+-]?Infinity)(?=$|[\s,])/i;
+const NON_FINITE_TOKEN_RE = /(?:^|[ \t\r\n,])(?:NaN|[+-]?Infinity)(?=$|[ \t\r\n,])/i;
 
 export function hasNonFiniteLeafTokenFallback(xml: string): boolean {
-  if (!QUICK_NON_FINITE_SUBSTR_RE.test(xml)) return false;
-  const cleaned = xml.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '').replace(/<!--[\s\S]*?-->/g, '');
-  const leafTagRe = /<([A-Za-z_][\w:.-]*)(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>([^<]+)<\/\1>/g;
+  if (
+    !QUICK_NON_FINITE_SUBSTR_RE.test(xml) &&
+    !xml.includes('&') && !xml.includes('<![CDATA[') &&
+    !xml.includes('<!--') && !xml.includes('<?')
+  ) return false;
+  const cleaned = xml.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>/g, (m) =>
+    m.startsWith('<![CDATA[') ? m : '',
+  );
+  const leafTagRe = /<([A-Za-z_][\w:.-]*)(?:[ \t\r\n](?:[^>"']|"[^"]*"|'[^']*')*)?>((?:<!\[CDATA\[[\s\S]*?\]\]>|[^<])+)<\/\1>/g;
   let m: RegExpExecArray | null;
   while ((m = leafTagRe.exec(cleaned)) !== null) {
-    if (!FREE_TEXT_STRING_TAGS.has(m[1]) && NON_FINITE_TOKEN_RE.test(m[2])) return true;
+    if (FREE_TEXT_STRING_TAGS.has(m[1])) continue;
+    const raw = m[2];
+    const text = raw.includes('<![CDATA[')
+      ? raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>|([^<]+)/g, (_, cd: string | undefined, txt: string | undefined) =>
+        cd !== undefined ? cd : decodeXmlEntities(txt ?? ''))
+      : decodeXmlEntities(raw);
+    if (NON_FINITE_TOKEN_RE.test(text)) return true;
   }
   return false;
 }
@@ -113,7 +164,7 @@ export interface ParsedWpmlPlacemark extends OptStr<
 }
 
 export interface ParsedWpmlFolder extends OptStr<
-  | 'templateType' | 'executeHeightMode' | 'autoFlightSpeed' | 'facadeWaylineEnable'
+  | 'templateType' | 'templateId' | 'executeHeightMode' | 'autoFlightSpeed' | 'facadeWaylineEnable'
   | 'globalHeight' | 'globalWaypointTurnMode' | 'gimbalPitchMode' | 'coordHeightMode'
   | 'globalShootHeight' | 'orthoCameraOverlapH' | 'orthoCameraOverlapW' | 'direction'
   | 'margin' | 'elevationOptimizeEnable' | 'inclinedGimbalPitch' | 'inclinedFlightSpeed'
@@ -138,6 +189,7 @@ interface WpmlDocBase {
   kmlXmlns?: string;
   kmlXmlnsWpml?: string;
   hasDocument: boolean;
+  hasInvalidNesting?: boolean;
   missionConfig: ParsedWpmlMissionConfig;
 }
 
@@ -162,8 +214,9 @@ export type WpmlWellFormedResult =
 export type WpmlParseResult = ScanParseResult<ParsedWpmlRoot>;
 
 export const COMP_TURN_OTHER = 0, COMP_TURN_STOP_DISCONT = 1, COMP_TURN_STOP_CONT = 2, COMP_TURN_PASS_CONT = 3, COMP_TURN_COORD = 4;
+export const COMP_HEAD_NONE = 0, COMP_HEAD_TOWARD_POI = 1, COMP_HEAD_TOWARDS_POI = 2, COMP_HEAD_VALID = 3, COMP_HEAD_INVALID = 4;
 export const COMP_TRIG_EMPTY = 0, COMP_TRIG_REACH = 1, COMP_TRIG_BETWEEN = 2, COMP_TRIG_MULT_DIST = 3, COMP_TRIG_MULT_TIME = 4, COMP_TRIG_OTHER = 5;
-export const COMP_ACT_OTHER = 0, COMP_ACT_GIMBAL_ROTATE = 1, COMP_ACT_GIMBAL_EVENLY = 2, COMP_ACT_ORIENTED_SHOOT = 3, COMP_ACT_ACCURATE_SHOOT = 4, COMP_ACT_ZOOM = 5;
+export const COMP_ACT_OTHER = 0, COMP_ACT_GIMBAL_ROTATE = 1, COMP_ACT_GIMBAL_EVENLY = 2, COMP_ACT_ORIENTED_SHOOT = 3, COMP_ACT_ACCURATE_SHOOT = 4, COMP_ACT_ZOOM = 5, COMP_ACT_OTHER_VALID = 6;
 
 type CompF64Field =
   | 'wpIndexVals' | 'wpLngs' | 'wpLats' | 'wpExecHeights' | 'wpSpeeds' | 'wpDampings'
@@ -172,10 +225,10 @@ type CompF64Field =
 
 type CompI32Field =
   | 'wpIndexStarts' | 'wpIndexEnds' | 'wpSpeedStarts' | 'wpSpeedEnds'
-  | 'wpTurnStarts' | 'wpTurnEnds' | 'wpPoiStarts' | 'wpPoiEnds'
+  | 'wpTurnStarts' | 'wpTurnEnds' | 'wpHeadStarts' | 'wpHeadEnds' | 'wpPoiStarts' | 'wpPoiEnds'
   | 'pmAgOrder' | 'agWpIdx' | 'agIdStarts' | 'agIdEnds'
   | 'agTriggerStarts' | 'agTriggerEnds' | 'agActStart' | 'agActCount'
-  | 'actFocalStarts' | 'actFocalEnds' | 'actMd5Starts' | 'actMd5Ends';
+  | 'actFuncStarts' | 'actFuncEnds' | 'actFocalStarts' | 'actFocalEnds' | 'actMd5Starts' | 'actMd5Ends';
 
 type CompU8Field =
   | 'wpCoordValid' | 'wpTurnModes' | 'wpHeadingPoi' | 'wpPoiValid' | 'wpHasGimbalHeading'
@@ -186,6 +239,8 @@ export interface ComplianceWaylinesFolder
   extends Record<CompF64Field, Float64Array>,
     Record<CompI32Field, Int32Array>,
     Record<CompU8Field, Uint8Array> {
+  templateId?: string;
+  waylineId?: string;
   executeHeightMode?: string;
   autoFlightSpeed?: string;
   pmCount: number;
@@ -194,6 +249,7 @@ export interface ComplianceWaylinesFolder
   folderAgOrder: number[];
   actCount: number;
   decodedOverrides: string[] | null;
+  extraGimbalChecks: Array<readonly [number, number, boolean, number]> | null;
 }
 
 export interface ComplianceWaylinesDoc extends WpmlDocBase {
@@ -202,13 +258,13 @@ export interface ComplianceWaylinesDoc extends WpmlDocBase {
 
 export type WpmlComplianceParseResult = ScanParseResult<ComplianceWaylinesDoc>;
 
-// Byte tables (BYTE_FLAGS: bit 0 NameChar, bit 1 QNameStart, bit 2 ':', bit 3 whitespace)
+// Byte tables (BYTE_FLAGS: bit 0 NameChar, bit 1 QNameStart, bit 2 ':', bit 3 whitespace; ASCII-only in fast tables)
 const BYTE_FLAGS = new Uint8Array(256);
 const QNAME_START = new Uint8Array(256);
 const QNAME_NO_COLON = new Uint8Array(256);
 for (const ws of [9, 10, 13, 32]) BYTE_FLAGS[ws] = 8;
 for (const [lo, hi, isStart] of [
-  [65, 90, 1], [97, 122, 1], [95, 95, 1], [0xc0, 0xf7, 1], [48, 57, 0], [45, 46, 0], [0x80, 0xbf, 0],
+  [65, 90, 1], [97, 122, 1], [95, 95, 1], [48, 57, 0], [45, 46, 0],
 ] as const) {
   for (let c = lo; c <= hi; c++) {
     BYTE_FLAGS[c] = isStart ? 3 : 1;
@@ -256,8 +312,8 @@ function asciiFromBytesFast(buf: Uint8Array, s: number, len: number): string {
 }
 
 function decodeTrimmedLeafBytes(buf: Uint8Array, start: number, end: number): string {
-  while (start < end && buf[start] <= 32) start++;
-  while (end > start && buf[end - 1] <= 32) end--;
+  while (start < end && (BYTE_FLAGS[buf[start]] & 8) !== 0) start++;
+  while (end > start && (BYTE_FLAGS[buf[end - 1]] & 8) !== 0) end--;
   const len = end - start;
   if (len <= 0) return '';
 
@@ -301,10 +357,10 @@ function decodeTrimmedLeafBytes(buf: Uint8Array, start: number, end: number): st
 function decodeLeafValue(buf: Uint8Array, s: number, e: number, flags: number, vBuf: string | null): string {
   if (vBuf !== null) {
     const tail = utf8Decoder.decode(buf.subarray(s, e));
-    return (vBuf + ((flags & 2) !== 0 ? decodeXmlEntities(tail) : tail)).trim();
+    return trimAsciiXmlWs(vBuf + ((flags & 2) !== 0 ? decodeXmlEntities(tail) : tail));
   }
   return (flags & 2) !== 0
-    ? decodeXmlEntities(decodeTrimmedLeafBytes(buf, s, e)).trim()
+    ? trimAsciiXmlWs(decodeXmlEntities(decodeTrimmedLeafBytes(buf, s, e)))
     : decodeTrimmedLeafBytes(buf, s, e);
 }
 
@@ -318,22 +374,80 @@ const skipWs = (buf: Uint8Array, cur: number, len: number): number => {
   return cur;
 };
 
+function isXml10NonAsciiNameCp(cp: number, isStart: boolean): boolean {
+  if (
+    (cp >= 0xc0 && cp <= 0xd6) || (cp >= 0xd8 && cp <= 0xf6) || (cp >= 0xf8 && cp <= 0x2ff) ||
+    (cp >= 0x370 && cp <= 0x37d) || (cp >= 0x37f && cp <= 0x1fff) || cp === 0x200c || cp === 0x200d ||
+    (cp >= 0x2070 && cp <= 0x218f) || (cp >= 0x2c00 && cp <= 0x2fef) || (cp >= 0x3001 && cp <= 0xd7ff) ||
+    (cp >= 0xf900 && cp <= 0xfdcf) || (cp >= 0xfdf0 && cp <= 0xfffd) || (cp >= 0x10000 && cp <= 0xeffff)
+  ) return true;
+  return !isStart && (cp === 0xb7 || (cp >= 0x300 && cp <= 0x36f) || cp === 0x203f || cp === 0x2040);
+}
+
+function scanNonAsciiNameChar(buf: Uint8Array, i: number, limit: number, isStart: boolean): number {
+  const b0 = buf[i];
+  let cp: number, next: number;
+  if (b0 >= 0xc2 && b0 <= 0xdf) {
+    if (i + 1 >= limit || (buf[i + 1] & 0xc0) !== 0x80) return -1;
+    cp = ((b0 & 0x1f) << 6) | (buf[i + 1] & 0x3f);
+    next = i + 2;
+  } else if (b0 >= 0xe0 && b0 <= 0xef) {
+    if (i + 2 >= limit) return -1;
+    const b1 = buf[i + 1], b2 = buf[i + 2];
+    if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return -1;
+    if ((b0 === 0xe0 && b1 < 0xa0) || (b0 === 0xed && b1 >= 0xa0)) return -1;
+    cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+    next = i + 3;
+  } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+    if (i + 3 >= limit) return -1;
+    const b1 = buf[i + 1], b2 = buf[i + 2], b3 = buf[i + 3];
+    if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return -1;
+    if ((b0 === 0xf0 && b1 < 0x90) || (b0 === 0xf4 && b1 >= 0x90)) return -1;
+    cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+    next = i + 4;
+  } else {
+    return -1;
+  }
+  return isXml10NonAsciiNameCp(cp, isStart) ? next : -1;
+}
+
 function scanQNameSegment(buf: Uint8Array, i: number, limit: number): number {
-  while (
-    i + 4 <= limit &&
-    (QNAME_NO_COLON[buf[i]] & QNAME_NO_COLON[buf[i + 1]] & QNAME_NO_COLON[buf[i + 2]] & QNAME_NO_COLON[buf[i + 3]]) !== 0
-  ) i += 4;
-  while (i < limit && QNAME_NO_COLON[buf[i]] !== 0) i++;
-  return i;
+  for (;;) {
+    while (
+      i + 4 <= limit &&
+      (QNAME_NO_COLON[buf[i]] & QNAME_NO_COLON[buf[i + 1]] & QNAME_NO_COLON[buf[i + 2]] & QNAME_NO_COLON[buf[i + 3]]) !== 0
+    ) i += 4;
+    while (i < limit && QNAME_NO_COLON[buf[i]] !== 0) i++;
+    if (i < limit && buf[i] >= 0x80) {
+      const next = scanNonAsciiNameChar(buf, i, limit, false);
+      if (next === -1) return -1;
+      i = next;
+      continue;
+    }
+    return i;
+  }
+}
+
+function scanNcNameBytes(buf: Uint8Array, start: number, limit: number): number {
+  if (start >= limit) return -1;
+  const c0 = buf[start];
+  let i: number;
+  if (c0 < 0x80) {
+    if (QNAME_START[c0] === 0) return -1;
+    i = start + 1;
+  } else {
+    i = scanNonAsciiNameChar(buf, start, limit, true);
+    if (i === -1) return -1;
+  }
+  return scanQNameSegment(buf, i, limit);
 }
 
 function scanXmlQNameBytes(buf: Uint8Array, start: number, limit: number): number {
-  if (start >= limit || QNAME_START[buf[start]] === 0) return -1;
-  let i = scanQNameSegment(buf, start + 1, limit);
+  let i = scanNcNameBytes(buf, start, limit);
+  if (i === -1) return -1;
   if (i < limit && buf[i] === 58) {
-    const afterColon = i + 1;
-    i = scanQNameSegment(buf, afterColon, limit);
-    if (i === afterColon || (i < limit && buf[i] === 58)) return -1;
+    i = scanNcNameBytes(buf, i + 1, limit);
+    if (i === -1 || (i < limit && buf[i] === 58)) return -1;
   }
   return i;
 }
@@ -438,13 +552,13 @@ function matchAsciiLower(buf: Uint8Array, start: number, lit: string): boolean {
   return true;
 }
 
-/** Zero-alloc exact matcher for `(?:^|[\s,])(?:NaN|[+-]?Infinity)(?=$|[\s,])/i`. */
+/** Zero-alloc exact matcher for `(?:^|[ \t\r\n,])(?:NaN|[+-]?Infinity)(?=$|[ \t\r\n,])/i`. */
 function hasNonFiniteTokenInBytes(buf: Uint8Array, start: number, end: number): boolean {
   let i = start;
   while (i < end) {
-    while (i < end && (buf[i] <= 32 || buf[i] === 44)) i++;
+    while (i < end && ((BYTE_FLAGS[buf[i]] & 8) !== 0 || buf[i] === 44)) i++;
     const tokStart = i;
-    while (i < end && buf[i] > 32 && buf[i] !== 44) i++;
+    while (i < end && (BYTE_FLAGS[buf[i]] & 8) === 0 && buf[i] !== 44) i++;
     const tokLen = i - tokStart;
     if (tokLen === 3 && matchAsciiLower(buf, tokStart, 'nan')) return true;
     if (tokLen === 8 || tokLen === 9) {
@@ -456,13 +570,18 @@ function hasNonFiniteTokenInBytes(buf: Uint8Array, start: number, end: number): 
   return false;
 }
 
+const isLegalXml10Cp = (cp: number): boolean =>
+  cp === 0x9 || cp === 0xa || cp === 0xd ||
+  (cp >= 0x20 && cp <= 0xd7ff) || (cp >= 0xe000 && cp <= 0xfffd) ||
+  (cp >= 0x10000 && cp <= 0x10ffff);
+
 function validateEntitiesInBytes(buf: Uint8Array, start: number, end: number): string | null {
   let idx = buf.indexOf(38, start);
   while (idx !== -1 && idx < end) {
     const semi = buf.indexOf(59, idx + 1);
     if (semi === -1 || semi >= end || semi === idx + 1) return 'Unescaped "&" or unclosed entity reference';
     if (buf[idx + 1] === 35) {
-      const isHex = buf[idx + 2] === 120 || buf[idx + 2] === 88;
+      const isHex = buf[idx + 2] === 120;
       const digStart = idx + (isHex ? 3 : 2);
       if (semi === digStart) return isHex ? 'Empty hex character reference' : 'Empty decimal character reference';
       let cp = 0;
@@ -473,8 +592,7 @@ function validateEntitiesInBytes(buf: Uint8Array, start: number, end: number): s
         if (v === -1) return isHex ? 'Invalid hex digit in character reference' : 'Invalid digit in decimal character reference';
         if ((cp = cp * base + v) > 0x10ffff) return 'Character reference out of Unicode range';
       }
-      const validCp = cp === 9 || cp === 10 || cp === 13 || (cp >= 0x20 && cp <= 0xd7ff) || (cp >= 0xe000 && cp <= 0xfffd) || cp >= 0x10000;
-      if (!validCp) return `Illegal XML 1.0 character reference &#${cp};`;
+      if (!isLegalXml10Cp(cp)) return `Illegal XML 1.0 character reference &#${cp};`;
     } else {
       const elen = semi - (idx + 1);
       const ok =
@@ -498,9 +616,24 @@ export function decodeXmlEntities(str: string): string {
     out += str.slice(last, amp);
     const semi = str.indexOf(';', amp + 1);
     if (semi === -1) return out + str.slice(amp);
+    const nextAmp = str.indexOf('&', amp + 1);
+    if (nextAmp !== -1 && nextAmp < semi) {
+      out += str.slice(amp, nextAmp);
+      last = nextAmp;
+      amp = nextAmp;
+      continue;
+    }
     if (str.charCodeAt(amp + 1) === 35) {
-      const isHex = str.charCodeAt(amp + 2) === 120 || str.charCodeAt(amp + 2) === 88;
-      out += String.fromCodePoint(parseInt(str.slice(amp + (isHex ? 3 : 2), semi), isHex ? 16 : 10));
+      const isHex = str.charCodeAt(amp + 2) === 120;
+      const digStart = amp + (isHex ? 3 : 2);
+      let cp = 0, valid = digStart < semi;
+      const base = isHex ? 16 : 10;
+      for (let k = digStart; valid && k < semi; k++) {
+        const d = str.charCodeAt(k);
+        const v = d >= 48 && d <= 57 ? d - 48 : isHex && d >= 65 && d <= 70 ? d - 55 : isHex && d >= 97 && d <= 102 ? d - 87 : -1;
+        if (v === -1 || (cp = cp * base + v) > 0x10ffff) valid = false;
+      }
+      out += valid && isLegalXml10Cp(cp) ? String.fromCodePoint(cp) : str.slice(amp, semi + 1);
     } else {
       const name = str.slice(amp + 1, semi);
       out += NAMED_XML_ENTITIES[name] ?? `&${name};`;
@@ -512,16 +645,59 @@ export function decodeXmlEntities(str: string): string {
 }
 
 const POW10_TABLE = [1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+export const STRICT_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+export function parseStrictDecimal(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const s = trimAsciiXmlWs(raw);
+  if (!s || !STRICT_DECIMAL_RE.test(s)) return null;
+  const n = +s;
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Strict XML 1.0 unsigned decimal integer parser: ASCII digits `'0'..'9'` only after XML 1.0 WS trim. */
+export function parseStrictUnsignedInt(raw: string | undefined): number | null {
+  if (!raw) return null;
+  let start = 0, end = raw.length;
+  while (start < end && isAsciiXmlWsCode(raw.charCodeAt(start))) start++;
+  while (end > start && isAsciiXmlWsCode(raw.charCodeAt(end - 1))) end--;
+  if (start >= end) return null;
+  let val = 0;
+  for (let i = start; i < end; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 48 || c > 57) return null;
+    val = val * 10 + (c - 48);
+    if (!Number.isSafeInteger(val)) return null;
+  }
+  return val;
+}
+
+/** Zero-allocation strict unsigned decimal integer byte parser returning `NaN` on any invalid token. */
+export function parseStrictUnsignedIntBytes(buf: Uint8Array, start: number, end: number): number {
+  while (start < end && (BYTE_FLAGS[buf[start]] & 8) !== 0) start++;
+  while (end > start && (BYTE_FLAGS[buf[end - 1]] & 8) !== 0) end--;
+  if (start >= end) return NaN;
+  let val = 0;
+  for (let i = start; i < end; i++) {
+    const c = buf[i];
+    if (c < 48 || c > 57) return NaN;
+    val = val * 10 + (c - 48);
+    if (!Number.isSafeInteger(val)) return NaN;
+  }
+  return val;
+}
 
 function parseStrictNumberFallback(buf: Uint8Array, start: number, end: number): number {
-  const n = +decodeTrimmedLeafBytes(buf, start, end);
+  const s = decodeTrimmedLeafBytes(buf, start, end);
+  if (!STRICT_DECIMAL_RE.test(s)) return NaN;
+  const n = +s;
   return Number.isFinite(n) ? n : NaN;
 }
 
-/** Zero-allocation IEEE-754 ASCII byte float parser matching `+str.trim()`. */
+/** Zero-allocation IEEE-754 strict XML decimal/scientific ASCII byte float parser. */
 export function parseStrictNumberBytes(buf: Uint8Array, start: number, end: number): number {
-  while (start < end && buf[start] <= 32) start++;
-  while (end > start && buf[end - 1] <= 32) end--;
+  while (start < end && (BYTE_FLAGS[buf[start]] & 8) !== 0) start++;
+  while (end > start && (BYTE_FLAGS[buf[end - 1]] & 8) !== 0) end--;
   if (end <= start) return NaN;
   let i = start, neg = false;
   if (buf[i] === 45) { neg = true; i++; }
@@ -537,7 +713,7 @@ export function parseStrictNumberBytes(buf: Uint8Array, start: number, end: numb
       if (seenDot) fracDigits++;
     } else if (c === 46 && !seenDot) {
       seenDot = true;
-    } else if (c === 101 || c === 69 || c === 120 || c === 88) {
+    } else if (c === 101 || c === 69) {
       return parseStrictNumberFallback(buf, start, end);
     } else {
       return NaN;
@@ -558,31 +734,47 @@ function isValidLngLat(lng: number, lat: number): boolean {
   return Number.isFinite(lng) && Number.isFinite(lat) && lng >= -180 && lng <= 180 && lat >= -90 && lat <= 90;
 }
 
-/** Parses `a,b[,...]` into `out[0..1]`; returns index of 2nd comma (-1 if absent) or -2 if no 1st comma. */
-function parseCommaPair(buf: Uint8Array, start: number, end: number, out: Float64Array): number {
+/** Parses `a,b[,...]` into `out[0..1]`; returns index of 2nd comma (-1 if absent) or -2 on syntax failure. */
+function parseCommaPair(buf: Uint8Array, start: number, end: number, out: Float64Array, forbidCommaWs = false): number {
   const c1 = findByteInRange(buf, 44, start, end);
   if (c1 === -1) return -2;
+  if (
+    forbidCommaWs &&
+    (c1 <= start || c1 + 1 >= end || (BYTE_FLAGS[buf[c1 - 1]] & 8) !== 0 || (BYTE_FLAGS[buf[c1 + 1]] & 8) !== 0)
+  ) {
+    return -2;
+  }
   const c2 = findByteInRange(buf, 44, c1 + 1, end);
+  if (
+    forbidCommaWs && c2 !== -1 &&
+    (c2 <= c1 + 1 || c2 + 1 >= end || (BYTE_FLAGS[buf[c2 - 1]] & 8) !== 0 || (BYTE_FLAGS[buf[c2 + 1]] & 8) !== 0)
+  ) {
+    return -2;
+  }
   out[0] = parseStrictNumberBytes(buf, start, c1);
   out[1] = parseStrictNumberBytes(buf, c1 + 1, c2 === -1 ? end : c2);
   return c2;
 }
 
 function parseLngLatPairBytes(buf: Uint8Array, start: number, end: number, outPair: Float64Array): boolean {
-  return parseCommaPair(buf, start, end, outPair) !== -2 && isValidLngLat(outPair[0], outPair[1]);
+  while (start < end && (BYTE_FLAGS[buf[start]] & 8) !== 0) start++;
+  while (end > start && (BYTE_FLAGS[buf[end - 1]] & 8) !== 0) end--;
+  if (start >= end) return false;
+  const c2 = parseCommaPair(buf, start, end, outPair, true);
+  if (c2 === -2 || !isValidLngLat(outPair[0], outPair[1])) return false;
+  if (c2 !== -1 && (findByteInRange(buf, 44, c2 + 1, end) !== -1 || !Number.isFinite(parseStrictNumberBytes(buf, c2 + 1, end)))) {
+    return false;
+  }
+  return true;
 }
 
 function isValidLatLngAltBytes(buf: Uint8Array, start: number, end: number, scratch: Float64Array): boolean {
-  while (start < end && buf[start] <= 32) start++;
-  while (end > start && buf[end - 1] <= 32) end--;
+  while (start < end && (BYTE_FLAGS[buf[start]] & 8) !== 0) start++;
+  while (end > start && (BYTE_FLAGS[buf[end - 1]] & 8) !== 0) end--;
   if (start >= end) return false;
   const c2 = parseCommaPair(buf, start, end, scratch);
-  if (c2 === -2 || !isValidLngLat(scratch[1], scratch[0])) return false;
-  if (c2 !== -1) {
-    const c3 = findByteInRange(buf, 44, c2 + 1, end);
-    if (!Number.isFinite(parseStrictNumberBytes(buf, c2 + 1, c3 === -1 ? end : c3))) return false;
-  }
-  return true;
+  if (c2 < 0 || !isValidLngLat(scratch[1], scratch[0])) return false;
+  return findByteInRange(buf, 44, c2 + 1, end) === -1 && Number.isFinite(parseStrictNumberBytes(buf, c2 + 1, end));
 }
 
 // Data-driven WPML Tag Registry: O(1) length-bucketed byte matching + scope/property dispatch
@@ -596,20 +788,23 @@ const F_COORD = 32, F_OVERLAP = 64, F_POINT = 128, F_LINE = 256, F_RING = 512;
 const F_TURN = 1024, F_HEAD = 2048, F_GIMB = 4096, F_TRIG = 8192, F_APARAM = 16384;
 const F_FOLDER = 32768, F_PM = 65536, F_AG = 131072, F_ACT = 262144;
 const PM_SUB_MASK = F_POINT | F_LINE | F_RING | F_TURN | F_HEAD | F_GIMB;
-const COMP_PM_SUB_MASK = F_POINT | F_TURN | F_HEAD | F_GIMB;
+const SKIP_CONTAINER_MASK = F_FOLDER | F_PM | F_AG | F_ACT | F_TRIG | F_APARAM | PM_SUB_MASK;
 
 interface TagByteEntry { readonly bytes: Uint8Array; readonly id: number; readonly c0: number; readonly cMid: number; readonly cEnd: number; }
 const TAGS_BY_LEN: Array<TagByteEntry[] | undefined> = [];
+const CONTAINER_TAGS_BY_LEN: Array<TagByteEntry[] | undefined> = [];
 const TAG_SCOPE = new Uint8Array(128);
 const TAG_PROP: string[] = [''];
-const TAG_CTX_BIT = new Uint16Array(32);
+const TAG_CTX_BIT = new Uint32Array(32);
 let nextTagId = 1;
 
 function regTag(name: string, scope = SC_NONE, prop?: string, ctxBit = 0): number {
   const id = nextTagId++;
   const bytes = utf8Encoder.encode(name);
   const l = bytes.length;
-  (TAGS_BY_LEN[l] ??= []).push({ bytes, id, c0: bytes[0], cMid: bytes[l >> 1], cEnd: bytes[l - 1] });
+  const entry: TagByteEntry = { bytes, id, c0: bytes[0], cMid: bytes[l >> 1], cEnd: bytes[l - 1] };
+  (TAGS_BY_LEN[l] ??= []).push(entry);
+  if ((ctxBit & SKIP_CONTAINER_MASK) !== 0) (CONTAINER_TAGS_BY_LEN[l] ??= []).push(entry);
   TAG_SCOPE[id] = scope;
   TAG_PROP[id] = prop ?? (scope === SC_NONE ? '' : name.startsWith('wpml:') ? name.slice(5) : name);
   if (ctxBit !== 0) TAG_CTX_BIT[id] = ctxBit;
@@ -626,8 +821,12 @@ function regWpmlLeaves(scope: number, spec: string): number[] {
 
 // Structural container tags (1..21)
 const TAG_OTHER = 0;
-const [TAG_KML, TAG_DOCUMENT, TAG_EXTENDED_DATA, TAG_DATA, TAG_FOLDER, TAG_PLACEMARK, TAG_ACTION_GROUP, TAG_ACTION] =
-  ['kml', 'Document', 'ExtendedData', 'Data', 'Folder', 'Placemark', 'wpml:actionGroup', 'wpml:action'].map((n) => regTag(n));
+const [TAG_KML, TAG_DOCUMENT, TAG_EXTENDED_DATA, TAG_DATA, TAG_FOLDER, TAG_PLACEMARK, TAG_ACTION_GROUP, TAG_ACTION] = (
+  [
+    ['kml', 0], ['Document', F_DOC], ['ExtendedData', F_EXT], ['Data', 0],
+    ['Folder', F_FOLDER], ['Placemark', F_PM], ['wpml:actionGroup', F_AG], ['wpml:action', F_ACT],
+  ] as const
+).map(([n, bit]) => regTag(n, SC_NONE, '', bit));
 const [
   TAG_MISSION_CONFIG, TAG_DRONE_INFO, TAG_PAYLOAD_INFO, TAG_COORD_SYS_PARAM, TAG_OVERLAP,
   TAG_POINT, TAG_LINE_STRING, TAG_LINEAR_RING, TAG_TURN_PARAM, TAG_HEADING_PARAM,
@@ -647,14 +846,17 @@ const FIRST_LEAF_TAG_ID = nextTagId;
 // Named leaf tags referenced directly by validator/compliance/coordinates
 const TAG_VALUE = regTag('value');
 const TAG_COORDINATES = regTag('coordinates');
-const [TAG_EXECUTE_HEIGHT_MODE, TAG_AUTO_FLIGHT_SPEED] = regWpmlLeaves(SC_FOLDER, 'executeHeightMode autoFlightSpeed');
+const [TAG_TEMPLATE_ID, TAG_WAYLINE_ID, TAG_EXECUTE_HEIGHT_MODE, TAG_AUTO_FLIGHT_SPEED] = regWpmlLeaves(
+  SC_FOLDER,
+  'templateId waylineId executeHeightMode autoFlightSpeed',
+);
 const [TAG_WP_TURN_MODE, TAG_WP_TURN_DAMPING] = regWpmlLeaves(SC_TURN, 'waypointTurnMode:turnMode waypointTurnDampingDist:turnDampingDist');
 const [TAG_WP_HEADING_MODE, TAG_WP_POI_POINT] = regWpmlLeaves(SC_HEADING, 'waypointHeadingMode:headingMode waypointPoiPoint:poiPoint');
 const [TAG_WP_GIMBAL_PITCH, TAG_WP_GIMBAL_YAW] = regWpmlLeaves(SC_GIMBAL, 'waypointGimbalPitchAngle:gimbalPitchAngle waypointGimbalYawAngle:gimbalYawAngle');
 const [TAG_INDEX, TAG_EXECUTE_HEIGHT, TAG_WAYPOINT_SPEED] = regWpmlLeaves(SC_PM, 'index executeHeight waypointSpeed');
 const [TAG_ACTION_GROUP_ID, TAG_ACTION_GROUP_START, TAG_ACTION_GROUP_END] = regWpmlLeaves(SC_ACT_GRP, 'actionGroupId actionGroupStartIndex actionGroupEndIndex');
 const [TAG_ACTION_TRIGGER_TYPE, TAG_ACTION_TRIGGER_PARAM] = regWpmlLeaves(SC_ACT_TRIG, 'actionTriggerType actionTriggerParam');
-const [TAG_ACTION_FUNC] = regWpmlLeaves(SC_ACT, 'actionActuatorFunc:func');
+const [TAG_ACTION_ID, TAG_ACTION_FUNC] = regWpmlLeaves(SC_ACT, 'actionId actionActuatorFunc:func');
 const [
   TAG_ACT_PITCH_EN, TAG_ACT_PITCH_ANG, TAG_ACT_YAW_EN, TAG_ACT_YAW_ANG,
   TAG_ACT_FOCAL_LEN, TAG_ACT_USE_FOCAL_FACTOR, TAG_ACT_ORIENTED_MD5,
@@ -680,20 +882,43 @@ for (const [scope, spec] of [
   regWpmlLeaves(scope, spec);
 }
 
-function classifyWpmlTagBytes(buf: Uint8Array, nameStart: number, nameLen: number): number {
-  if (nameLen >= TAGS_BY_LEN.length) return TAG_OTHER;
-  const bucket = TAGS_BY_LEN[nameLen];
-  if (bucket === undefined) return TAG_OTHER;
-  const c0 = buf[nameStart], cMid = buf[nameStart + (nameLen >> 1)], cEnd = buf[nameStart + nameLen - 1];
-  outer: for (let b = 0; b < bucket.length; b++) {
-    const entry = bucket[b];
-    if (entry.c0 !== c0 || entry.cEnd !== cEnd || entry.cMid !== cMid) continue;
-    const tb = entry.bytes;
-    for (let k = 1; k < nameLen - 1; k++) if (buf[nameStart + k] !== tb[k]) continue outer;
-    return entry.id;
+function matchPrefixedKmlContainer(buf: Uint8Array, s: number, len: number): number {
+  const last = buf[s + len - 1];
+  if (last === 107) {
+    if (len > 10 && buf[s + len - 10] === 58 && buf[s + len - 9] === 80 && matchLitBytes(buf, s + len - 9, 9, 'Placemark')) return TAG_PLACEMARK;
+  } else if (last === 114) {
+    if (len > 7 && buf[s + len - 7] === 58 && buf[s + len - 6] === 70 && matchLitBytes(buf, s + len - 6, 6, 'Folder')) return TAG_FOLDER;
+  } else if (last === 116) {
+    if (len > 6 && buf[s + len - 6] === 58 && buf[s + len - 5] === 80 && matchLitBytes(buf, s + len - 5, 5, 'Point')) return TAG_POINT;
+  } else if (last === 103 && len > 11 && buf[s + len - 11] === 58 && buf[s + len - 10] === 76) {
+    if (matchLitBytes(buf, s + len - 10, 10, 'LineString')) return TAG_LINE_STRING;
+    if (matchLitBytes(buf, s + len - 10, 10, 'LinearRing')) return TAG_LINEAR_RING;
   }
   return TAG_OTHER;
 }
+
+function lookupTagTable(table: Array<TagByteEntry[] | undefined>, buf: Uint8Array, nameStart: number, nameLen: number): number {
+  if (nameLen < table.length) {
+    const bucket = table[nameLen];
+    if (bucket !== undefined) {
+      const c0 = buf[nameStart], cMid = buf[nameStart + (nameLen >> 1)], cEnd = buf[nameStart + nameLen - 1];
+      outer: for (let b = 0; b < bucket.length; b++) {
+        const entry = bucket[b];
+        if (entry.c0 !== c0 || entry.cEnd !== cEnd || entry.cMid !== cMid) continue;
+        const tb = entry.bytes;
+        for (let k = 1; k < nameLen - 1; k++) if (buf[nameStart + k] !== tb[k]) continue outer;
+        return entry.id;
+      }
+    }
+  }
+  return matchPrefixedKmlContainer(buf, nameStart, nameLen);
+}
+
+const classifyWpmlTagBytes = (buf: Uint8Array, nameStart: number, nameLen: number): number =>
+  lookupTagTable(TAGS_BY_LEN, buf, nameStart, nameLen);
+
+const classifyContainerTagBytes = (buf: Uint8Array, nameStart: number, nameLen: number): number =>
+  lookupTagTable(CONTAINER_TAGS_BY_LEN, buf, nameStart, nameLen);
 
 const assignScopedProp = (target: object, scope: number, tagId: number, val: string): void => {
   if (TAG_SCOPE[tagId] === scope) (target as Record<string, string>)[TAG_PROP[tagId]] = val;
@@ -706,8 +931,10 @@ interface XmlScanHooks {
   readonly trackLeafBufs: boolean;
   readonly wantRootAttrs: boolean;
   readonly wantDataName: boolean;
+  readonly detectExtendedData: boolean;
   skipDepth: number;
   hasNonFinite: boolean;
+  hasAnyExtendedData: boolean;
   onOpen(buf: Uint8Array, tagId: number, nameStart: number, nameLen: number, depth: number, selfClosing: boolean, aXmlns: string | undefined, aXmlnsWpml: string | undefined, aName: string | undefined): void;
   onClose(tagId: number, depth: number): void;
   onLeaf(buf: Uint8Array, tagId: number, rawStart: number, rawEnd: number, flags: number, vBuf: string | null, depth: number): void;
@@ -715,8 +942,12 @@ interface XmlScanHooks {
 
 const createScanHooks = (
   maxTrackDepth: number, checkNonFinite: boolean, trackLeafBufs: boolean, wantRootAttrs: boolean, wantDataName: boolean,
+  detectExtendedData: boolean,
   onOpen: XmlScanHooks['onOpen'], onClose: XmlScanHooks['onClose'], onLeaf: XmlScanHooks['onLeaf'],
-): XmlScanHooks => ({ maxTrackDepth, checkNonFinite, trackLeafBufs, wantRootAttrs, wantDataName, skipDepth: -1, hasNonFinite: false, onOpen, onClose, onLeaf });
+): XmlScanHooks => ({
+  maxTrackDepth, checkNonFinite, trackLeafBufs, wantRootAttrs, wantDataName, detectExtendedData,
+  skipDepth: -1, hasNonFinite: false, hasAnyExtendedData: false, onOpen, onClose, onLeaf,
+});
 
 const attrScratch: { gt: number; selfClosing: boolean; xmlns?: string; xmlnsWpml?: string; dataName?: string } = { gt: -1, selfClosing: false };
 
@@ -790,6 +1021,9 @@ const growNullArray = (arr: Array<string | null> | null, oldCap: number, newCap:
   if (arr !== null) for (let k = oldCap; k < newCap; k++) arr.push(null);
 };
 
+const XML_DECL_BODY_RE =
+  /^[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(?:"(?:yes|no)"|'(?:yes|no)'))?[ \t\r\n]*$/;
+
 /** Core single-pass W3C XML 1.0 byte scanner returning `null` on success or an error string. */
 function scanXmlBytes(buf: Uint8Array, hooks: XmlScanHooks): string | null {
   const len = buf.length;
@@ -801,27 +1035,54 @@ function scanXmlBytes(buf: Uint8Array, hooks: XmlScanHooks): string | null {
 
   let stackStarts: Int32Array = new Int32Array(stackCap), stackLens: Int32Array = new Int32Array(stackCap);
   let stackIds: Int32Array = new Int32Array(stackCap), stackRawStarts: Int32Array = new Int32Array(stackCap);
+  // stackFlags: bit 0 hasChildElem, bit 1 currentSegHasAmp, bit 2 currentSegHasN, bit 3 multiSegBuffered
   let stackFlags: Uint8Array = new Uint8Array(stackCap);
-  let stackValueBufs: Array<string | null> | null = null, stackNonCdataBufs: Array<string | null> | null = null;
+  let stackValueBufs: Array<string | null> | null = null;
+
+  const checkDirectNonFinite = (topIdx: number, segEnd: number, vBuf: string | null): void => {
+    const flags = stackFlags[topIdx];
+    if (!checkNonFinite || hooks.hasNonFinite || ((flags & 14) === 0 && vBuf === null)) return;
+    const rawStart = stackRawStarts[topIdx];
+    if (vBuf === null && (flags & 2) === 0) {
+      if (
+        hasNonFiniteTokenInBytes(buf, rawStart, segEnd) &&
+        !FREE_TEXT_STRING_TAGS.has(utf8Decoder.decode(buf.subarray(stackStarts[topIdx], stackStarts[topIdx] + stackLens[topIdx])))
+      ) hooks.hasNonFinite = true;
+      return;
+    }
+    if (FREE_TEXT_STRING_TAGS.has(utf8Decoder.decode(buf.subarray(stackStarts[topIdx], stackStarts[topIdx] + stackLens[topIdx])))) return;
+    const rawTail = segEnd > rawStart ? utf8Decoder.decode(buf.subarray(rawStart, segEnd)) : '';
+    const decTail = (flags & 2) !== 0 ? decodeXmlEntities(rawTail) : rawTail;
+    const full = vBuf !== null ? vBuf + decTail : decTail;
+    if (full.length >= 3 && NON_FINITE_TOKEN_RE.test(full)) hooks.hasNonFinite = true;
+  };
+
+  const resetParentSeg = (parentIdx: number, afterPos: number): void => {
+    stackRawStarts[parentIdx] = afterPos;
+    stackFlags[parentIdx] &= ~14;
+    if (stackValueBufs !== null && stackValueBufs[parentIdx] !== null) stackValueBufs[parentIdx] = null;
+  };
 
   const flushLeafSeg = (lt: number, afterPos: number, cdataStr: string): void => {
-    if (depth === 0 || !trackLeafBufs) return;
+    if (depth === 0) return;
     const topIdx = depth - 1;
-    if (topIdx > hooks.maxTrackDepth) return;
     const flags = stackFlags[topIdx];
-    if ((flags & 1) !== 0) return;
-
+    const isMixed = (flags & 1) !== 0;
     const rStart = stackRawStarts[topIdx];
+    const wantTrack = !isMixed && trackLeafBufs && hooks.skipDepth === -1 && topIdx <= hooks.maxTrackDepth;
+    const wantNf =
+      checkNonFinite && !hooks.hasNonFinite &&
+      (cdataStr.length > 0 || (flags & 14) !== 0 || !isMixed || (lt > rStart && !isAllXmlWhitespaceBytes(buf, rStart, lt)));
+    if (!wantTrack && !wantNf) {
+      stackRawStarts[topIdx] = afterPos;
+      return;
+    }
     const rawSeg = lt > rStart ? utf8Decoder.decode(buf.subarray(rStart, lt)) : '';
     const decSeg = (flags & 2) !== 0 ? decodeXmlEntities(rawSeg) : rawSeg;
     stackValueBufs ??= new Array<string | null>(stackCap).fill(null);
     stackValueBufs[topIdx] = (stackValueBufs[topIdx] ?? '') + decSeg + cdataStr;
-    if (checkNonFinite) {
-      stackNonCdataBufs ??= new Array<string | null>(stackCap).fill(null);
-      stackNonCdataBufs[topIdx] = (stackNonCdataBufs[topIdx] ?? '') + rawSeg;
-    }
     stackRawStarts[topIdx] = afterPos;
-    stackFlags[topIdx] = flags & ~2;
+    stackFlags[topIdx] = (flags & ~2) | 8;
   };
 
   const unclosedErr = (): string => {
@@ -873,33 +1134,18 @@ function scanXmlBytes(buf: Uint8Array, hooks: XmlScanHooks): string | null {
 
       const flags = stackFlags[topIdx];
       const vBufs = stackValueBufs as Array<string | null> | null;
-      const ncBufs = stackNonCdataBufs as Array<string | null> | null;
       const vBuf = vBufs !== null ? vBufs[topIdx] : null;
-      const ncBuf = ncBufs !== null ? ncBufs[topIdx] : null;
       if (vBuf !== null) vBufs![topIdx] = null;
-      if (ncBuf !== null) ncBufs![topIdx] = null;
 
-      if ((flags & 1) === 0) {
-        const rawStart = stackRawStarts[topIdx];
-        if (checkNonFinite && !hooks.hasNonFinite && (flags & 4) !== 0) {
-          let found = false;
-          if (ncBuf === null) found = hasNonFiniteTokenInBytes(buf, rawStart, lt);
-          else {
-            const nc = ncBuf + decodeTrimmedLeafBytes(buf, rawStart, lt);
-            found = nc.length >= 3 && NON_FINITE_TOKEN_RE.test(nc);
-          }
-          if (found && !FREE_TEXT_STRING_TAGS.has(utf8Decoder.decode(buf.subarray(expStart, expStart + expLen)))) {
-            hooks.hasNonFinite = true;
-          }
-        }
-        if (tagId >= FIRST_LEAF_TAG_ID && hooks.skipDepth === -1) {
-          hooks.onLeaf(buf, tagId, rawStart, lt, flags, vBuf, topIdx);
-        }
+      checkDirectNonFinite(topIdx, lt, vBuf);
+      if ((flags & 1) === 0 && tagId >= FIRST_LEAF_TAG_ID && hooks.skipDepth === -1) {
+        hooks.onLeaf(buf, tagId, stackRawStarts[topIdx], lt, flags, vBuf, topIdx);
       }
 
+      if (tagId > 0 && tagId < FIRST_LEAF_TAG_ID) hooks.onClose(tagId, topIdx);
       if (hooks.skipDepth === topIdx) hooks.skipDepth = -1;
-      else if (hooks.skipDepth === -1 && tagId > 0 && tagId < FIRST_LEAF_TAG_ID) hooks.onClose(tagId, topIdx);
       depth--;
+      if (depth > 0) resetParentSeg(depth - 1, gt + 1);
       pos = gt + 1;
       continue;
     }
@@ -917,7 +1163,8 @@ function scanXmlBytes(buf: Uint8Array, hooks: XmlScanHooks): string | null {
         if (depth === 0) return 'CDATA section outside root element';
         const cdEnd = findCdataCloseBytes(buf, lt + 9);
         if (cdEnd === -1) return 'Unclosed CDATA section';
-        if (trackLeafBufs && depth - 1 <= hooks.maxTrackDepth && (stackFlags[depth - 1] & 1) === 0) {
+        const topIdx = depth - 1;
+        if ((trackLeafBufs && topIdx <= hooks.maxTrackDepth && (stackFlags[topIdx] & 1) === 0) || (checkNonFinite && !hooks.hasNonFinite)) {
           flushLeafSeg(lt, cdEnd + 3, utf8Decoder.decode(buf.subarray(lt + 9, cdEnd)));
         }
         pos = cdEnd + 3;
@@ -934,8 +1181,10 @@ function scanXmlBytes(buf: Uint8Array, hooks: XmlScanHooks): string | null {
       if (targetEnd === -1 || (targetEnd < piEnd && (BYTE_FLAGS[buf[targetEnd]] & 8) === 0)) {
         return 'Malformed processing instruction target';
       }
-      if (targetEnd - (lt + 2) === 3 && matchAsciiLower(buf, lt + 2, 'xml') && lt !== bomEnd) {
-        return 'XML declaration is only allowed at the start of the document';
+      if (targetEnd - (lt + 2) === 3 && matchAsciiLower(buf, lt + 2, 'xml')) {
+        if (lt !== bomEnd) return 'XML declaration is only allowed at the start of the document';
+        if (!matchLitBytes(buf, lt + 2, 3, 'xml')) return 'XML declaration target must be lowercase "xml"';
+        if (!XML_DECL_BODY_RE.test(utf8Decoder.decode(buf.subarray(targetEnd, piEnd)))) return 'Malformed XML declaration';
       }
       flushLeafSeg(lt, piEnd + 2, '');
       pos = piEnd + 2;
@@ -948,7 +1197,20 @@ function scanXmlBytes(buf: Uint8Array, hooks: XmlScanHooks): string | null {
     const nameEnd = scanXmlQNameBytes(buf, nameStart, len);
     if (nameEnd === -1 || nameEnd >= len) return 'Malformed XML element tag name';
     const nameLen = nameEnd - nameStart;
-    const tagId = hooks.skipDepth === -1 && depth <= hooks.maxTrackDepth ? classifyWpmlTagBytes(buf, nameStart, nameLen) : TAG_OTHER;
+    if (
+      hooks.detectExtendedData && !hooks.hasAnyExtendedData &&
+      nameLen >= 12 && buf[nameStart + nameLen - 1] === 97 && buf[nameStart + nameLen - 12] === 69 &&
+      (nameLen === 12 || buf[nameStart + nameLen - 13] === 58) &&
+      matchLitBytes(buf, nameStart + nameLen - 12, 12, 'ExtendedData')
+    ) {
+      hooks.hasAnyExtendedData = true;
+    }
+    let tagId = TAG_OTHER;
+    if (depth <= hooks.maxTrackDepth) {
+      tagId = hooks.skipDepth === -1
+        ? classifyWpmlTagBytes(buf, nameStart, nameLen)
+        : classifyContainerTagBytes(buf, nameStart, nameLen);
+    }
 
     let gt: number, selfClosing = false;
     let aXmlns: string | undefined, aXmlnsWpml: string | undefined, aName: string | undefined;
@@ -968,10 +1230,16 @@ function scanXmlBytes(buf: Uint8Array, hooks: XmlScanHooks): string | null {
       return `Unexpected character after tag name <${utf8Decoder.decode(buf.subarray(nameStart, nameEnd))}>`;
     }
 
-    if (depth > 0) stackFlags[depth - 1] |= 1;
+    if (depth > 0) {
+      const parentIdx = depth - 1;
+      const pv = stackValueBufs !== null ? stackValueBufs[parentIdx] : null;
+      checkDirectNonFinite(parentIdx, lt, pv);
+      stackFlags[parentIdx] |= 1;
+      resetParentSeg(parentIdx, gt + 1);
+    }
     if (depth === 0) hasSeenRoot = true;
 
-    if (depth === 0 || (hooks.skipDepth === -1 && tagId > 0 && tagId < FIRST_LEAF_TAG_ID)) {
+    if (depth === 0 || (tagId > 0 && tagId < FIRST_LEAF_TAG_ID)) {
       hooks.onOpen(buf, tagId, nameStart, nameLen, depth, selfClosing, aXmlns, aXmlnsWpml, aName);
     }
 
@@ -986,7 +1254,6 @@ function scanXmlBytes(buf: Uint8Array, hooks: XmlScanHooks): string | null {
         stackIds = growTyped(stackIds, stackCap); stackRawStarts = growTyped(stackRawStarts, stackCap);
         stackFlags = growTyped(stackFlags, stackCap);
         growNullArray(stackValueBufs as Array<string | null> | null, oldCap, stackCap);
-        growNullArray(stackNonCdataBufs as Array<string | null> | null, oldCap, stackCap);
       }
       stackStarts[depth] = nameStart; stackLens[depth] = nameLen; stackIds[depth] = tagId;
       stackRawStarts[depth] = gt + 1; stackFlags[depth] = 0;
@@ -1007,11 +1274,17 @@ interface StructuredScanOptions {
 
 interface WpmlDocScanState {
   ctx: number;
+  readonly ctxOpenDepth: Int16Array;
+  activePmSubTag: number;
+  activePmSubDepth: number;
   hooks: XmlScanHooks;
+  enterCtx(tagId: number, bit: number, depth: number): void;
+  setOpenDepth(tagId: number, depth: number): void;
 }
 
 interface WpmlTreeAdapter {
   wantDataName: boolean;
+  detectExtendedData: boolean;
   pmSubMask: number;
   skipPlacemarks: boolean;
   onFolder(selfClosing: boolean): void;
@@ -1021,21 +1294,36 @@ interface WpmlTreeAdapter {
   onGimbalHeading(): void;
   onExtraOpen?: (st: WpmlDocScanState, tagId: number, depth: number, selfClosing: boolean, aName: string | undefined) => void;
   onExtraClose?: (st: WpmlDocScanState, tagId: number, depth: number) => void;
-  onLeaf(ctx: number, srcBuf: Uint8Array, tagId: number, rawStart: number, rawEnd: number, flags: number, vBuf: string | null, elemDepth: number): void;
+  onLeaf(st: WpmlDocScanState, srcBuf: Uint8Array, tagId: number, rawStart: number, rawEnd: number, flags: number, vBuf: string | null, elemDepth: number): void;
+  onDone?: (st: WpmlDocScanState) => void;
 }
 
-/** Shared wrapper handling root, `<Document>`, `<wpml:missionConfig>`, Folder/Placemark/ActionGroup/Action nesting, and error fallback. */
+/** Shared wrapper handling root, `<Document>`, `<wpml:missionConfig>`, Folder/Placemark/ActionGroup/Action depth-tracked nesting, and error fallback. */
 function runWpmlDocScan<TDoc extends WpmlDocBase>(
   buf: Uint8Array,
   doc: TDoc,
   options: StructuredScanOptions | undefined,
   a: WpmlTreeAdapter,
 ): ScanParseResult<TDoc> {
-  const st: WpmlDocScanState = { ctx: 0, hooks: null as unknown as XmlScanHooks };
+  const ctxOpenDepth = new Int16Array(FIRST_LEAF_TAG_ID).fill(-1);
+  let pmSubStack: number[] | null = null;
+  const st: WpmlDocScanState = {
+    ctx: 0,
+    ctxOpenDepth,
+    activePmSubTag: 0,
+    activePmSubDepth: -1,
+    hooks: null as unknown as XmlScanHooks,
+    enterCtx(tagId: number, bit: number, depth: number) {
+      if ((st.ctx & bit) === 0) { st.ctx |= bit; ctxOpenDepth[tagId] = depth; }
+    },
+    setOpenDepth(tagId: number, depth: number) {
+      if (ctxOpenDepth[tagId] === -1) ctxOpenDepth[tagId] = depth;
+    },
+  };
   st.hooks = createScanHooks(
     MAX_XML_NESTING_DEPTH,
     Boolean(options?.checkNonFiniteLeaves) && (options?.hasSuspectNonFinite ?? true),
-    true, true, a.wantDataName,
+    true, true, a.wantDataName, a.detectExtendedData,
     (srcBuf, tagId, nameStart, nameLen, depth, selfClosing, aXmlns, aXmlnsWpml, aName) => {
       if (depth === 0) {
         doc.rootTag = tagId === TAG_KML ? 'kml' : utf8Decoder.decode(srcBuf.subarray(nameStart, nameStart + nameLen));
@@ -1043,63 +1331,128 @@ function runWpmlDocScan<TDoc extends WpmlDocBase>(
         return;
       }
       if (depth === 1) {
-        if (doc.rootTag === 'kml' && tagId === TAG_DOCUMENT) { doc.hasDocument = true; if (!selfClosing) st.ctx |= F_DOC; }
+        if (doc.rootTag === 'kml' && tagId === TAG_DOCUMENT) { doc.hasDocument = true; if (!selfClosing) st.enterCtx(tagId, F_DOC, depth); }
         return;
       }
       if ((st.ctx & F_DOC) === 0) return;
       if (depth === 2) {
-        if (tagId === TAG_MISSION_CONFIG) { if (!selfClosing) st.ctx |= F_MCFG; return; }
-        if (tagId === TAG_FOLDER) { a.onFolder(selfClosing); if (!selfClosing) st.ctx |= F_FOLDER; return; }
+        if (tagId === TAG_MISSION_CONFIG) { if (!selfClosing) st.enterCtx(tagId, F_MCFG, depth); return; }
+        if (tagId === TAG_FOLDER) { a.onFolder(selfClosing); if (!selfClosing) st.enterCtx(tagId, F_FOLDER, depth); return; }
       }
-      if ((st.ctx & F_MCFG) !== 0 && depth === 3) { if (!selfClosing) st.ctx |= TAG_CTX_BIT[tagId] & (F_DRONE | F_PAYLOAD); return; }
+      if ((st.ctx & F_MCFG) !== 0) {
+        if (tagId === TAG_MISSION_CONFIG) { doc.hasInvalidNesting = true; return; }
+        if (depth === 3) {
+          const bit = TAG_CTX_BIT[tagId] & (F_DRONE | F_PAYLOAD);
+          if (bit !== 0 && !selfClosing) st.enterCtx(tagId, bit, depth);
+        } else if (tagId === TAG_DRONE_INFO || tagId === TAG_PAYLOAD_INFO) {
+          doc.hasInvalidNesting = true;
+        }
+        return;
+      }
       if ((st.ctx & F_FOLDER) !== 0) {
+        if (tagId === TAG_FOLDER) { doc.hasInvalidNesting = true; return; }
         if ((st.ctx & F_AG) !== 0) {
-          if (tagId === TAG_ACTION_TRIGGER && !selfClosing) st.ctx |= F_TRIG;
-          else if (tagId === TAG_ACTION) { a.onAction(selfClosing); if (!selfClosing) st.ctx |= F_ACT; }
-          else if ((st.ctx & F_ACT) !== 0 && tagId === TAG_ACTION_PARAM && !selfClosing) st.ctx |= F_APARAM;
+          if (tagId === TAG_ACTION_GROUP || tagId === TAG_PLACEMARK) { doc.hasInvalidNesting = true; return; }
+          if ((st.ctx & F_ACT) !== 0) {
+            if (tagId === TAG_ACTION || tagId === TAG_ACTION_TRIGGER) { doc.hasInvalidNesting = true; return; }
+            if (tagId === TAG_ACTION_PARAM) {
+              if ((st.ctx & F_APARAM) !== 0 || depth !== ctxOpenDepth[TAG_ACTION] + 1) doc.hasInvalidNesting = true;
+              else if (!selfClosing) st.enterCtx(tagId, F_APARAM, depth);
+            }
+          } else if ((st.ctx & F_TRIG) !== 0) {
+            if (tagId === TAG_ACTION_TRIGGER || tagId === TAG_ACTION) doc.hasInvalidNesting = true;
+          } else if (depth === ctxOpenDepth[TAG_ACTION_GROUP] + 1) {
+            if (tagId === TAG_ACTION_TRIGGER) {
+              if (!selfClosing) st.enterCtx(tagId, F_TRIG, depth);
+            } else if (tagId === TAG_ACTION) {
+              if (!a.skipPlacemarks) a.onAction(selfClosing);
+              if (!selfClosing) st.enterCtx(tagId, F_ACT, depth);
+            }
+          } else if (tagId === TAG_ACTION_TRIGGER || tagId === TAG_ACTION) {
+            doc.hasInvalidNesting = true;
+          }
           return;
         }
         if ((st.ctx & F_PM) !== 0) {
+          if (tagId === TAG_PLACEMARK) { doc.hasInvalidNesting = true; return; }
           const pmBit = TAG_CTX_BIT[tagId] & a.pmSubMask;
           if (pmBit !== 0) {
-            if (tagId === TAG_GIMBAL_HEADING_PARAM) a.onGimbalHeading();
-            if (!selfClosing) st.ctx |= pmBit;
+            if ((st.ctx & pmBit) !== 0) {
+              doc.hasInvalidNesting = true;
+              return;
+            }
+            if (st.activePmSubTag !== 0 || (tagId !== TAG_LINEAR_RING && depth !== 4)) {
+              doc.hasInvalidNesting = true;
+            }
+            if (tagId === TAG_GIMBAL_HEADING_PARAM && !a.skipPlacemarks) a.onGimbalHeading();
+            if (!selfClosing) {
+              if (st.activePmSubTag !== 0) {
+                (pmSubStack ??= []).push(st.activePmSubTag, st.activePmSubDepth);
+              }
+              st.activePmSubTag = tagId;
+              st.activePmSubDepth = depth;
+              st.enterCtx(tagId, pmBit, depth);
+            }
           } else if (tagId === TAG_ACTION_GROUP) {
-            a.onActionGroup(true, selfClosing);
-            if (!selfClosing) st.ctx |= F_AG;
+            if (st.activePmSubTag === 0 && depth === 4) {
+              if (!a.skipPlacemarks) a.onActionGroup(true, selfClosing);
+              if (!selfClosing) st.enterCtx(tagId, F_AG, depth);
+            } else {
+              doc.hasInvalidNesting = true;
+            }
           }
           return;
         }
         if (depth === 3) {
           if (tagId === TAG_PLACEMARK) {
-            if (a.skipPlacemarks) { if (!selfClosing) st.hooks.skipDepth = depth; }
-            else { a.onPlacemark(selfClosing); if (!selfClosing) st.ctx |= F_PM; }
+            if (a.skipPlacemarks) { if (!selfClosing) { st.hooks.skipDepth = depth; st.enterCtx(tagId, F_PM, depth); } }
+            else { a.onPlacemark(selfClosing); if (!selfClosing) st.enterCtx(tagId, F_PM, depth); }
             return;
           }
           if (tagId === TAG_ACTION_GROUP) {
-            if (!a.skipPlacemarks) { a.onActionGroup(false, selfClosing); if (!selfClosing) st.ctx |= F_AG; }
+            if (a.skipPlacemarks) { if (!selfClosing) { st.hooks.skipDepth = depth; st.enterCtx(tagId, F_AG, depth); } }
+            else { a.onActionGroup(false, selfClosing); if (!selfClosing) st.enterCtx(tagId, F_AG, depth); }
             return;
           }
+        } else if (tagId === TAG_PLACEMARK || tagId === TAG_ACTION_GROUP) {
+          doc.hasInvalidNesting = true;
+          return;
         }
       }
       a.onExtraOpen?.(st, tagId, depth, selfClosing, aName);
     },
     (tagId, depth) => {
-      st.ctx &= ~TAG_CTX_BIT[tagId];
-      if (tagId === TAG_ACTION) st.ctx &= ~F_ACT;
-      else if (tagId === TAG_ACTION_GROUP) st.ctx &= ~F_AG;
-      else if (tagId === TAG_PLACEMARK && depth === 3) st.ctx &= ~F_PM;
-      else if (tagId === TAG_FOLDER && depth === 2) st.ctx &= ~F_FOLDER;
-      else if (tagId === TAG_DOCUMENT && depth === 1) st.ctx &= ~F_DOC;
-      else a.onExtraClose?.(st, tagId, depth);
+      if (tagId < FIRST_LEAF_TAG_ID && ctxOpenDepth[tagId] === depth) {
+        ctxOpenDepth[tagId] = -1;
+        st.ctx &= ~TAG_CTX_BIT[tagId];
+        if (st.activePmSubTag === tagId && st.activePmSubDepth === depth) {
+          if (pmSubStack !== null && pmSubStack.length > 0) {
+            st.activePmSubDepth = pmSubStack.pop()!;
+            st.activePmSubTag = pmSubStack.pop()!;
+          } else {
+            st.activePmSubTag = 0;
+            st.activePmSubDepth = -1;
+          }
+        }
+        a.onExtraClose?.(st, tagId, depth);
+      }
     },
     (srcBuf, tagId, rawStart, rawEnd, flags, vBuf, elemDepth) => {
       if ((st.ctx & F_MCFG) !== 0) {
-        const sc = (st.ctx & F_DRONE) !== 0 ? SC_DRONE : (st.ctx & F_PAYLOAD) !== 0 ? SC_PAYLOAD : SC_MISSION_CFG;
-        assignScopedProp(doc.missionConfig, sc, tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf));
+        if ((st.ctx & F_DRONE) !== 0) {
+          if (elemDepth === ctxOpenDepth[TAG_DRONE_INFO] + 1) {
+            assignScopedProp(doc.missionConfig, SC_DRONE, tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf));
+          }
+        } else if ((st.ctx & F_PAYLOAD) !== 0) {
+          if (elemDepth === ctxOpenDepth[TAG_PAYLOAD_INFO] + 1) {
+            assignScopedProp(doc.missionConfig, SC_PAYLOAD, tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf));
+          }
+        } else if (elemDepth === ctxOpenDepth[TAG_MISSION_CONFIG] + 1) {
+          assignScopedProp(doc.missionConfig, SC_MISSION_CFG, tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf));
+        }
         return;
       }
-      a.onLeaf(st.ctx, srcBuf, tagId, rawStart, rawEnd, flags, vBuf, elemDepth);
+      a.onLeaf(st, srcBuf, tagId, rawStart, rawEnd, flags, vBuf, elemDepth);
     },
   );
   const err = scanXmlBytes(buf, st.hooks);
@@ -1107,6 +1460,7 @@ function runWpmlDocScan<TDoc extends WpmlDocBase>(
     const nf = st.hooks.hasNonFinite || (Boolean(options?.checkNonFiniteLeaves) && hasNonFiniteLeafTokenFallback(options?.rawXmlForFallback ?? utf8Decoder.decode(buf)));
     return { ok: false, error: err, hasNonFiniteNumericLeaf: nf };
   }
+  a.onDone?.(st);
   return { ok: true, doc, hasNonFiniteNumericLeaf: st.hooks.hasNonFinite };
 }
 
@@ -1116,7 +1470,7 @@ export function validateWpmlBytesWellFormed(buf: Uint8Array, extractExtendedMiss
   let extendedMissionJson: string | undefined;
 
   const hooks = createScanHooks(
-    extractExtendedMission ? 2 : 1, false, extractExtendedMission, false, extractExtendedMission,
+    extractExtendedMission ? 2 : 1, false, extractExtendedMission, false, extractExtendedMission, false,
     (_buf, tagId, _ns, _nl, depth, selfClosing, _x, _xw, aName) => {
       if (depth === 0) rootIsKml = tagId === TAG_KML;
       else if (depth === 1 && rootIsKml && tagId === TAG_DOCUMENT) {
@@ -1136,7 +1490,7 @@ export function validateWpmlBytesWellFormed(buf: Uint8Array, extractExtendedMiss
     },
     (srcBuf, tagId, rawStart, rawEnd, flags, vBuf, depth) => {
       if (tagId === TAG_VALUE && inMissionData && depth === 4) {
-        extendedMissionJson = decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf).trim();
+        extendedMissionJson = decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf);
       }
     },
   );
@@ -1162,6 +1516,7 @@ export function parseWpmlBytes(
 
   return runWpmlDocScan(buf, doc, options, {
     wantDataName: true,
+    detectExtendedData: true,
     pmSubMask: PM_SUB_MASK,
     skipPlacemarks: Boolean(options?.skipPlacemarks),
     onFolder(sc) {
@@ -1186,43 +1541,72 @@ export function parseWpmlBytes(
     },
     onGimbalHeading() { curPm!.hasGimbalHeadingParam = true; },
     onExtraOpen(st, tagId, depth, sc, aName) {
-      if (depth === 2 && tagId === TAG_EXTENDED_DATA) { doc.hasExtendedData = true; if (!sc) st.ctx |= F_EXT; }
-      else if ((st.ctx & F_EXT) !== 0 && depth === 3 && tagId === TAG_DATA) { if (!sc) currentDataName = aName; }
+      if (depth === 2 && tagId === TAG_EXTENDED_DATA) { doc.hasExtendedData = true; if (!sc) st.enterCtx(tagId, F_EXT, depth); }
+      else if ((st.ctx & F_EXT) !== 0 && depth === 3 && tagId === TAG_DATA) { if (!sc) { currentDataName = aName; st.setOpenDepth(tagId, depth); } }
       else if ((st.ctx & F_FOLDER) !== 0 && depth === 3) {
         if (tagId === TAG_EXTENDED_DATA) curFolder!.hasExtendedData = true;
-        else if (tagId === TAG_COORD_SYS_PARAM || tagId === TAG_OVERLAP) { if (!sc) st.ctx |= TAG_CTX_BIT[tagId]; }
+        else if (tagId === TAG_COORD_SYS_PARAM || tagId === TAG_OVERLAP) { if (!sc) st.enterCtx(tagId, TAG_CTX_BIT[tagId], depth); }
       }
     },
-    onExtraClose(st, tagId, depth) {
+    onExtraClose(st, tagId) {
       if (tagId === TAG_DATA && (st.ctx & F_EXT) !== 0) currentDataName = undefined;
-      else if (tagId === TAG_EXTENDED_DATA && depth === 2) st.ctx &= ~F_EXT;
     },
-    onLeaf(ctx, srcBuf, tagId, rawStart, rawEnd, flags, vBuf, elemDepth) {
-      const val = decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf);
-      if ((ctx & F_ACT) !== 0) assignScopedProp(curAct!, (ctx & F_APARAM) !== 0 ? SC_ACT_PARAM : SC_ACT, tagId, val);
-      else if ((ctx & F_AG) !== 0) assignScopedProp(curAg!, (ctx & F_TRIG) !== 0 ? SC_ACT_TRIG : SC_ACT_GRP, tagId, val);
-      else if ((ctx & F_PM) !== 0) {
-        if (tagId === TAG_COORDINATES) {
-          if ((ctx & F_POINT) !== 0) curPm!.pointCoordinates = val;
-          else if ((ctx & F_RING) !== 0) curPm!.polygonCoordinates = val;
-          else if ((ctx & F_LINE) !== 0) curPm!.lineStringCoordinates = val;
-        } else {
-          const sc = (ctx & F_TURN) !== 0 ? SC_TURN : (ctx & F_HEAD) !== 0 ? SC_HEADING : (ctx & F_GIMB) !== 0 ? SC_GIMBAL : SC_PM;
-          assignScopedProp(curPm!, sc, tagId, val);
+    onLeaf(st, srcBuf, tagId, rawStart, rawEnd, flags, vBuf, elemDepth) {
+      const ctx = st.ctx, od = st.ctxOpenDepth;
+      if ((ctx & F_ACT) !== 0) {
+        const expDepth = (ctx & F_APARAM) !== 0 ? od[TAG_ACTION_PARAM] + 1 : od[TAG_ACTION] + 1;
+        if (elemDepth === expDepth) {
+          assignScopedProp(curAct!, (ctx & F_APARAM) !== 0 ? SC_ACT_PARAM : SC_ACT, tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf));
+        }
+      } else if ((ctx & F_AG) !== 0) {
+        const expDepth = (ctx & F_TRIG) !== 0 ? od[TAG_ACTION_TRIGGER] + 1 : od[TAG_ACTION_GROUP] + 1;
+        if (elemDepth === expDepth) {
+          assignScopedProp(curAg!, (ctx & F_TRIG) !== 0 ? SC_ACT_TRIG : SC_ACT_GRP, tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf));
+        }
+      } else if ((ctx & F_PM) !== 0) {
+        const sub = st.activePmSubTag;
+        if (sub !== 0) {
+          if (elemDepth !== st.activePmSubDepth + 1) return;
+          const val = decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf);
+          if (tagId === TAG_COORDINATES) {
+            if (sub === TAG_POINT) curPm!.pointCoordinates = val;
+            else if (sub === TAG_LINEAR_RING) curPm!.polygonCoordinates = val;
+            else if (sub === TAG_LINE_STRING) curPm!.lineStringCoordinates = val;
+          } else {
+            const sc = sub === TAG_TURN_PARAM ? SC_TURN : sub === TAG_HEADING_PARAM ? SC_HEADING : sub === TAG_GIMBAL_HEADING_PARAM ? SC_GIMBAL : SC_NONE;
+            if (sc !== SC_NONE) assignScopedProp(curPm!, sc, tagId, val);
+          }
+        } else if (elemDepth === od[TAG_PLACEMARK] + 1) {
+          assignScopedProp(curPm!, SC_PM, tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf));
         }
       } else if ((ctx & F_FOLDER) !== 0) {
-        assignScopedProp(curFolder!, (ctx & F_COORD) !== 0 ? SC_COORD : (ctx & F_OVERLAP) !== 0 ? SC_OVERLAP : SC_FOLDER, tagId, val);
+        const expDepth = (ctx & F_COORD) !== 0 ? od[TAG_COORD_SYS_PARAM] + 1 : (ctx & F_OVERLAP) !== 0 ? od[TAG_OVERLAP] + 1 : od[TAG_FOLDER] + 1;
+        if (elemDepth === expDepth) {
+          assignScopedProp(
+            curFolder!, (ctx & F_COORD) !== 0 ? SC_COORD : (ctx & F_OVERLAP) !== 0 ? SC_OVERLAP : SC_FOLDER,
+            tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf),
+          );
+        }
       } else if ((ctx & F_EXT) !== 0) {
-        if (tagId === TAG_VALUE && currentDataName === 'openwayline:mission') doc.extendedMissionJson = val;
+        if (tagId === TAG_VALUE && currentDataName === 'openwayline:mission' && elemDepth === od[TAG_DATA] + 1) {
+          doc.extendedMissionJson = decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf);
+        }
       } else if ((ctx & F_DOC) !== 0 && elemDepth === 2) {
-        assignScopedProp(doc, SC_DOC, tagId, val);
+        assignScopedProp(doc, SC_DOC, tagId, decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf));
+      }
+    },
+    onDone(st) {
+      if (st.hooks.hasAnyExtendedData && !doc.hasExtendedData && !doc.folders.some((f) => f.hasExtendedData)) {
+        doc.hasExtendedData = true;
       }
     },
   });
 }
 
 export function parseWpmlXml(xml: string, options?: { checkNonFiniteLeaves?: boolean; skipPlacemarks?: boolean }): WpmlParseResult {
-  const hasSuspectNonFinite = Boolean(options?.checkNonFiniteLeaves) ? QUICK_NON_FINITE_SUBSTR_RE.test(xml) : false;
+  const hasSuspectNonFinite = Boolean(options?.checkNonFiniteLeaves)
+    ? (QUICK_NON_FINITE_SUBSTR_RE.test(xml) || xml.includes('&') || xml.includes('<![CDATA[') || xml.includes('<!--') || xml.includes('<?'))
+    : false;
   return parseWpmlBytes(utf8Encoder.encode(xml), { ...options, hasSuspectNonFinite, rawXmlForFallback: xml });
 }
 
@@ -1237,7 +1621,11 @@ const TURN_TOKENS = makeTokenTable([
   ['toPointAndStopWithContinuityCurvature', COMP_TURN_STOP_CONT],
   ['coordinateTurn', COMP_TURN_COORD],
 ]);
-const HEADING_POI_TOKENS = makeTokenTable([['towardPOI', 1], ['towardsPOI', 2]]);
+const HEADING_MODE_TOKENS = makeTokenTable([
+  ['towardPOI', COMP_HEAD_TOWARD_POI], ['towardsPOI', COMP_HEAD_TOWARDS_POI],
+  ['followWayline', COMP_HEAD_VALID], ['manually', COMP_HEAD_VALID],
+  ['fixed', COMP_HEAD_VALID], ['smoothTransition', COMP_HEAD_VALID],
+]);
 const TRIG_TOKENS = makeTokenTable([
   ['reachPoint', COMP_TRIG_REACH], ['betweenAdjacentPoints', COMP_TRIG_BETWEEN],
   ['multipleDistance', COMP_TRIG_MULT_DIST], ['multipleTiming', COMP_TRIG_MULT_TIME],
@@ -1245,13 +1633,16 @@ const TRIG_TOKENS = makeTokenTable([
 const ACT_FUNC_TOKENS = makeTokenTable([
   ['gimbalEvenlyRotate', COMP_ACT_GIMBAL_EVENLY], ['gimbalRotate', COMP_ACT_GIMBAL_ROTATE],
   ['zoom', COMP_ACT_ZOOM], ['orientedShoot', COMP_ACT_ORIENTED_SHOOT], ['accurateShoot', COMP_ACT_ACCURATE_SHOOT],
+  ['takePhoto', COMP_ACT_OTHER_VALID], ['startRecord', COMP_ACT_OTHER_VALID], ['stopRecord', COMP_ACT_OTHER_VALID],
+  ['focus', COMP_ACT_OTHER_VALID], ['customDirName', COMP_ACT_OTHER_VALID], ['rotateYaw', COMP_ACT_OTHER_VALID],
+  ['hover', COMP_ACT_OTHER_VALID], ['panoShot', COMP_ACT_OTHER_VALID], ['recordPointCloud', COMP_ACT_OTHER_VALID],
 ]);
 
 function matchTrimmedTokenCode(
   buf: Uint8Array, start: number, end: number, table: TokenCodeEntry[], emptyCode: number, fallbackCode: number,
 ): number {
-  while (start < end && buf[start] <= 32) start++;
-  while (end > start && buf[end - 1] <= 32) end--;
+  while (start < end && (BYTE_FLAGS[buf[start]] & 8) !== 0) start++;
+  while (end > start && (BYTE_FLAGS[buf[end - 1]] & 8) !== 0) end--;
   const l = end - start;
   if (l <= 0) return emptyCode;
   const c0 = buf[start];
@@ -1278,8 +1669,8 @@ const parseSoa = (groups: ReadonlyArray<readonly [0 | 1 | 2, number, string]>): 
 const WP_SOA = parseSoa([
   [0, NaN, 'wpIndexVals wpExecHeights wpSpeeds wpGimbalPitch wpGimbalYaw'],
   [0, 0, 'wpLngs wpLats wpDampings'],
-  [1, -1, 'wpIndexStarts wpSpeedStarts wpTurnStarts wpPoiStarts'],
-  [1, 0, 'wpIndexEnds wpSpeedEnds wpTurnEnds wpPoiEnds'],
+  [1, -1, 'wpIndexStarts wpSpeedStarts wpTurnStarts wpHeadStarts wpPoiStarts'],
+  [1, 0, 'wpIndexEnds wpSpeedEnds wpTurnEnds wpHeadEnds wpPoiEnds'],
   [2, 0, 'wpCoordValid wpTurnModes wpHeadingPoi wpPoiValid wpHasGimbalHeading'],
 ]);
 const AG_SOA = parseSoa([
@@ -1290,9 +1681,9 @@ const AG_SOA = parseSoa([
 ]);
 const ACT_SOA = parseSoa([
   [0, NaN, 'actPitchAng actYawAng actFocalVals'],
-  [1, -1, 'actFocalStarts actMd5Starts'],
-  [1, 0, 'actFocalEnds actMd5Ends'],
-  [2, 0, 'actFuncCode actPitchEn actYawEn actUseFactor'],
+  [1, -1, 'actFuncStarts actFocalStarts actMd5Starts'],
+  [1, 0, 'actFuncEnds actFocalEnds actMd5Ends'],
+  [2, 0, 'actFuncCode actUseFactor actPitchEn actYawEn'],
   [2, 1, 'actMd5ZeroOrEmpty'],
 ]);
 
@@ -1310,7 +1701,7 @@ function initOrGrowSoa(target: Record<string, unknown>, specs: readonly SoaSpec[
 }
 
 function createComplianceFolder(initWpCap = 128): ComplianceWaylinesFolder {
-  const f: Record<string, unknown> = { pmCount: 0, agCount: 0, pmAgCount: 0, folderAgOrder: [], actCount: 0, decodedOverrides: null };
+  const f: Record<string, unknown> = { pmCount: 0, agCount: 0, pmAgCount: 0, folderAgOrder: [], actCount: 0, decodedOverrides: null, extraGimbalChecks: null };
   initOrGrowSoa(f, WP_SOA, initWpCap, false);
   initOrGrowSoa(f, AG_SOA, initWpCap * 2, false);
   initOrGrowSoa(f, ACT_SOA, initWpCap * 2, false);
@@ -1348,20 +1739,27 @@ function setCompSpan(
 
 function setCompNumSpan(
   f: ComplianceWaylinesFolder, vals: Float64Array, starts: Int32Array, ends: Int32Array, idx: number,
-  buf: Uint8Array, s: number, e: number, ov: string | null,
+  buf: Uint8Array, s: number, e: number, ov: string | null, strictUint = false,
 ): void {
-  vals[idx] = parseStrictNumberBytes(buf, s, e);
+  vals[idx] = strictUint ? parseStrictUnsignedIntBytes(buf, s, e) : parseStrictNumberBytes(buf, s, e);
   setCompSpan(f, starts, ends, idx, s, e, ov);
 }
 
-function isAllAsciiZeros(buf: Uint8Array, s: number, e: number): number {
-  while (s < e && buf[s] <= 32) s++;
-  while (e > s && buf[e - 1] <= 32) e--;
-  for (let k = s; k < e; k++) if (buf[k] !== 48) return 0;
-  return 1;
+function isInvalidOrZeroMd5Bytes(buf: Uint8Array, s: number, e: number): number {
+  while (s < e && (BYTE_FLAGS[buf[s]] & 8) !== 0) s++;
+  while (e > s && (BYTE_FLAGS[buf[e - 1]] & 8) !== 0) e--;
+  if (e - s !== 32) return 1;
+  let allZero = true;
+  for (let k = s; k < e; k++) {
+    const c = buf[k];
+    if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))) return 1;
+    if (c !== 48) allZero = false;
+  }
+  return allZero ? 1 : 0;
 }
 
-const isOneByteNum = (b: Uint8Array, s: number, e: number): number => (parseStrictNumberBytes(b, s, e) === 1 ? 1 : 0);
+const isOneByteNum = (b: Uint8Array, s: number, e: number): number => (parseStrictUnsignedIntBytes(b, s, e) === 1 ? 1 : 0);
+const isNonZeroEnableNum = (b: Uint8Array, s: number, e: number): number => (parseStrictUnsignedIntBytes(b, s, e) === 0 ? 0 : 1);
 const EMPTY_U8 = new Uint8Array(0);
 
 /** Zero-object streaming W3C XML 1.0 validator + flat TypedArray `waylines.wpml` compliance extractor. */
@@ -1374,26 +1772,43 @@ export function parseWaylinesForComplianceBytes(
   let curFolder: ComplianceWaylinesFolder | null = null;
   const scratchPair = new Float64Array(2);
 
-  const assignComp = (ctx: number, tagId: number, b: Uint8Array, s: number, e: number, ov: string | null): void => {
+  const assignComp = (st: WpmlDocScanState, tagId: number, b: Uint8Array, s: number, e: number, ov: string | null, elemDepth: number): void => {
+    const ctx = st.ctx, od = st.ctxOpenDepth;
     if ((ctx & F_FOLDER) === 0) return;
     const f = curFolder!;
     if ((ctx & F_ACT) !== 0) {
       const ai = curActIdx;
       if ((ctx & F_APARAM) !== 0) {
+        if (elemDepth !== od[TAG_ACTION_PARAM] + 1) return;
         switch (tagId) {
-          case TAG_ACT_PITCH_EN: f.actPitchEn[ai] = isOneByteNum(b, s, e); break;
-          case TAG_ACT_PITCH_ANG: f.actPitchAng[ai] = parseStrictNumberBytes(b, s, e); break;
-          case TAG_ACT_YAW_EN: f.actYawEn[ai] = isOneByteNum(b, s, e); break;
-          case TAG_ACT_YAW_ANG: f.actYawAng[ai] = parseStrictNumberBytes(b, s, e); break;
+          case TAG_ACT_PITCH_EN: f.actPitchEn[ai] = (f.actPitchEn[ai] & ~3) | (isNonZeroEnableNum(b, s, e) ? 1 : 2); break;
+          case TAG_ACT_PITCH_ANG: {
+            const v = parseStrictNumberBytes(b, s, e);
+            if ((f.actPitchEn[ai] & 4) !== 0) (f.extraGimbalChecks ??= []).push([f.agWpIdx[curAgIdx], ai, true, v]);
+            else { f.actPitchEn[ai] |= 4; f.actPitchAng[ai] = v; }
+            break;
+          }
+          case TAG_ACT_YAW_EN: f.actYawEn[ai] = (f.actYawEn[ai] & ~3) | (isNonZeroEnableNum(b, s, e) ? 1 : 2); break;
+          case TAG_ACT_YAW_ANG: {
+            const v = parseStrictNumberBytes(b, s, e);
+            if ((f.actYawEn[ai] & 4) !== 0) (f.extraGimbalChecks ??= []).push([f.agWpIdx[curAgIdx], ai, false, v]);
+            else { f.actYawEn[ai] |= 4; f.actYawAng[ai] = v; }
+            break;
+          }
           case TAG_ACT_FOCAL_LEN: setCompNumSpan(f, f.actFocalVals, f.actFocalStarts, f.actFocalEnds, ai, b, s, e, ov); break;
-          case TAG_ACT_USE_FOCAL_FACTOR: f.actUseFactor[ai] = isOneByteNum(b, s, e); break;
+          case TAG_ACT_USE_FOCAL_FACTOR: f.actUseFactor[ai] = (f.actUseFactor[ai] & ~1) | isOneByteNum(b, s, e); break;
           case TAG_ACT_ORIENTED_MD5:
-            f.actMd5ZeroOrEmpty[ai] = isAllAsciiZeros(b, s, e);
+            f.actMd5ZeroOrEmpty[ai] = isInvalidOrZeroMd5Bytes(b, s, e);
             setCompSpan(f, f.actMd5Starts, f.actMd5Ends, ai, s, e, ov);
             break;
         }
-      } else if (tagId === TAG_ACTION_FUNC) {
-        f.actFuncCode[ai] = matchTrimmedTokenCode(b, s, e, ACT_FUNC_TOKENS, COMP_ACT_OTHER, COMP_ACT_OTHER);
+      } else if (elemDepth === od[TAG_ACTION] + 1) {
+        if (tagId === TAG_ACTION_FUNC) {
+          f.actFuncCode[ai] = matchTrimmedTokenCode(b, s, e, ACT_FUNC_TOKENS, COMP_ACT_OTHER, COMP_ACT_OTHER);
+          setCompSpan(f, f.actFuncStarts, f.actFuncEnds, ai, s, e, ov);
+        } else if (tagId === TAG_ACTION_ID && Number.isNaN(parseStrictUnsignedIntBytes(b, s, e))) {
+          f.actUseFactor[ai] |= 2;
+        }
       }
       return;
     }
@@ -1401,55 +1816,76 @@ export function parseWaylinesForComplianceBytes(
     if ((ctx & F_AG) !== 0) {
       const gi = curAgIdx;
       if ((ctx & F_TRIG) !== 0) {
+        if (elemDepth !== od[TAG_ACTION_TRIGGER] + 1) return;
         if (tagId === TAG_ACTION_TRIGGER_TYPE) {
           f.agTriggerCode[gi] = matchTrimmedTokenCode(b, s, e, TRIG_TOKENS, COMP_TRIG_EMPTY, COMP_TRIG_OTHER);
           setCompSpan(f, f.agTriggerStarts, f.agTriggerEnds, gi, s, e, ov);
         } else if (tagId === TAG_ACTION_TRIGGER_PARAM) f.agTriggerParam[gi] = parseStrictNumberBytes(b, s, e);
-      } else if (tagId === TAG_ACTION_GROUP_ID) setCompNumSpan(f, f.agIds, f.agIdStarts, f.agIdEnds, gi, b, s, e, ov);
-      else if (tagId === TAG_ACTION_GROUP_START) f.agStartIdx[gi] = parseStrictNumberBytes(b, s, e);
-      else if (tagId === TAG_ACTION_GROUP_END) f.agEndIdx[gi] = parseStrictNumberBytes(b, s, e);
+      } else if (elemDepth === od[TAG_ACTION_GROUP] + 1) {
+        if (tagId === TAG_ACTION_GROUP_ID) setCompNumSpan(f, f.agIds, f.agIdStarts, f.agIdEnds, gi, b, s, e, ov, true);
+        else if (tagId === TAG_ACTION_GROUP_START) f.agStartIdx[gi] = parseStrictUnsignedIntBytes(b, s, e);
+        else if (tagId === TAG_ACTION_GROUP_END) f.agEndIdx[gi] = parseStrictUnsignedIntBytes(b, s, e);
+      }
       return;
     }
 
     if ((ctx & F_PM) !== 0) {
       const pi = curPmIdx;
-      if (tagId === TAG_COORDINATES) {
-        if ((ctx & F_POINT) !== 0) {
-          if (parseLngLatPairBytes(b, s, e, scratchPair)) {
-            f.wpCoordValid[pi] = 1; f.wpLngs[pi] = scratchPair[0]; f.wpLats[pi] = scratchPair[1];
-          } else { f.wpCoordValid[pi] = 0; }
+      const sub = st.activePmSubTag;
+      if (sub !== 0) {
+        if (elemDepth !== st.activePmSubDepth + 1) return;
+        if (sub === TAG_POINT) {
+          if (tagId === TAG_COORDINATES) {
+            if (parseLngLatPairBytes(b, s, e, scratchPair)) {
+              f.wpCoordValid[pi] = 1; f.wpLngs[pi] = scratchPair[0]; f.wpLats[pi] = scratchPair[1];
+            } else { f.wpCoordValid[pi] = 0; }
+          }
+        } else if (sub === TAG_TURN_PARAM) {
+          if (tagId === TAG_WP_TURN_MODE) {
+            f.wpTurnModes[pi] = matchTrimmedTokenCode(b, s, e, TURN_TOKENS, COMP_TURN_OTHER, COMP_TURN_OTHER);
+            setCompSpan(f, f.wpTurnStarts, f.wpTurnEnds, pi, s, e, ov);
+          } else if (tagId === TAG_WP_TURN_DAMPING) {
+            f.wpDampings[pi] = parseStrictNumberBytes(b, s, e);
+          }
+        } else if (sub === TAG_HEADING_PARAM) {
+          if (tagId === TAG_WP_HEADING_MODE) {
+            f.wpHeadingPoi[pi] = matchTrimmedTokenCode(b, s, e, HEADING_MODE_TOKENS, COMP_HEAD_INVALID, COMP_HEAD_INVALID);
+            setCompSpan(f, f.wpHeadStarts, f.wpHeadEnds, pi, s, e, ov);
+          } else if (tagId === TAG_WP_POI_POINT) {
+            f.wpPoiValid[pi] = isValidLatLngAltBytes(b, s, e, scratchPair) ? 1 : 0;
+            setCompSpan(f, f.wpPoiStarts, f.wpPoiEnds, pi, s, e, ov);
+          }
+        } else if (sub === TAG_GIMBAL_HEADING_PARAM) {
+          if (tagId === TAG_WP_GIMBAL_PITCH) {
+            const v = parseStrictNumberBytes(b, s, e);
+            if ((f.wpHasGimbalHeading[pi] & 2) !== 0) (f.extraGimbalChecks ??= []).push([pi, -1, true, v]);
+            else { f.wpHasGimbalHeading[pi] |= 2; f.wpGimbalPitch[pi] = v; }
+          } else if (tagId === TAG_WP_GIMBAL_YAW) {
+            const v = parseStrictNumberBytes(b, s, e);
+            if ((f.wpHasGimbalHeading[pi] & 4) !== 0) (f.extraGimbalChecks ??= []).push([pi, -1, false, v]);
+            else { f.wpHasGimbalHeading[pi] |= 4; f.wpGimbalYaw[pi] = v; }
+          }
         }
-      } else if ((ctx & F_TURN) !== 0) {
-        if (tagId === TAG_WP_TURN_MODE) {
-          f.wpTurnModes[pi] = matchTrimmedTokenCode(b, s, e, TURN_TOKENS, COMP_TURN_OTHER, COMP_TURN_OTHER);
-          setCompSpan(f, f.wpTurnStarts, f.wpTurnEnds, pi, s, e, ov);
-        } else if (tagId === TAG_WP_TURN_DAMPING) {
-          const d = parseStrictNumberBytes(b, s, e);
-          f.wpDampings[pi] = Number.isFinite(d) ? d : 0;
-        }
-      } else if ((ctx & F_HEAD) !== 0) {
-        if (tagId === TAG_WP_HEADING_MODE) f.wpHeadingPoi[pi] = matchTrimmedTokenCode(b, s, e, HEADING_POI_TOKENS, 0, 0);
-        else if (tagId === TAG_WP_POI_POINT) {
-          f.wpPoiValid[pi] = isValidLatLngAltBytes(b, s, e, scratchPair) ? 1 : 0;
-          setCompSpan(f, f.wpPoiStarts, f.wpPoiEnds, pi, s, e, ov);
-        }
-      } else if ((ctx & F_GIMB) !== 0) {
-        if (tagId === TAG_WP_GIMBAL_PITCH) f.wpGimbalPitch[pi] = parseStrictNumberBytes(b, s, e);
-        else if (tagId === TAG_WP_GIMBAL_YAW) f.wpGimbalYaw[pi] = parseStrictNumberBytes(b, s, e);
-      } else if (tagId === TAG_INDEX) setCompNumSpan(f, f.wpIndexVals, f.wpIndexStarts, f.wpIndexEnds, pi, b, s, e, ov);
-      else if (tagId === TAG_EXECUTE_HEIGHT) f.wpExecHeights[pi] = parseStrictNumberBytes(b, s, e);
-      else if (tagId === TAG_WAYPOINT_SPEED) setCompNumSpan(f, f.wpSpeeds, f.wpSpeedStarts, f.wpSpeedEnds, pi, b, s, e, ov);
+      } else if (elemDepth === od[TAG_PLACEMARK] + 1) {
+        if (tagId === TAG_INDEX) setCompNumSpan(f, f.wpIndexVals, f.wpIndexStarts, f.wpIndexEnds, pi, b, s, e, ov, true);
+        else if (tagId === TAG_EXECUTE_HEIGHT) f.wpExecHeights[pi] = parseStrictNumberBytes(b, s, e);
+        else if (tagId === TAG_WAYPOINT_SPEED) setCompNumSpan(f, f.wpSpeeds, f.wpSpeedStarts, f.wpSpeedEnds, pi, b, s, e, ov);
+      }
       return;
     }
 
-    if (tagId === TAG_EXECUTE_HEIGHT_MODE || tagId === TAG_AUTO_FLIGHT_SPEED) {
+    if (
+      elemDepth === od[TAG_FOLDER] + 1 &&
+      (tagId === TAG_EXECUTE_HEIGHT_MODE || tagId === TAG_AUTO_FLIGHT_SPEED || tagId === TAG_TEMPLATE_ID || tagId === TAG_WAYLINE_ID)
+    ) {
       assignScopedProp(f, SC_FOLDER, tagId, ov ?? decodeTrimmedLeafBytes(b, s, e));
     }
   };
 
   return runWpmlDocScan(buf, doc, options, {
     wantDataName: false,
-    pmSubMask: COMP_PM_SUB_MASK,
+    detectExtendedData: false,
+    pmSubMask: PM_SUB_MASK,
     skipPlacemarks: false,
     onFolder(sc) {
       const f = createComplianceFolder(128);
@@ -1473,14 +1909,14 @@ export function parseWaylinesForComplianceBytes(
       curFolder!.agActCount[curAgIdx]++;
       if (!sc) curActIdx = ai;
     },
-    onGimbalHeading() { curFolder!.wpHasGimbalHeading[curPmIdx] = 1; },
-    onLeaf(ctx, srcBuf, tagId, rawStart, rawEnd, flags, vBuf) {
+    onGimbalHeading() { curFolder!.wpHasGimbalHeading[curPmIdx] |= 1; },
+    onLeaf(st, srcBuf, tagId, rawStart, rawEnd, flags, vBuf, elemDepth) {
       if (vBuf === null && (flags & 2) === 0) {
-        assignComp(ctx, tagId, srcBuf, rawStart, rawEnd, null);
+        assignComp(st, tagId, srcBuf, rawStart, rawEnd, null, elemDepth);
       } else {
         const val = decodeLeafValue(srcBuf, rawStart, rawEnd, flags, vBuf);
         const enc = val.length === 0 ? EMPTY_U8 : utf8Encoder.encode(val);
-        assignComp(ctx, tagId, enc, 0, enc.length, val);
+        assignComp(st, tagId, enc, 0, enc.length, val, elemDepth);
       }
     },
   });

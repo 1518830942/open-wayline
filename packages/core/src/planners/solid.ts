@@ -6,10 +6,102 @@ import {
 import type { DroneProfile, Mission, WaylineSegment, Waypoint } from '../types.js';
 import { generatePolygonSweepEnu } from './area.js';
 import {
-  MAX_PLANNED_WAYPOINTS, clamp, clampOverlap, clampPitch, computeOverlapSpacing,
-  emitEnuLegWaypoints, filterValidGeoPoints, finiteOr, posFinite,
-  pushCappedWaypoint, pushSegmentIfNonEmpty, round2, sanitizePositiveSpeed, type PlannerOutput,
+  MAX_PLANNED_WAYPOINTS, MAX_PLANNER_ALTITUDE_M, clamp, clampOverlap, clampPitch, computeOverlapSpacing,
+  emitEnuLegWaypoints, filterValidGeoPoints, finiteOr, posFinite, pushSegmentIfNonEmpty,
+  round2, sanitizeHeightBand, sanitizePositiveSpeed, type PlannerOutput,
 } from './common.js';
+
+function convexHullEnu(points: readonly Point2D[]): Point2D[] {
+  const pts = points
+    .filter((p) => Number.isFinite(p.east) && Number.isFinite(p.north))
+    .slice()
+    .sort((a, b) => a.east - b.east || a.north - b.north);
+  if (pts.length <= 2) return pts;
+  const cross = (o: Point2D, a: Point2D, b: Point2D): number =>
+    (a.east - o.east) * (b.north - o.north) - (a.north - o.north) * (b.east - o.east);
+  const lower: Point2D[] = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper: Point2D[] = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+interface SegBox {
+  a: Point2D; b: Point2D;
+  minE: number; maxE: number; minN: number; maxN: number;
+}
+
+function toSegBoxes(ring: readonly Point2D[]): SegBox[] {
+  const n = ring.length;
+  const boxes = new Array<SegBox>(n);
+  for (let i = 0; i < n; i++) {
+    const a = ring[i], b = ring[(i + 1) % n];
+    boxes[i] = {
+      a, b,
+      minE: a.east < b.east ? a.east : b.east, maxE: a.east > b.east ? a.east : b.east,
+      minN: a.north < b.north ? a.north : b.north, maxN: a.north > b.north ? a.north : b.north,
+    };
+  }
+  return boxes;
+}
+
+function ptToSegDistSqEnu(p: Point2D, a: Point2D, b: Point2D): number {
+  const dx = b.east - a.east, dy = b.north - a.north, l2 = dx * dx + dy * dy;
+  const t = l2 === 0 ? 0 : clamp(((p.east - a.east) * dx + (p.north - a.north) * dy) / l2, 0, 1);
+  const ex = p.east - (a.east + dx * t), ey = p.north - (a.north + dy * t);
+  return ex * ex + ey * ey;
+}
+
+function segToSegDistSqEnu(a1: Point2D, a2: Point2D, b1: Point2D, b2: Point2D): number {
+  const d1 = (b2.east - b1.east) * (a1.north - b1.north) - (b2.north - b1.north) * (a1.east - b1.east);
+  const d2 = (b2.east - b1.east) * (a2.north - b1.north) - (b2.north - b1.north) * (a2.east - b1.east);
+  const d3 = (a2.east - a1.east) * (b1.north - a1.north) - (a2.north - a1.north) * (b1.east - a1.east);
+  const d4 = (a2.east - a1.east) * (b2.north - a1.north) - (a2.north - a1.north) * (b2.east - a1.east);
+  if (d1 * d2 < 0 && d3 * d4 < 0) return 0;
+  return Math.min(
+    ptToSegDistSqEnu(a1, b1, b2),
+    ptToSegDistSqEnu(a2, b1, b2),
+    ptToSegDistSqEnu(b1, a1, a2),
+    ptToSegDistSqEnu(b2, a1, a2),
+  );
+}
+
+function ringHasMinClearanceEnu(buffered: readonly Point2D[], roof: readonly Point2D[], minClearM: number): boolean {
+  const rBoxes = toSegBoxes(roof).sort((x, y) => x.minE - y.minE);
+  const qBoxes = toSegBoxes(buffered).sort((x, y) => x.minE - y.minE);
+  const minClearSq = minClearM * minClearM;
+  const active: SegBox[] = [];
+  let rCursor = 0;
+  for (let i = 0; i < qBoxes.length; i++) {
+    const q = qBoxes[i];
+    const loE = q.minE - minClearM, hiE = q.maxE + minClearM;
+    const loN = q.minN - minClearM, hiN = q.maxN + minClearM;
+    let write = 0;
+    for (let k = 0; k < active.length; k++) {
+      if (active[k].maxE >= loE) active[write++] = active[k];
+    }
+    active.length = write;
+    while (rCursor < rBoxes.length && rBoxes[rCursor].minE <= hiE) {
+      if (rBoxes[rCursor].maxE >= loE) active.push(rBoxes[rCursor]);
+      rCursor++;
+    }
+    for (let k = 0; k < active.length; k++) {
+      const r = active[k];
+      if (r.minE > hiE || r.maxN < loN || r.minN > hiN) continue;
+      if (segToSegDistSqEnu(q.a, q.b, r.a, r.b) < minClearSq) return false;
+    }
+  }
+  return true;
+}
 
 export function planSolidOrbitMission(mission: Mission, drone: DroneProfile): PlannerOutput {
   const warnings: string[] = [];
@@ -27,9 +119,8 @@ export function planSolidOrbitMission(mission: Mission, drone: DroneProfile): Pl
     return { waypoints: [], segments: [], warnings };
   }
 
-  const standoffM = Math.max(3, finiteOr(params.standoffDistanceM, 15));
-  const bottomH = finiteOr(params.bottomHeightM, 15);
-  const topH = Math.max(bottomH + 2, finiteOr(params.topHeightM, bottomH + 30));
+  const standoffM = clamp(posFinite(params.standoffDistanceM, 15), 3, MAX_PLANNER_ALTITUDE_M);
+  const { bottomH, topH } = sanitizeHeightBand(params.bottomHeightM, params.topHeightM, 15, 30, 'Solid', warnings);
   const heightSpan = topH - bottomH;
   const frontOv = clampOverlap(params.frontOverlapPct, 75), sideOv = clampOverlap(params.sideOverlapPct, 70);
   const fp = computeCameraFootprintSize(standoffM, drone.camera);
@@ -41,6 +132,14 @@ export function planSolidOrbitMission(mission: Mission, drone: DroneProfile): Pl
   );
   const gimbalPitchDeg = clampPitch(params.gimbalPitchDeg, -15, drone);
 
+  if (shape === 'prism' && validFootprint.length >= 3) {
+    const probeFrame = createEnuFrame({ lng: validFootprint[0].lng, lat: validFootprint[0].lat, alt: 0 });
+    if (Math.abs(polygonSignedAreaEnu(validFootprint.map((p) => probeFrame.toEnuXY(p.lng, p.lat)))) < 1e-3) {
+      warnings.push('Solid prism footprint is degenerate (zero area).');
+      return { waypoints: [], segments: [], warnings };
+    }
+  }
+
   const center = shape === 'prism' && validFootprint.length >= 3
     ? polygonCentroid(validFootprint)
     : hasCenter ? params.center : polygonCentroid(validFootprint);
@@ -50,8 +149,8 @@ export function planSolidOrbitMission(mission: Mission, drone: DroneProfile): Pl
   let roofPolygonEnu: Point2D[] = [];
 
   if (shape === 'cylinder' || validFootprint.length < 3) {
-    const baseR = Math.max(2, finiteOr(params.radiusM, 20)), orbitR = baseR + standoffM;
-    const minSides = clamp(finiteOr(params.sides, 12), 8, 1000);
+    const baseR = clamp(posFinite(params.radiusM, 20), 2, MAX_PLANNER_ALTITUDE_M), orbitR = baseR + standoffM;
+    const minSides = clamp(Math.round(finiteOr(params.sides, 12)), 8, 1000);
     const count = clamp(Math.ceil((2 * Math.PI * orbitR) / horizStepM), minSides, 1000);
     for (let i = 0; i < count; i++) {
       const a = (params.clockwise ? 1 : -1) * ((2 * Math.PI * i) / count);
@@ -63,7 +162,18 @@ export function planSolidOrbitMission(mission: Mission, drone: DroneProfile): Pl
     }
   } else {
     roofPolygonEnu = validFootprint.map((p) => frame.toEnuXY(p.lng, p.lat));
-    const buffered = bufferPolygonEnu(roofPolygonEnu, standoffM);
+    const origArea = Math.abs(polygonSignedAreaEnu(roofPolygonEnu));
+    let buffered = bufferPolygonEnu(roofPolygonEnu, standoffM);
+    let fellBack =
+      Math.abs(polygonSignedAreaEnu(buffered)) <= origArea + 1e-3 ||
+      !ringHasMinClearanceEnu(buffered, roofPolygonEnu, standoffM * 0.99);
+    if (fellBack) {
+      const hull = convexHullEnu(roofPolygonEnu);
+      if (hull.length >= 3) buffered = bufferPolygonEnu(hull, standoffM);
+      warnings.push(
+        `Concave solid footprint could not be directly offset by ${standoffM}m without self-intersection; conservatively buffered its convex hull to preserve standoff clearance.`,
+      );
+    }
     const ccw = polygonSignedAreaEnu(buffered) >= 0 ? buffered : [...buffered].reverse();
     const ordered = params.clockwise ? [...ccw].reverse() : ccw;
     for (let i = 0; i < ordered.length; i++) {
@@ -101,7 +211,7 @@ export function planSolidOrbitMission(mission: Mission, drone: DroneProfile): Pl
   }
 
   if (params.includeTopCap && roofPolygonEnu.length >= 3 && !truncated) {
-    const capOffset = Math.max(5, finiteOr(params.topCapAltitudeOffsetM, 15));
+    const capOffset = clamp(posFinite(params.topCapAltitudeOffsetM, 15), 5, 1000);
     const { trackSpacingM, photoSpacingM } = computeOverlapSpacing(capOffset, frontOv, sideOv, drone.camera, 75, 70, 2, 2);
     const { legs, truncated: capTrunc } = generatePolygonSweepEnu(
       roofPolygonEnu, 0, trackSpacingM, photoSpacingM, MAX_PLANNED_WAYPOINTS - waypoints.length, false,

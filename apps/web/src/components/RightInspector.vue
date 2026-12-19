@@ -1,3 +1,23 @@
+<script lang="ts">
+export function syncInputValue(ev: Event, committed: number | ''): void {
+  const el = ev.target as HTMLInputElement | null;
+  if (!el) return;
+  const display = committed === '' ? '' : String(committed);
+  if (el.value !== display || el.validity?.badInput) el.value = display;
+}
+
+export function parseValidNumber(
+  ev: Event, min: number, max: number, step: number | 'any' = 'any',
+): number | null {
+  const raw = (ev.target as HTMLInputElement).value.trim();
+  if (raw === '') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  if (step === 1 && !Number.isInteger(num)) return null;
+  return num || 0;
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import {
@@ -97,28 +117,28 @@ const selectedWp = computed(() =>
   selectedWaypointIndex.value !== null ? (mission.value.waypoints[selectedWaypointIndex.value] ?? null) : null,
 );
 
-function parseValidNumber(ev: Event, min: number, max: number): number | null {
-  const raw = (ev.target as HTMLInputElement).value.trim();
-  if (raw === '') return null;
-  const num = Number(raw);
-  return Number.isFinite(num) && num >= min && num <= max ? num : null;
-}
+type WpNumField = 'alt' | 'speedMs' | 'headingDeg' | 'gimbalPitchDeg';
+
+const toNumDisplay = (v: unknown): number | '' =>
+  v == null || !Number.isFinite(Number(v)) ? '' : Number(v);
 
 const bindNum = <T extends object, K extends keyof T>(
   obj: T, key: K, label: string, min: number, max: number, undoKey: string, step: number | 'any' = 'any',
 ): NumberField => {
-  const cur = obj[key];
-  const val: number | '' = cur == null || !Number.isFinite(Number(cur)) ? '' : Number(cur);
+  const commit = (ev: Event) => {
+    endCoalescedUndo();
+    syncInputValue(ev, toNumDisplay(obj[key]));
+  };
   return {
-    kind: 'number', id: undoKey, label, value: val, min, max, step,
+    kind: 'number', id: undoKey, label, value: toNumDisplay(obj[key]), min, max, step,
     onInput: (ev) => {
-      const raw = (ev.target as HTMLInputElement).value.trim();
-      const num = Number(raw);
-      if (raw === '' || !Number.isFinite(num)) return;
+      const num = parseValidNumber(ev, min, max, step);
+      if (num === null) return;
       (obj as Record<keyof T, unknown>)[key] = num;
       recordCoalescedEdit(undoKey);
     },
-    onChange: endCoalescedUndo,
+    onChange: commit,
+    onBlur: commit,
   };
 };
 
@@ -206,11 +226,23 @@ function onPatrolModeChange(): void {
   recordDiscreteEdit(true);
 }
 
-function onWpNumInput(
-  idx: number, field: 'alt' | 'speedMs' | 'headingDeg' | 'gimbalPitchDeg', min: number, max: number, ev: Event,
-): void {
+function getCommittedWpNum(idx: number, field: WpNumField): number | '' {
+  const wp = mission.value.waypoints[idx];
+  if (!wp) return '';
+  if (field === 'alt') return toNumDisplay(wp.alt);
+  if (field === 'speedMs') return toNumDisplay(wp.speedMs ?? mission.value.config.globalSpeedMs);
+  if (field === 'headingDeg') return toNumDisplay(wp.headingDeg ?? 0);
+  return toNumDisplay(wp.gimbalPitchDeg ?? -25);
+}
+
+function onWpNumInput(idx: number, field: WpNumField, min: number, max: number, ev: Event): void {
   const val = parseValidNumber(ev, min, max);
   if (val !== null) updateWaypointAt(idx, { [field]: val }, false, { coalescedKey: `wp:${idx}:${field}` });
+}
+
+function onWpNumCommit(idx: number, field: WpNumField, ev: Event): void {
+  endCoalescedUndo();
+  syncInputValue(ev, getCommittedWpNum(idx, field));
 }
 
 function onActionNumInput(
@@ -220,6 +252,15 @@ function onActionNumInput(
   if (val !== null) {
     updateWaypointAction(wpIdx, act.id, { [field]: val }, { coalescedKey: `act:${wpIdx}:${act.id}:${field}` });
   }
+}
+
+function onActionNumCommit(
+  wpIdx: number, actionId: string, field: ActionNumKey, def: number, ev: Event,
+): void {
+  endCoalescedUndo();
+  const liveAct = mission.value.waypoints[wpIdx]?.actions.find((a) => a.id === actionId);
+  if (!liveAct) return;
+  syncInputValue(ev, toNumDisplay(liveAct[field] ?? def));
 }
 
 const aircraftFields = computed<FieldDescriptor[]>(() => {
@@ -240,12 +281,15 @@ const selectedWpFields = computed<FieldDescriptor[]>(() => {
   if (idx === null || !wp) return [];
   const r = messages.value.right;
   const wpF = (
-    field: 'alt' | 'speedMs' | 'headingDeg' | 'gimbalPitchDeg',
+    field: WpNumField,
     label: string, value: number, min: number, max: number, opts?: { required?: boolean; testId?: string },
-  ): NumberField => ({
-    kind: 'number', id: `wp.${field}`, label, value, min, max, required: opts?.required, testId: opts?.testId,
-    onInput: (ev) => onWpNumInput(idx, field, min, max, ev), onChange: endCoalescedUndo,
-  });
+  ): NumberField => {
+    const commit = (ev: Event) => onWpNumCommit(idx, field, ev);
+    return {
+      kind: 'number', id: `wp.${field}`, label, value, min, max, required: opts?.required, testId: opts?.testId,
+      onInput: (ev) => onWpNumInput(idx, field, min, max, ev), onChange: commit, onBlur: commit,
+    };
+  };
   return [
     pair(
       'wp.altSpd',
@@ -509,7 +553,8 @@ const patrolLabel = (t: PatrolTargetType): string => {
                     class="input input-mini mono" type="number" :min="cfg.min" :max="cfg.max" step="any"
                     :value="act[cfg.field] ?? cfg.def"
                     @input="onActionNumInput(selectedWaypointIndex, act, cfg.field, cfg.min, cfg.max, $event)"
-                    @change="endCoalescedUndo"
+                    @change="onActionNumCommit(selectedWaypointIndex, act.id, cfg.field, cfg.def, $event)"
+                    @blur="onActionNumCommit(selectedWaypointIndex, act.id, cfg.field, cfg.def, $event)"
                   />
                 </label>
               </div>

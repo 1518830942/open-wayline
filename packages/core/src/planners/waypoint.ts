@@ -25,7 +25,7 @@ export function planWaypointMission(mission: Mission, drone: DroneProfile): Plan
       ...wp,
       id: wp.id || `wp_${idx}`,
       index: idx,
-      speedMs: wp.useGlobalSpeed === false && wp.speedMs !== undefined ? wp.speedMs : (wp.speedMs ?? fallbackSpeed),
+      speedMs: wp.useGlobalSpeed === true ? fallbackSpeed : (wp.speedMs ?? fallbackSpeed),
       useGlobalSpeed: wp.useGlobalSpeed ?? wp.speedMs === undefined,
       headingDeg: Number.isFinite(rawHeading) ? Math.round(normalizeHeadingDeg(rawHeading) * 100) / 100 : 0,
       headingMode: wp.headingMode ?? globalHeadingMode,
@@ -37,7 +37,11 @@ export function planWaypointMission(mission: Mission, drone: DroneProfile): Plan
 
   const validTriggers: SegmentActionTrigger[] = [];
   for (const t of mission.actionTriggers ?? []) {
-    if (t && t.startIndex >= 0 && t.endIndex < waypoints.length && t.endIndex > t.startIndex && Number.isFinite(t.triggerParam) && t.triggerParam > 0) {
+    if (
+      t && t.action && Number.isInteger(t.startIndex) && Number.isInteger(t.endIndex) &&
+      t.startIndex >= 0 && t.endIndex < waypoints.length && t.endIndex > t.startIndex &&
+      Number.isFinite(t.triggerParam) && t.triggerParam > 0
+    ) {
       validTriggers.push({ ...t, action: { ...t.action } });
     }
   }

@@ -4,19 +4,46 @@ import {
   MAX_PLANNED_WAYPOINTS,
   MIN_CUTTING_DISTANCE_M,
   clamp,
+  clampPitch,
   computeOverlapSpacing,
   emitEnuLegWaypoints,
   filterValidGeoPoints,
   finiteOr,
   makeContinuousTrigger,
-  posFinite,
   pushSegmentIfNonEmpty,
   round2,
+  sanitizeAltitudeM,
   sanitizePositiveSpeed,
   type PlannerOutput,
 } from './common.js';
 
 const MAX_STRIP_BLOCKS = 500;
+
+function dedupEnuPolyline(pts: Point2D[], minGapM = 0.6): Point2D[] {
+  const out: Point2D[] = [];
+  for (const p of pts) {
+    if (!Number.isFinite(p.east) || !Number.isFinite(p.north)) continue;
+    const prev = out[out.length - 1];
+    if (!prev || Math.hypot(p.east - prev.east, p.north - prev.north) >= minGapM) out.push({ east: p.east, north: p.north });
+  }
+  return out;
+}
+
+function advancePolylineStart(pts: Point2D[], distM: number): Point2D[] {
+  let rem = distM;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const len = Math.hypot(b.east - a.east, b.north - a.north);
+    if (len > rem + 0.6) {
+      const t = rem / len;
+      return [{ east: a.east + (b.east - a.east) * t, north: a.north + (b.north - a.north) * t }, ...pts.slice(i + 1)];
+    }
+    rem -= len;
+  }
+  return pts.length >= 2 && Math.hypot(pts[pts.length - 1].east - pts[0].east, pts[pts.length - 1].north - pts[0].north) >= 0.65
+    ? [pts[pts.length - 1]]
+    : [];
+}
 
 function splitPolylineEnu(pts: Point2D[], cuttingDistanceM: number): { blocks: Point2D[][]; truncated: boolean } {
   if (pts.length < 2) return { blocks: [], truncated: false };
@@ -55,7 +82,7 @@ export function planStripMission(mission: Mission, drone: DroneProfile): Planner
     return { waypoints: [], segments: [], actionTriggers: [], warnings };
   }
 
-  const altitudeM = Math.max(5, posFinite(params.altitudeM, mission.config.globalAltitudeM || 80));
+  const altitudeM = sanitizeAltitudeM(params.altitudeM, mission.config.globalAltitudeM, 80);
   const { trackSpacingM, photoSpacingM } = computeOverlapSpacing(
     altitudeM, params.frontOverlapPct, params.sideOverlapPct, drone.camera, 80, 70, 3, 2,
   );
@@ -70,30 +97,37 @@ export function planStripMission(mission: Mission, drone: DroneProfile): Planner
   const offsets: number[] = [];
   if (params.includeCenterLine) {
     offsets.push(0);
-    for (let d = trackSpacingM; d <= leftExtend + trackSpacingM * 0.25; d += trackSpacingM) offsets.unshift(-Math.min(d, leftExtend));
-    for (let d = trackSpacingM; d <= rightExtend + trackSpacingM * 0.25; d += trackSpacingM) offsets.push(Math.min(d, rightExtend));
+    if (Number.isFinite(trackSpacingM) && trackSpacingM > 0) {
+      for (let d = trackSpacingM; d <= leftExtend + trackSpacingM * 0.25; d += trackSpacingM) offsets.unshift(-Math.min(d, leftExtend));
+      for (let d = trackSpacingM; d <= rightExtend + trackSpacingM * 0.25; d += trackSpacingM) offsets.push(Math.min(d, rightExtend));
+    }
   } else {
     const totalW = leftExtend + rightExtend;
-    const lines = clamp(Math.ceil(totalW / trackSpacingM) + 1, 1, 200);
+    const safeTrack = Number.isFinite(trackSpacingM) && trackSpacingM > 0 ? trackSpacingM : 20;
+    const lines = clamp(Math.ceil(totalW / safeTrack) + 1, 1, 200);
     for (let i = 0; i < lines; i++) offsets.push(-leftExtend + (lines === 1 ? 0.5 : i / (lines - 1)) * totalW);
   }
   const uniqueOffsets = offsets.filter((v, idx, arr) => idx === 0 || Math.abs(v - arr[idx - 1]) > 0.25);
 
   const frame = createEnuFrame({ lng: polyline[0].lng, lat: polyline[0].lat, alt: 0 });
-  const { blocks, truncated: blocksTruncated } = splitPolylineEnu(
-    polyline.map((p) => frame.toEnuXY(p.lng, p.lat)), cuttingDistanceM,
-  );
+  const cleanEnu = dedupEnuPolyline(polyline.map((p) => frame.toEnuXY(p.lng, p.lat)));
+  if (cleanEnu.length < 2) {
+    warnings.push('Corridor strip polyline requires at least 2 distinct vertices (>= 0.6m apart).');
+    return { waypoints: [], segments: [], actionTriggers: [], warnings };
+  }
+  const { blocks, truncated: blocksTruncated } = splitPolylineEnu(cleanEnu, cuttingDistanceM);
 
   const waypoints: Waypoint[] = [], segments: WaylineSegment[] = [], allTriggers: SegmentActionTrigger[] = [];
   const speedMs = sanitizePositiveSpeed(
     mission.config.globalSpeedMs, drone.flight.defaultSpeedMs, drone.flight.maxHorizontalSpeedMs, warnings, 'strip flight speed',
   );
-  const gimbalPitchDeg = finiteOr(params.gimbalPitchDeg, -90);
+  const gimbalPitchDeg = clampPitch(params.gimbalPitchDeg, -90, drone);
   const continuous = !params.hoverAtWaypoints;
   const lensFormat = drone.camera.defaultImageFormat ?? 'wide';
   const roundedAlt = round2(altitudeM);
   const turnMode = params.hoverAtWaypoints ? 'toPointAndStopWithDiscontinuityCurvature' : 'coordinateTurn';
   let truncated = blocksTruncated;
+  let lastEmittedEnu: Point2D | null = null;
 
   for (let bIdx = 0; bIdx < blocks.length && !truncated; bIdx++) {
     const segStart = waypoints.length;
@@ -101,9 +135,14 @@ export function planStripMission(mission: Mission, drone: DroneProfile): Planner
     let forward = true;
 
     for (let oIdx = 0; oIdx < uniqueOffsets.length && !truncated; oIdx++) {
-      const shifted = offsetPolylineEnu(blocks[bIdx], uniqueOffsets[oIdx]);
+      let shifted = dedupEnuPolyline(offsetPolylineEnu(blocks[bIdx], uniqueOffsets[oIdx]));
       if (!forward) shifted.reverse();
       forward = !forward;
+      if (shifted.length === 0) continue;
+      if (lastEmittedEnu && Math.hypot(shifted[0].east - lastEmittedEnu.east, shifted[0].north - lastEmittedEnu.north) < 0.65) {
+        shifted = advancePolylineStart(shifted, 1.0);
+        if (shifted.length === 0) continue;
+      }
 
       const trackStart = waypoints.length;
       truncated = emitEnuLegWaypoints({
@@ -118,6 +157,7 @@ export function planStripMission(mission: Mission, drone: DroneProfile): Planner
         },
       });
       const trackEnd = waypoints.length - 1;
+      if (trackEnd >= trackStart) lastEmittedEnu = shifted[Math.min(shifted.length - 1, trackEnd - trackStart)];
       if (continuous && trackEnd > trackStart) {
         const trig = makeContinuousTrigger(
           trackStart, trackEnd, params.shootMode, photoSpacingM, speedMs,

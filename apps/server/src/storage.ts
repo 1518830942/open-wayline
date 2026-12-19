@@ -4,8 +4,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { BigIntStats } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, type BigIntStats } from 'node:fs';
+import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { GeoPoint3D, Mission, NoFlyZone } from '@open-wayline/core';
 
@@ -54,29 +54,50 @@ export function assertSafeResourceId(id: string): string {
   return id;
 }
 
-const isEnoent = (err: unknown): boolean =>
-  typeof err === 'object' && err !== null && 'code' in err && (err as { code?: string }).code === 'ENOENT';
-
-async function nullOnEnoent<T>(op: () => Promise<T>): Promise<T | null> {
-  try { return await op(); } catch (err) { if (isEnoent(err)) return null; throw err; }
-}
+const ISOLATED_FS_CODES = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EISDIR', 'ELOOP']);
+const getErrCode = (err: unknown): string | undefined =>
+  typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: string }).code : undefined;
+const isEnoent = (err: unknown): boolean => getErrCode(err) === 'ENOENT';
+const isIsolatedFsError = (err: unknown): boolean => { const c = getErrCode(err); return c !== undefined && ISOLATED_FS_CODES.has(c); };
 
 async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void> {
   const tmp = `${filePath}.${randomUUID()}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  await rename(tmp, filePath);
+  try {
+    await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    await rename(tmp, filePath);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
-const statBigIntOrNull = (filePath: string) => nullOnEnoent(() => stat(filePath, { bigint: true }));
+async function statBigIntOrNull(filePath: string): Promise<BigIntStats | null> {
+  try {
+    const st = await lstat(filePath, { bigint: true });
+    return st.isFile() && !st.isSymbolicLink() ? st : null;
+  } catch (err) {
+    if (isIsolatedFsError(err)) return null;
+    throw err;
+  }
+}
 
-async function readJsonFile<T>(filePath: string): Promise<T | null> {
-  const raw = await nullOnEnoent(() => readFile(filePath, 'utf8'));
-  if (!raw || !raw.trim()) return null;
+async function readJsonFile<T>(filePath: string, expectedId?: string): Promise<T | null> {
+  let raw: string;
+  try {
+    const fh = await open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try { raw = await fh.readFile('utf8'); } finally { await fh.close(); }
+  } catch (err) {
+    if (isIsolatedFsError(err)) return null;
+    throw err;
+  }
+  if (!raw.trim()) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
     const id = (parsed as Record<string, unknown>).id;
-    return typeof id === 'string' && id ? (parsed as T) : null;
+    if (typeof id !== 'string' || !SAFE_ID_RE.test(id)) return null;
+    if (expectedId !== undefined && id !== expectedId) return null;
+    return parsed as T;
   } catch { return null; } // Isolate truncated/corrupted JSON files (R1-S01)
 }
 
@@ -135,6 +156,9 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
   private listBuffer: Buffer | null = null;
   private revision = 0;
   private saveSeq = 0;
+  private writeClock = 0;
+  private activeReaders = 0;
+  private activeWriters = 0;
   private syncInFlight: Promise<void> | null = null;
 
   constructor(readonly dir: string) {}
@@ -150,7 +174,10 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
     this.revision += 1;
   }
 
-  private bumpSeq(name: string): void { this.fileWriteSeq.set(name, (this.fileWriteSeq.get(name) ?? 0) + 1); }
+  private bumpSeq(name: string): void { this.fileWriteSeq.set(name, ++this.writeClock); }
+  private maybePruneWriteSeq(): void {
+    if (this.activeReaders === 0 && this.activeWriters === 0 && this.fileWriteSeq.size > 0) this.fileWriteSeq.clear();
+  }
 
   private store(name: string, st: BigIntStats, item: T | null, opts?: { token?: string; jsonText?: string }): CachedEntry<T> {
     const token = opts?.token ?? makeStatToken(st);
@@ -185,49 +212,62 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
   }
 
   private async performDiskSync(): Promise<void> {
-    const preSeq = new Map(this.fileWriteSeq);
-    const dirents = await readdir(this.dir, { withFileTypes: true });
-    const seen = new Set<string>();
-    const jsonNames: string[] = [];
-    for (const d of dirents) if (d.isFile() && d.name.endsWith('.json')) { seen.add(d.name); jsonNames.push(d.name); }
+    this.activeReaders += 1;
+    try {
+      const preSeq = new Map(this.fileWriteSeq);
+      const dirents = await readdir(this.dir, { withFileTypes: true });
+      const seen = new Set<string>();
+      const jsonNames: string[] = [];
+      for (const d of dirents) if (d.isFile() && d.name.endsWith('.json')) { seen.add(d.name); jsonNames.push(d.name); }
 
-    let mutated = false;
-    for (const existing of [...this.entries.keys()]) {
-      if (!seen.has(existing) && (this.fileWriteSeq.get(existing) ?? 0) === (preSeq.get(existing) ?? 0)) {
-        this.entries.delete(existing);
-        mutated = true;
-      }
-    }
-
-    if (jsonNames.length > 0) {
-      const seqAtStart = jsonNames.map((n) => this.fileWriteSeq.get(n) ?? 0);
-      const stats = await Promise.all(jsonNames.map((n) => statBigIntOrNull(join(this.dir, n))));
-      const toRead: number[] = [];
-      for (let i = 0; i < jsonNames.length; i++) {
-        const name = jsonNames[i]!;
-        if ((this.fileWriteSeq.get(name) ?? 0) !== seqAtStart[i]) continue;
-        const st = stats[i];
-        if (!st) { if (this.entries.delete(name)) mutated = true; continue; }
-        const cached = this.entries.get(name);
-        if (!cached || !matchesStat(cached, st)) toRead.push(i);
-      }
-      if (toRead.length > 0) {
-        const loaded = await Promise.all(toRead.map((idx) => readJsonFile<T>(join(this.dir, jsonNames[idx]!))));
-        for (let k = 0; k < toRead.length; k++) {
-          const idx = toRead[k]!, name = jsonNames[idx]!;
-          if ((this.fileWriteSeq.get(name) ?? 0) !== seqAtStart[idx]) continue;
-          this.store(name, stats[idx]!, loaded[k] ?? null);
+      let mutated = false;
+      for (const existing of [...this.entries.keys()]) {
+        if (!seen.has(existing) && (this.fileWriteSeq.get(existing) ?? 0) === (preSeq.get(existing) ?? 0)) {
+          this.entries.delete(existing);
           mutated = true;
         }
       }
+
+      if (jsonNames.length > 0) {
+        const seqAtStart = jsonNames.map((n) => this.fileWriteSeq.get(n) ?? 0);
+        const statResults = await Promise.allSettled(jsonNames.map((n) => statBigIntOrNull(join(this.dir, n))));
+        const stats = statResults.map((r) => (r.status === 'fulfilled' ? r.value : null));
+        const toRead: number[] = [];
+        for (let i = 0; i < jsonNames.length; i++) {
+          const name = jsonNames[i]!;
+          if ((this.fileWriteSeq.get(name) ?? 0) !== seqAtStart[i]) continue;
+          const st = stats[i];
+          if (!st) { if (this.entries.delete(name)) mutated = true; continue; }
+          const cached = this.entries.get(name);
+          if (!cached || !matchesStat(cached, st)) toRead.push(i);
+        }
+        if (toRead.length > 0) {
+          const readResults = await Promise.allSettled(
+            toRead.map((idx) => {
+              const name = jsonNames[idx]!;
+              return readJsonFile<T>(join(this.dir, name), name.slice(0, -5));
+            }),
+          );
+          for (let k = 0; k < toRead.length; k++) {
+            const idx = toRead[k]!, name = jsonNames[idx]!;
+            if ((this.fileWriteSeq.get(name) ?? 0) !== seqAtStart[idx]) continue;
+            const r = readResults[k]!;
+            this.store(name, stats[idx]!, r.status === 'fulfilled' ? (r.value ?? null) : null);
+            mutated = true;
+          }
+        }
+      }
+      if (mutated) this.invalidate();
+    } finally {
+      this.activeReaders -= 1;
+      this.maybePruneWriteSeq();
     }
-    if (mutated) this.invalidate();
   }
 
   async list(): Promise<T[]> { await this.syncFromDisk(); return this.ensureSorted().items.slice(); }
   async listWithRevision(): Promise<{ items: T[]; revision: number }> {
     await this.syncFromDisk();
-    return { items: this.ensureSorted().items, revision: this.revision };
+    return { items: this.ensureSorted().items.slice(), revision: this.revision };
   }
 
   async listJsonBuffer(filterKey?: string, predicate?: (item: T) => boolean): Promise<Buffer> {
@@ -244,24 +284,30 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
   }
 
   private async resolveById(id: string): Promise<CachedEntry<T> | null> {
-    const name = `${id}.json`, filePath = join(this.dir, name);
-    const startSeq = this.fileWriteSeq.get(name) ?? 0;
-    const st = await statBigIntOrNull(filePath);
-    if (!st) {
-      if ((this.fileWriteSeq.get(name) ?? 0) !== startSeq) return this.entries.get(name) ?? null;
-      if (this.entries.delete(name)) this.invalidate();
-      return null;
-    }
-    const cached = this.entries.get(name);
-    if (cached && matchesStat(cached, st)) return cached;
+    this.activeReaders += 1;
+    try {
+      const name = `${id}.json`, filePath = join(this.dir, name);
+      const startSeq = this.fileWriteSeq.get(name) ?? 0;
+      const st = await statBigIntOrNull(filePath);
+      if (!st) {
+        if ((this.fileWriteSeq.get(name) ?? 0) !== startSeq) return this.entries.get(name) ?? null;
+        if (this.entries.delete(name)) this.invalidate();
+        return null;
+      }
+      const cached = this.entries.get(name);
+      if (cached && matchesStat(cached, st)) return cached;
 
-    const item = await readJsonFile<T>(filePath);
-    if ((this.fileWriteSeq.get(name) ?? 0) !== startSeq) {
-      return this.entries.get(name) ?? (item !== null ? createCachedEntry(st, makeStatToken(st), item) : null);
+      const item = await readJsonFile<T>(filePath, id);
+      if ((this.fileWriteSeq.get(name) ?? 0) !== startSeq) {
+        return this.entries.get(name) ?? (item !== null ? createCachedEntry(st, makeStatToken(st), item) : null);
+      }
+      const entry = this.store(name, st, item);
+      this.invalidate();
+      return entry;
+    } finally {
+      this.activeReaders -= 1;
+      this.maybePruneWriteSeq();
     }
-    const entry = this.store(name, st, item);
-    this.invalidate();
-    return entry;
   }
 
   async getById(id: string): Promise<T | null> { return (await this.resolveById(id))?.item ?? null; }
@@ -270,27 +316,44 @@ class CoherentCollectionCache<T extends { id: string; updatedAt?: string }> {
   async save(record: T): Promise<T> {
     const name = `${record.id}.json`, filePath = join(this.dir, name);
     const jsonText = JSON.stringify(record);
+    this.activeWriters += 1;
     this.bumpSeq(name);
-    await writeJsonAtomic(filePath, record);
-    const st = await statBigIntOrNull(filePath);
-    this.bumpSeq(name);
-    if (st) this.store(name, st, record, { token: `${makeStatToken(st)}:${++this.saveSeq}`, jsonText });
-    else this.entries.delete(name);
-    this.invalidate();
-    return record;
+    try {
+      await writeJsonAtomic(filePath, record);
+      const st = await statBigIntOrNull(filePath);
+      this.bumpSeq(name);
+      if (st) this.store(name, st, record, { token: `${makeStatToken(st)}:${++this.saveSeq}`, jsonText });
+      else this.entries.delete(name);
+      this.invalidate();
+      return record;
+    } finally {
+      this.activeWriters -= 1;
+      this.maybePruneWriteSeq();
+    }
   }
 
   async deleteById(id: string): Promise<boolean> {
-    const name = `${id}.json`;
-    this.bumpSeq(name);
-    let existed = true;
-    try { await rm(join(this.dir, name)); } catch (err) {
-      if (!isEnoent(err)) throw err;
-      existed = false;
+    const name = `${id}.json`, filePath = join(this.dir, name);
+    const st = await statBigIntOrNull(filePath);
+    if (!st) {
+      if (this.entries.delete(name)) this.invalidate();
+      return false;
     }
+    this.activeWriters += 1;
     this.bumpSeq(name);
-    if (this.entries.delete(name)) this.invalidate();
-    return existed;
+    try {
+      let existed = true;
+      try { await unlink(filePath); } catch (err) {
+        if (!isEnoent(err)) throw err;
+        existed = false;
+      }
+      this.bumpSeq(name);
+      if (this.entries.delete(name)) this.invalidate();
+      return existed;
+    } finally {
+      this.activeWriters -= 1;
+      this.maybePruneWriteSeq();
+    }
   }
 }
 
@@ -313,7 +376,14 @@ export class FileStorageAdapter implements StorageAdapter {
     cache: CoherentCollectionCache<T>, fn: (c: CoherentCollectionCache<T>) => Promise<R>, id?: string,
   ): Promise<R> {
     if (id !== undefined) assertSafeResourceId(id);
-    await (this.initPromise ??= Promise.all([this.missions, this.nfz, this.models].map((c) => mkdir(c.dir, { recursive: true }))).then(() => undefined));
+    if (!this.initPromise) {
+      const p = Promise.all([this.missions, this.nfz, this.models].map((c) => mkdir(c.dir, { recursive: true }))).then(
+        () => undefined,
+        (err) => { if (this.initPromise === p) this.initPromise = null; throw err; },
+      );
+      this.initPromise = p;
+    }
+    await this.initPromise;
     return fn(cache);
   }
 

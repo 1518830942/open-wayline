@@ -3,8 +3,8 @@ import { createEnuFrame, normalizeHeadingDeg, polygonCentroid } from '../geodesy
 import type { DroneProfile, GeoPoint2D, Mission, WaylineSegment, Waypoint, WaypointAction } from '../types.js';
 import { generatePolygonSweepEnu } from './area.js';
 import {
-  MAX_PLANNED_WAYPOINTS, bearingAt, clampPitch, filterValidGeoPoints,
-  posFinite, pushSegmentIfNonEmpty, round2, sanitizePositiveSpeed, type PlannerOutput,
+  MAX_PLANNED_WAYPOINTS, MAX_PLANNER_ALTITUDE_M, bearingAt, clamp, clampPitch, filterValidGeoPoints,
+  posFinite, pushSegmentIfNonEmpty, round2, sanitizeAltitudeM, sanitizePositiveSpeed, type PlannerOutput,
 } from './common.js';
 
 export function planPatrolMission(mission: Mission, drone: DroneProfile): PlannerOutput {
@@ -15,11 +15,13 @@ export function planPatrolMission(mission: Mission, drone: DroneProfile): Planne
     return { waypoints: [], segments: [], warnings };
   }
 
-  const altitudeM = Math.max(5, posFinite(params.altitudeM, mission.config.globalAltitudeM || 60));
+  const altitudeM = sanitizeAltitudeM(params.altitudeM, mission.config.globalAltitudeM, 60);
   const speedMs = sanitizePositiveSpeed(
     params.speedMs ?? mission.config.globalSpeedMs, drone.flight.defaultSpeedMs, drone.flight.maxHorizontalSpeedMs, warnings, 'patrol speed',
   );
   const gimbalPitchDeg = clampPitch(params.gimbalPitchDeg, -45, drone);
+  const targetTypes = Array.isArray(params.targetTypes) ? params.targetTypes : [];
+  const scanHoverSec = Number.isFinite(params.scanHoverSec) && params.scanHoverSec > 0 ? Math.min(3600, params.scanHoverSec) : 0;
 
   let patrolPoints: GeoPoint2D[] = [];
   if (params.mode === 'area') {
@@ -30,11 +32,9 @@ export function planPatrolMission(mission: Mission, drone: DroneProfile): Planne
     }
     const center = polygonCentroid(validPoly);
     const frame = createEnuFrame({ lng: center.lng, lat: center.lat, alt: 0 });
-    const spacing = Math.max(
-      5,
-      params.sweepSpacingM && Number.isFinite(params.sweepSpacingM)
-        ? params.sweepSpacingM
-        : computeCameraFootprintSize(altitudeM, drone.camera).widthM * 0.75,
+    const spacing = clamp(
+      Math.max(5, posFinite(params.sweepSpacingM, computeCameraFootprintSize(altitudeM, drone.camera).widthM * 0.75)),
+      5, MAX_PLANNER_ALTITUDE_M,
     );
     const { legs, truncated } = generatePolygonSweepEnu(
       validPoly.map((p) => frame.toEnuXY(p.lng, p.lat)), 0, spacing, spacing, MAX_PLANNED_WAYPOINTS, false,
@@ -54,14 +54,14 @@ export function planPatrolMission(mission: Mission, drone: DroneProfile): Planne
   }
 
   const roundedAlt = round2(altitudeM);
-  const turnMode = params.scanHoverSec > 0 ? 'toPointAndStopWithDiscontinuityCurvature' : 'coordinateTurn';
+  const turnMode = scanHoverSec > 0 ? 'toPointAndStopWithDiscontinuityCurvature' : 'coordinateTurn';
   const waypoints: Waypoint[] = patrolPoints.map((pt, idx) => {
     const actions: WaypointAction[] = [];
     if (idx === 0) {
       actions.push({ id: 'act_patrol_gimbal_0', type: 'gimbalRotate', gimbalPitchDeg });
-      if (params.recordVideo) actions.push({ id: 'act_patrol_rec_start', type: 'startRecord', fileSuffix: `patrol_${params.targetTypes.join('_') || 'ai'}` });
+      if (params.recordVideo) actions.push({ id: 'act_patrol_rec_start', type: 'startRecord', fileSuffix: `patrol_${targetTypes.join('_') || 'ai'}` });
     }
-    if (params.scanHoverSec > 0) actions.push({ id: `act_patrol_hover_${idx}`, type: 'hover', hoverTimeSec: params.scanHoverSec });
+    if (scanHoverSec > 0) actions.push({ id: `act_patrol_hover_${idx}`, type: 'hover', hoverTimeSec: scanHoverSec });
     if (params.captureOnDetect) actions.push({ id: `act_patrol_photo_${idx}`, type: 'takePhoto', fileSuffix: `detect_${String(idx + 1).padStart(3, '0')}` });
     if (idx === patrolPoints.length - 1 && params.recordVideo) actions.push({ id: 'act_patrol_rec_stop', type: 'stopRecord' });
     return {
@@ -73,6 +73,6 @@ export function planPatrolMission(mission: Mission, drone: DroneProfile): Planne
   });
 
   const segments: WaylineSegment[] = [];
-  pushSegmentIfNonEmpty(segments, 0, waypoints.length, `AI Patrol (${params.targetTypes.join(', ') || 'general'})`, 0);
+  pushSegmentIfNonEmpty(segments, 0, waypoints.length, `AI Patrol (${targetTypes.join(', ') || 'general'})`, 0);
   return { waypoints, segments, warnings };
 }

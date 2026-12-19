@@ -6,7 +6,7 @@ import {
   type EditorEventPayloads, type EditorEventType, type EditorLocale, type EditorTheme,
   type ExportKmzOptions, type HostCommandPayloads, type HostCommandResults,
   type HostCommandType, type KmzBinaryData,
-  asReceivedUint8Array, createRequestMessage, isBridgeEvent, isBridgeResponse,
+  asReceivedUint8Array, createRequestMessage, isBridgeEvent, isBridgeResponseEnvelope,
   isOriginAllowed, normalizeOrigin, toTransferableArrayBuffer,
 } from './protocol.js';
 
@@ -35,7 +35,20 @@ export interface OpenWaylineEditorOptions {
 
 interface PendingRequest<K extends HostCommandType = HostCommandType> {
   command: K; resolve: (value: HostCommandResults[K]) => void; reject: (reason: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface ReadyWaiter {
+  resolve: (info: EditorEventPayloads['ready']) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+function normalizeTimeoutMs(value: number | undefined, fallback: number): number {
+  if (value === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(value, MAX_TIMEOUT_MS);
 }
 
 let requestSequence = 0;
@@ -65,7 +78,7 @@ export class OpenWaylineEditor {
   private ready = false;
   private readyInfo: EditorEventPayloads['ready'] | null = null;
   private readinessProbeId: string | null = null;
-  private readyWaiters: Array<{ resolve: (info: EditorEventPayloads['ready']) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
+  private readyWaiters: ReadyWaiter[] = [];
   private readonly pending = new Map<string, PendingRequest>();
   private readonly listeners: { [K in EditorEventType]: Set<EventListener<K>> } = {
     ready: new Set(), missionChange: new Set(), saveRequest: new Set(), validationChange: new Set(), error: new Set(),
@@ -83,11 +96,14 @@ export class OpenWaylineEditor {
     const resolvedUrl = new URL(options.editorUrl, win.location?.href || 'http://localhost');
     // Unconditionally validate editorUrl protocol/origin so javascript:/data:/file: are blocked
     const editorOrigin = normalizeOrigin(resolvedUrl.href);
+    if (resolvedUrl.username || resolvedUrl.password) {
+      throw new Error('editorUrl must not contain embedded URL credentials (username/password).');
+    }
     this.targetOrigin = options.targetOrigin ? normalizeOrigin(options.targetOrigin) : editorOrigin;
     this.targetOriginSet = new Set([this.targetOrigin]);
     this.editorUrl = this.buildIframeSrc(resolvedUrl);
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
-    this.readyTimeoutMs = options.readyTimeoutMs ?? 20_000;
+    this.requestTimeoutMs = normalizeTimeoutMs(options.requestTimeoutMs, 15_000);
+    this.readyTimeoutMs = normalizeTimeoutMs(options.readyTimeoutMs, 20_000);
 
     if (options.onReady) this.listeners.ready.add(options.onReady);
     if (options.onMissionChange) this.listeners.missionChange.add(options.onMissionChange);
@@ -140,12 +156,16 @@ export class OpenWaylineEditor {
     if (stateErr) return Promise.reject(stateErr);
     if (this.ready && this.readyInfo) return Promise.resolve(this.readyInfo);
 
+    const effectiveTimeout = normalizeTimeoutMs(timeoutMs, this.readyTimeoutMs);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.readyWaiters = this.readyWaiters.filter((w) => w.timer !== timer);
-        reject(bridgeError('READY_TIMEOUT', `Timed out after ${timeoutMs}ms waiting for OpenWayline editor ready handshake.`));
-      }, timeoutMs);
-      this.readyWaiters.push({ resolve, reject, timer });
+      const waiter: ReadyWaiter = { resolve, reject, timer: null };
+      if (Number.isFinite(effectiveTimeout)) {
+        waiter.timer = setTimeout(() => {
+          this.readyWaiters = this.readyWaiters.filter((w) => w !== waiter);
+          reject(bridgeError('READY_TIMEOUT', `Timed out after ${effectiveTimeout}ms waiting for OpenWayline editor ready handshake.`));
+        }, effectiveTimeout);
+      }
+      this.readyWaiters.push(waiter);
     });
   }
 
@@ -160,8 +180,8 @@ export class OpenWaylineEditor {
     this.iframe = this.container = null;
 
     const err = bridgeError('DESTROYED', 'OpenWaylineEditor was destroyed while a request was pending.');
-    for (const w of this.readyWaiters.splice(0)) { clearTimeout(w.timer); w.reject(err); }
-    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(err); }
+    for (const w of this.readyWaiters.splice(0)) { if (w.timer !== null) clearTimeout(w.timer); w.reject(err); }
+    for (const p of this.pending.values()) { if (p.timer !== null) clearTimeout(p.timer); p.reject(err); }
     this.pending.clear();
     for (const set of Object.values(this.listeners)) set.clear();
   }
@@ -203,7 +223,16 @@ export class OpenWaylineEditor {
     if (!isPlainObject(result) || !('kmzBytes' in result)) {
       throw bridgeError('INVALID_RESPONSE', 'Malformed exportKmz response from editor.', 'exportKmz');
     }
-    const bytes = asReceivedUint8Array(result.kmzBytes as KmzBinaryData | number[]);
+    let bytes: Uint8Array;
+    try {
+      bytes = asReceivedUint8Array(result.kmzBytes as KmzBinaryData | number[]);
+    } catch (err) {
+      throw bridgeError(
+        'INVALID_RESPONSE',
+        err instanceof Error ? err.message : 'Malformed binary kmzBytes in exportKmz response.',
+        'exportKmz',
+      );
+    }
     return { ...result, kmzBytes: bytes, sizeBytes: bytes.byteLength };
   }
 
@@ -228,7 +257,7 @@ export class OpenWaylineEditor {
   private takePending(id: string): PendingRequest | undefined {
     const entry = this.pending.get(id);
     if (!entry) return undefined;
-    clearTimeout(entry.timer);
+    if (entry.timer !== null) clearTimeout(entry.timer);
     this.pending.delete(id);
     if (this.readinessProbeId === id) this.readinessProbeId = null;
     return entry;
@@ -272,17 +301,19 @@ export class OpenWaylineEditor {
     if (!isOriginAllowed(event.origin, this.targetOriginSet) || event.source !== this.iframe.contentWindow) return;
 
     const data = event.data;
-    if (isBridgeResponse(data)) {
+    if (isBridgeResponseEnvelope(data)) {
       const pending = this.pending.get(data.id);
       if (!pending || pending.command !== data.command) return;
       this.takePending(data.id);
-      if (data.ok) return pending.resolve(data.result);
+      if (data.ok) {
+        if ('result' in data && data.result !== undefined) return pending.resolve(data.result as HostCommandResults[HostCommandType]);
+        return pending.reject(bridgeError('INVALID_RESPONSE', 'Editor returned a malformed success response.', data.command));
+      }
       const ep = isPlainObject(data.error) ? data.error : null;
-      return pending.reject(bridgeError(
-        ep && typeof ep.code === 'string' ? ep.code : 'MALFORMED_ERROR_RESPONSE',
-        ep && typeof ep.message === 'string' ? ep.message : 'Editor returned a malformed error response.',
-        data.command, ep?.details,
-      ));
+      if (ep && typeof ep.code === 'string' && typeof ep.message === 'string') {
+        return pending.reject(bridgeError(ep.code, ep.message, data.command, ep.details));
+      }
+      return pending.reject(bridgeError('MALFORMED_ERROR_RESPONSE', 'Editor returned a malformed error response.', data.command, data.error));
     }
 
     if (!isBridgeEvent(data)) return;
@@ -315,12 +346,12 @@ export class OpenWaylineEditor {
     this.ready = true;
     this.readyInfo = info;
     this.cancelReadinessProbe();
-    for (const w of this.readyWaiters.splice(0)) { clearTimeout(w.timer); w.resolve(info); }
+    for (const w of this.readyWaiters.splice(0)) { if (w.timer !== null) clearTimeout(w.timer); w.resolve(info); }
     this.dispatchEvent('ready', info);
   }
 
   private dispatchEvent<E extends EditorEventType>(event: E, payload: EditorEventPayloads[E]): void {
-    for (const listener of this.listeners[event]) {
+    for (const listener of [...this.listeners[event]]) {
       try { listener(payload); }
       catch (err) { if (event !== 'error') this.emitError('LISTENER_ERROR', err instanceof Error ? err.message : String(err)); }
     }
@@ -337,14 +368,17 @@ export class OpenWaylineEditor {
     internalOptions?.onRequestId?.(id);
     const message = createRequestMessage(id, command, payload);
     const targetWindow = this.iframe!.contentWindow!;
+    const effectiveTimeout = normalizeTimeoutMs(timeoutMs, this.requestTimeoutMs);
 
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.takePending(id);
-        const msg = `Command "${command}" timed out after ${timeoutMs}ms.`;
-        if (!internalOptions?.silentTimeoutError) this.emitError('TIMEOUT', msg);
-        reject(bridgeError('TIMEOUT', msg, command));
-      }, timeoutMs);
+      const timer = Number.isFinite(effectiveTimeout)
+        ? setTimeout(() => {
+            this.takePending(id);
+            const msg = `Command "${command}" timed out after ${effectiveTimeout}ms.`;
+            if (!internalOptions?.silentTimeoutError) this.emitError('TIMEOUT', msg);
+            reject(bridgeError('TIMEOUT', msg, command));
+          }, effectiveTimeout)
+        : null;
 
       this.pending.set(id, { command, resolve: resolve as (v: HostCommandResults[HostCommandType]) => void, reject, timer });
       try {

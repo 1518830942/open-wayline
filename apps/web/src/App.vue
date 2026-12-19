@@ -10,7 +10,7 @@ import ToastOverlay from './components/ToastOverlay.vue';
 import {
   cancelActiveGizmoDrag, deleteSelectedWaypoint, exitFpvIfActive, flushPendingAutoSave,
   initStudio, interactionTool, kmzModalOpen, leftDrawerOpen, redoMission,
-  rightDrawerOpen, setTool, syncDrawersToViewport, undoMission, workerClient,
+  rightDrawerOpen, setTool, stopSimulation, syncDrawersToViewport, undoMission, workerClient,
 } from './store/studioStore';
 import { destroySdkBridge, initSdkBridge } from './bridge/sdkBridge';
 
@@ -38,6 +38,7 @@ function handleEscape(): boolean {
 
 function handleGlobalKeyDown(ev: KeyboardEvent): void {
   if (ev.key === 'Escape') { if (handleEscape()) ev.preventDefault(); return; }
+  if (kmzModalOpen.value) return;
   const key = ev.key.toLowerCase();
   if ((ev.metaKey || ev.ctrlKey) && (key === 'z' || key === 'y')) {
     if (usesNativeTextUndo(ev.target)) return;
@@ -46,7 +47,7 @@ function handleGlobalKeyDown(ev: KeyboardEvent): void {
     else undoMission();
     return;
   }
-  if (!isFormControl(ev.target) && (ev.key === 'Delete' || ev.key === 'Backspace') && !kmzModalOpen.value && deleteSelectedWaypoint()) {
+  if (!isFormControl(ev.target) && (ev.key === 'Delete' || ev.key === 'Backspace') && deleteSelectedWaypoint()) {
     ev.preventDefault();
   }
 }
@@ -61,6 +62,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  stopSimulation();
   void flushPendingAutoSave();
   window.removeEventListener('resize', syncDrawersToViewport);
   window.removeEventListener('keydown', handleGlobalKeyDown);

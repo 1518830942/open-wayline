@@ -11,7 +11,13 @@ export class ServerHttpError extends Error {
 
 /** Tracks server-known mission IDs so initial saves POST (201) and updates PUT (200) without 404 noise. */
 const knownServerMissionIds = new Set<string>();
-const trimBase = (baseUrl: string): string => baseUrl.replace(/\/+$/, '');
+const trimBase = (baseUrl: string): string => {
+  const trimmed = baseUrl.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed.charCodeAt(end - 1) === 47) end -= 1;
+  return end === trimmed.length ? trimmed : trimmed.slice(0, end);
+};
+const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 
 async function parseServerHttpError(res: Response, fallbackPrefix: string): Promise<ServerHttpError> {
   let detail = `${fallbackPrefix} (HTTP ${res.status})`;
@@ -35,16 +41,30 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs =
   finally { globalThis.clearTimeout(timer); }
 }
 
-async function unwrapMission(res: Response): Promise<Mission> {
-  const body = (await res.json()) as { mission?: Mission } | Mission;
-  return 'mission' in body && body.mission ? body.mission : (body as Mission);
+async function parseJsonOrThrow(res: Response, fallbackMsg: string): Promise<unknown> {
+  try { return await res.json(); }
+  catch { throw new ServerHttpError(res.status, fallbackMsg); }
 }
 
-function unwrapList<T>(data: unknown, key: string): T[] {
-  if (Array.isArray(data)) return data as T[];
-  const obj = data as Record<string, unknown> | null;
-  if (obj && Array.isArray(obj[key])) return obj[key] as T[];
-  return obj && Array.isArray(obj.items) ? (obj.items as T[]) : [];
+async function unwrapMission(res: Response): Promise<Mission> {
+  const body = await parseJsonOrThrow(res, 'Server returned invalid JSON');
+  if (!isRecord(body)) throw new ServerHttpError(res.status, 'Server returned invalid mission payload');
+  const candidate = 'mission' in body ? body.mission : body;
+  if (!isRecord(candidate) || typeof candidate.id !== 'string') {
+    throw new ServerHttpError(res.status, 'Server returned invalid mission object');
+  }
+  return candidate as unknown as Mission;
+}
+
+function unwrapList<T extends { id: string }>(data: unknown, key: string): T[] {
+  const raw = Array.isArray(data)
+    ? data
+    : isRecord(data) && Array.isArray(data[key])
+      ? data[key]
+      : isRecord(data) && Array.isArray(data.items)
+        ? data.items
+        : [];
+  return raw.filter((item): item is T => isRecord(item) && typeof item.id === 'string');
 }
 
 export async function checkServerHealth(baseUrl = DEFAULT_SERVER_API_URL): Promise<boolean> {
@@ -55,7 +75,7 @@ export async function checkServerHealth(baseUrl = DEFAULT_SERVER_API_URL): Promi
 export async function fetchMissionsFromServer(baseUrl = DEFAULT_SERVER_API_URL): Promise<Mission[]> {
   const res = await fetchWithTimeout(`${trimBase(baseUrl)}/missions`, { method: 'GET' });
   if (!res.ok) throw await parseServerHttpError(res, 'Server list failed');
-  const list = unwrapList<Mission>(await res.json(), 'missions');
+  const list = unwrapList<Mission>(await parseJsonOrThrow(res, 'Server returned invalid mission list JSON'), 'missions');
   for (const m of list) if (m.id) knownServerMissionIds.add(m.id);
   return list;
 }
@@ -97,5 +117,7 @@ export async function saveMissionToServer(mission: Mission, baseUrl = DEFAULT_SE
 
 export async function fetchNfzFromServer(baseUrl = DEFAULT_SERVER_API_URL): Promise<NoFlyZone[]> {
   const res = await fetchWithTimeout(`${trimBase(baseUrl)}/nfz`, { method: 'GET' });
-  return res.ok ? unwrapList<NoFlyZone>(await res.json(), 'nfzs') : [];
+  if (!res.ok) return [];
+  try { return unwrapList<NoFlyZone>(await res.json(), 'nfzs'); }
+  catch { return []; }
 }

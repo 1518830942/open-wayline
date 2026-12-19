@@ -29,7 +29,8 @@ export const degToRad = (deg: number): number => deg * DEG_TO_RAD;
 export const radToDeg = (rad: number): number => rad * RAD_TO_DEG;
 export const normalizeHeadingDeg = (deg: number): number => {
   const m = deg % 360;
-  return m < 0 ? m + 360 : m;
+  const r = m < 0 ? m + 360 : m;
+  return r >= 360 || r === 0 ? 0 : r;
 };
 export const normalizeSignedAngleDeg = (deg: number): number => {
   const a = ((((deg + 180) % 360) + 360) % 360) - 180;
@@ -132,7 +133,7 @@ export function createEnuFrame(origin: GeoPoint3D): EnuFrame {
   return (lastEnuFrame = {
     originLng, originLat, originAlt, ox, oy, oz, sinLat, cosLat, sinLng, cosLng,
     toEnu,
-    toEnuXY(lng, lat, alt = 0) {
+    toEnuXY(lng, lat, alt = originAlt) {
       const { east, north } = toEnu({ lng, lat, alt });
       return { east, north };
     },
@@ -203,12 +204,22 @@ export const destinationPoint = (origin: GeoPoint2D, distanceM: number, bearingD
 export function destinationPointInto(
   startLng: number, startLat: number, distanceM: number, bearingDegVal: number, out: GeoPoint2D,
 ): GeoPoint2D {
-  const ad = distanceM / EARTH_MEAN_RADIUS_M, brng = bearingDegVal * DEG_TO_RAD, lat1 = startLat * DEG_TO_RAD;
-  const sinL1 = Math.sin(lat1), cosL1 = Math.cos(lat1), sinAd = Math.sin(ad), cosAd = Math.cos(ad);
-  const sinL2 = sinL1 * cosAd + cosL1 * sinAd * Math.cos(brng);
+  const ad = distanceM / EARTH_MEAN_RADIUS_M, brng = bearingDegVal * DEG_TO_RAD;
+  const sinAd = Math.sin(ad), cosAd = Math.cos(ad);
+  if (Math.abs(startLat) >= 89.999999) {
+    const isNorth = startLat > 0;
+    const lat2 = Math.atan2((isNorth ? 1 : -1) * cosAd, Math.abs(sinAd));
+    const dLng = Math.abs(sinAd) < 1e-15 ? 0 : Math.atan2(Math.sin(brng) * sinAd, (isNorth ? -1 : 1) * Math.cos(brng) * sinAd) * RAD_TO_DEG;
+    out.lng = wrapLng180(startLng + dLng);
+    out.lat = lat2 * RAD_TO_DEG;
+    return out;
+  }
+  const lat1 = startLat * DEG_TO_RAD;
+  const sinL1 = Math.sin(lat1), cosL1 = Math.cos(lat1), cosB = Math.cos(brng);
+  const sinL2 = sinL1 * cosAd + cosL1 * sinAd * cosB;
   const lat2 = Math.asin(sinL2 < -1 ? -1 : sinL2 > 1 ? 1 : sinL2);
-  const lng2 = startLng * DEG_TO_RAD + Math.atan2(Math.sin(brng) * sinAd * cosL1, cosAd - sinL1 * Math.sin(lat2));
-  out.lng = ((lng2 * RAD_TO_DEG + 540) % 360) - 180;
+  const lng2 = startLng * DEG_TO_RAD + Math.atan2(Math.sin(brng) * sinAd, cosL1 * cosAd - sinL1 * sinAd * cosB);
+  out.lng = wrapLng180(lng2 * RAD_TO_DEG);
   out.lat = lat2 * RAD_TO_DEG;
   return out;
 }
@@ -234,16 +245,28 @@ export function polygonCentroid(polygon: GeoPoint2D[]): GeoPoint2D {
   }
   const frame = createEnuFrame({ lng: polygon[0].lng, lat: polygon[0].lat, alt: 0 });
   const enu = polygon.map((p) => frame.toEnuXY(p.lng, p.lat));
-  let area2 = 0, cx = 0, cy = 0, sumE = 0, sumN = 0;
+  let area2 = 0, cx = 0, cy = 0, sumE = 0, sumN = 0, perim = 0;
+  let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
   for (let i = 0; i < enu.length; i++) {
     const a = enu[i], b = enu[(i + 1) % enu.length];
     const cross = a.east * b.north - b.east * a.north;
     area2 += cross; cx += (a.east + b.east) * cross; cy += (a.north + b.north) * cross;
     sumE += a.east; sumN += a.north;
+    perim += Math.hypot(b.east - a.east, b.north - a.north);
+    if (a.east < minE) minE = a.east; if (a.east > maxE) maxE = a.east;
+    if (a.north < minN) minN = a.north; if (a.north > maxN) maxN = a.north;
   }
-  return Math.abs(area2) < 1e-9
-    ? frame.toWgs84XY(sumE / enu.length, sumN / enu.length)
-    : frame.toWgs84XY(cx / (3 * area2), cy / (3 * area2));
+  const epsArea2 = Math.max(1e-9, perim * perim * 1e-9);
+  if (Math.abs(area2) >= epsArea2) {
+    const resE = cx / (3 * area2), resN = cy / (3 * area2);
+    if (
+      Number.isFinite(resE) && Number.isFinite(resN) &&
+      resE >= minE - 1e-6 && resE <= maxE + 1e-6 && resN >= minN - 1e-6 && resN <= maxN + 1e-6
+    ) {
+      return frame.toWgs84XY(resE, resN);
+    }
+  }
+  return frame.toWgs84XY(sumE / enu.length, sumN / enu.length);
 }
 
 function projectPolygonEnu(polygon: GeoPoint2D[]): { frame: EnuFrame; enu: Point2D[] } {
@@ -263,16 +286,21 @@ export interface PreparedPolygon2D {
   readonly count: number; readonly lngs: Float64Array; readonly lats: Float64Array;
   readonly minLng: number; readonly maxLng: number; readonly minLat: number; readonly maxLat: number;
   readonly centerLng: number;
+  readonly poleMode?: -1 | 0 | 1;
+  readonly closingEndLng?: number;
 }
 
 export function preparePolygon2D(polygon: readonly GeoPoint2D[]): PreparedPolygon2D {
   const n = polygon.length;
   if (n === 0) {
-    return { count: 0, lngs: new Float64Array(0), lats: new Float64Array(0), minLng: 0, maxLng: 0, minLat: 0, maxLat: 0, centerLng: 0 };
+    return {
+      count: 0, lngs: new Float64Array(0), lats: new Float64Array(0),
+      minLng: 0, maxLng: 0, minLat: 0, maxLat: 0, centerLng: 0, poleMode: 0, closingEndLng: 0,
+    };
   }
   const lngs = new Float64Array(n), lats = new Float64Array(n);
   let currLng = polygon[0].lng, minLng = currLng, maxLng = currLng;
-  let minLat = polygon[0].lat, maxLat = polygon[0].lat;
+  let minLat = polygon[0].lat, maxLat = polygon[0].lat, sumLat = minLat;
   lngs[0] = currLng; lats[0] = minLat;
   for (let i = 1; i < n; i++) {
     currLng += wrapDeltaLngDeg(polygon[i].lng - polygon[i - 1].lng);
@@ -282,18 +310,42 @@ export function preparePolygon2D(polygon: readonly GeoPoint2D[]): PreparedPolygo
     if (currLng > maxLng) maxLng = currLng;
     if (lat < minLat) minLat = lat;
     if (lat > maxLat) maxLat = lat;
+    sumLat += lat;
   }
-  return { count: n, lngs, lats, minLng, maxLng, minLat, maxLat, centerLng: (minLng + maxLng) * 0.5 };
+  const closingEndLng = n >= 3 ? currLng + wrapDeltaLngDeg(polygon[0].lng - polygon[n - 1].lng) : currLng;
+  const poleMode: -1 | 0 | 1 = n >= 3 && Math.abs(closingEndLng - lngs[0]) > 180 ? (sumLat >= 0 ? 1 : -1) : 0;
+  if (poleMode === 1) { maxLat = 90; minLng = -180; maxLng = 180; }
+  else if (poleMode === -1) { minLat = -90; minLng = -180; maxLng = 180; }
+  return {
+    count: n, lngs, lats, minLng, maxLng, minLat, maxLat,
+    centerLng: poleMode !== 0 ? 0 : (minLng + maxLng) * 0.5,
+    poleMode, closingEndLng,
+  };
 }
 
 export function pointInPreparedPolygonAligned(alignedLng: number, lat: number, prep: PreparedPolygon2D): boolean {
   const n = prep.count;
-  if (
-    n < 3 ||
-    lat < prep.minLat - 1e-12 || lat > prep.maxLat + 1e-12 ||
-    alignedLng < prep.minLng - 1e-12 || alignedLng > prep.maxLng + 1e-12
-  ) return false;
+  if (n < 3 || lat < prep.minLat - 1e-12 || lat > prep.maxLat + 1e-12) return false;
   const { lngs, lats } = prep;
+  if (prep.poleMode === 1 || prep.poleMode === -1) {
+    if (prep.poleMode === 1 ? lat >= 90 - 1e-12 : lat <= -90 + 1e-12) return true;
+    const endLng = prep.closingEndLng ?? lngs[0];
+    let inside = true;
+    for (let i = 0; i < n; i++) {
+      const next = i + 1 === n ? 0 : i + 1;
+      const x0 = lngs[i], y0 = lats[i], x1 = i + 1 === n ? endLng : lngs[next], y1 = lats[next];
+      const dx = x1 - x0;
+      if (dx === 0) continue;
+      const midX = (x0 + x1) * 0.5;
+      const qx = midX + wrapDeltaLngDeg(alignedLng - midX);
+      if ((x0 <= qx && qx < x1) || (x1 <= qx && qx < x0)) {
+        const yCross = y0 + ((y1 - y0) * (qx - x0)) / dx;
+        if (prep.poleMode === 1 ? yCross > lat : yCross < lat) inside = !inside;
+      }
+    }
+    return inside;
+  }
+  if (alignedLng < prep.minLng - 1e-12 || alignedLng > prep.maxLng + 1e-12) return false;
   let inside = false;
   for (let i = 0, j = n - 1; i < n; j = i++) {
     const yi = lats[i], yj = lats[j];
@@ -306,6 +358,7 @@ export function pointInPreparedPolygonAligned(alignedLng: number, lat: number, p
 
 export function pointInPreparedPolygon(lng: number, lat: number, prep: PreparedPolygon2D): boolean {
   if (prep.count < 3 || lat < prep.minLat - 1e-12 || lat > prep.maxLat + 1e-12) return false;
+  if (prep.poleMode === 1 || prep.poleMode === -1) return pointInPreparedPolygonAligned(lng, lat, prep);
   return pointInPreparedPolygonAligned(prep.centerLng + wrapDeltaLngDeg(lng - prep.centerLng), lat, prep);
 }
 
@@ -313,32 +366,53 @@ export function preparedPolygonSegmentIntervalsAligned(
   ax: number, ay: number, bx: number, by: number, prep: PreparedPolygon2D,
 ): Array<[number, number]> {
   const n = prep.count;
+  const isPole = prep.poleMode === 1 || prep.poleMode === -1;
   if (
     n < 3 ||
-    Math.max(ax, bx) < prep.minLng - 1e-9 || Math.min(ax, bx) > prep.maxLng + 1e-9 ||
-    Math.max(ay, by) < prep.minLat - 1e-9 || Math.min(ay, by) > prep.maxLat + 1e-9
+    Math.max(ay, by) < prep.minLat - 1e-9 || Math.min(ay, by) > prep.maxLat + 1e-9 ||
+    (!isPole && (Math.max(ax, bx) < prep.minLng - 1e-9 || Math.min(ax, bx) > prep.maxLng + 1e-9))
   ) return [];
 
-  const rx = bx - ax, ry = by - ay, r2 = rx * rx + ry * ry;
+  const rx = bx - ax, ry = by - ay, r2 = rx * rx + ry * ry, rLen = Math.sqrt(r2);
+  const segMidX = (ax + bx) * 0.5;
   const params: number[] = [0, 1], hits: number[] = [];
+  let collinearIntervals: Array<[number, number]> | null = null;
   const { lngs, lats } = prep;
+  const endLng = prep.closingEndLng ?? lngs[0];
 
   for (let i = 0; i < n; i++) {
     const j = i + 1 === n ? 0 : i + 1;
-    const cx = lngs[i], cy = lats[i], sx = lngs[j] - cx, sy = lats[j] - cy;
-    const denom = rx * sy - ry * sx, qpx = cx - ax, qpy = cy - ay;
-    if (Math.abs(denom) > 1e-14) {
+    let cx = lngs[i], ex = isPole && i + 1 === n ? endLng : lngs[j];
+    if (isPole) {
+      const shift = Math.round((segMidX - (cx + ex) * 0.5) / 360) * 360;
+      cx += shift; ex += shift;
+    }
+    const cy = lats[i], sx = ex - cx, sy = lats[j] - cy, s2 = sx * sx + sy * sy;
+    if (s2 < 1e-24) continue;
+    const qpx = cx - ax, qpy = cy - ay;
+    if (rLen < 1e-12) {
+      const u = Math.max(0, Math.min(1, (-qpx * sx - qpy * sy) / s2));
+      if (Math.hypot(ax - (cx + sx * u), ay - (cy + sy * u)) <= 1e-9) {
+        (collinearIntervals ??= []).push([0, 1]);
+      }
+      continue;
+    }
+    const denom = rx * sy - ry * sx;
+    const sLen = Math.sqrt(s2);
+    if (Math.abs(denom) > 1e-12 * rLen * sLen) {
       const t = (qpx * sy - qpy * sx) / denom, u = (qpx * ry - qpy * rx) / denom;
       if (t >= -1e-9 && t <= 1 + 1e-9 && u >= -1e-9 && u <= 1 + 1e-9) {
         const clamped = t < 0 ? 0 : t > 1 ? 1 : t;
         params.push(clamped); hits.push(clamped);
       }
-    } else if (Math.abs(qpx * ry - qpy * rx) <= 1e-12 && r2 >= 1e-18) {
-      const t0 = (qpx * rx + qpy * ry) / r2, t1 = ((lngs[j] - ax) * rx + (lats[j] - ay) * ry) / r2;
+    } else if (Math.abs(qpx * ry - qpy * rx) <= 1e-9 * rLen) {
+      const t0 = (qpx * rx + qpy * ry) / r2, t1 = ((ex - ax) * rx + (lats[j] - ay) * ry) / r2;
       const lo = Math.max(0, Math.min(t0, t1)), hi = Math.min(1, Math.max(t0, t1));
       if (lo <= hi + 1e-9) {
-        params.push(lo); hits.push(lo);
-        if (hi > lo) { params.push(hi); hits.push(hi); }
+        const cHi = hi < lo ? lo : hi;
+        params.push(lo);
+        if (cHi > lo) params.push(cHi);
+        (collinearIntervals ??= []).push([lo, cHi]);
       }
     }
   }
@@ -347,12 +421,19 @@ export function preparedPolygonSegmentIntervalsAligned(
   const uniq: number[] = [];
   for (const t of params) if (uniq.length === 0 || t - uniq[uniq.length - 1] > 1e-9) uniq.push(t);
 
-  const intervals: Array<[number, number]> = [];
+  const raw: Array<[number, number]> = [];
   for (let i = 0; i < uniq.length - 1; i++) {
     const t0 = uniq[i], t1 = uniq[i + 1], mid = (t0 + t1) * 0.5;
-    if (pointInPreparedPolygonAligned(ax + rx * mid, ay + ry * mid, prep)) {
-      if (intervals.length > 0 && Math.abs(intervals[intervals.length - 1][1] - t0) < 1e-7) {
-        intervals[intervals.length - 1][1] = t1;
+    if (pointInPreparedPolygonAligned(ax + rx * mid, ay + ry * mid, prep)) raw.push([t0, t1]);
+  }
+  if (collinearIntervals) for (const iv of collinearIntervals) raw.push(iv);
+
+  const intervals: Array<[number, number]> = [];
+  if (raw.length > 0) {
+    raw.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    for (const [t0, t1] of raw) {
+      if (intervals.length > 0 && t0 <= intervals[intervals.length - 1][1] + 1e-7) {
+        if (t1 > intervals[intervals.length - 1][1]) intervals[intervals.length - 1][1] = t1;
       } else {
         intervals.push([t0, t1]);
       }
@@ -454,6 +535,83 @@ export function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
   );
 }
 
+function segsIntersectEnu(a1: Point2D, a2: Point2D, b1: Point2D, b2: Point2D): boolean {
+  if (
+    Math.max(a1.east, a2.east) < Math.min(b1.east, b2.east) - 1e-9 ||
+    Math.max(b1.east, b2.east) < Math.min(a1.east, a2.east) - 1e-9 ||
+    Math.max(a1.north, a2.north) < Math.min(b1.north, b2.north) - 1e-9 ||
+    Math.max(b1.north, b2.north) < Math.min(a1.north, a2.north) - 1e-9
+  ) return false;
+  const d1 = (b2.east - b1.east) * (a1.north - b1.north) - (b2.north - b1.north) * (a1.east - b1.east);
+  const d2 = (b2.east - b1.east) * (a2.north - b1.north) - (b2.north - b1.north) * (a2.east - b1.east);
+  const d3 = (a2.east - a1.east) * (b1.north - a1.north) - (a2.north - a1.north) * (b1.east - a1.east);
+  const d4 = (a2.east - a1.east) * (b2.north - a1.north) - (a2.north - a1.north) * (b2.east - a1.east);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return true;
+  const tolB = Math.max(1e-9, Math.hypot(b2.east - b1.east, b2.north - b1.north) * 1e-9);
+  const tolA = Math.max(1e-9, Math.hypot(a2.east - a1.east, a2.north - a1.north) * 1e-9);
+  const onSeg = (p: Point2D, q: Point2D, r: Point2D) =>
+    r.east >= Math.min(p.east, q.east) - 1e-9 && r.east <= Math.max(p.east, q.east) + 1e-9 &&
+    r.north >= Math.min(p.north, q.north) - 1e-9 && r.north <= Math.max(p.north, q.north) + 1e-9;
+  return (
+    (Math.abs(d1) <= tolB && onSeg(b1, b2, a1)) || (Math.abs(d2) <= tolB && onSeg(b1, b2, a2)) ||
+    (Math.abs(d3) <= tolA && onSeg(a1, a2, b1)) || (Math.abs(d4) <= tolA && onSeg(a1, a2, b2))
+  );
+}
+
+function buildEdgeAabbs(pts: Point2D[]): Float64Array {
+  const n = pts.length, buf = new Float64Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const p = pts[i], q = pts[i + 1 === n ? 0 : i + 1], k = i * 4;
+    buf[k] = p.east < q.east ? p.east : q.east;
+    buf[k + 1] = p.east > q.east ? p.east : q.east;
+    buf[k + 2] = p.north < q.north ? p.north : q.north;
+    buf[k + 3] = p.north > q.north ? p.north : q.north;
+  }
+  return buf;
+}
+
+function ringHasSelfIntersection(pts: Point2D[], box = buildEdgeAabbs(pts)): boolean {
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const a1 = pts[i], a2 = pts[i + 1 === n ? 0 : i + 1], ki = i * 4;
+    const aMinE = box[ki] - 1e-9, aMaxE = box[ki + 1] + 1e-9;
+    const aMinN = box[ki + 2] - 1e-9, aMaxN = box[ki + 3] + 1e-9;
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const kj = j * 4;
+      if (box[kj + 1] < aMinE || box[kj] > aMaxE || box[kj + 3] < aMinN || box[kj + 2] > aMaxN) continue;
+      if (segsIntersectEnu(a1, a2, pts[j], pts[j + 1 === n ? 0 : j + 1])) return true;
+    }
+  }
+  return false;
+}
+
+function ringsIntersectEnu(a: Point2D[], b: Point2D[], aBox = buildEdgeAabbs(a)): boolean {
+  const m = a.length, n = b.length, bBox = buildEdgeAabbs(b);
+  for (let i = 0; i < m; i++) {
+    const a1 = a[i], a2 = a[i + 1 === m ? 0 : i + 1], ki = i * 4;
+    const aMinE = aBox[ki] - 1e-9, aMaxE = aBox[ki + 1] + 1e-9;
+    const aMinN = aBox[ki + 2] - 1e-9, aMaxN = aBox[ki + 3] + 1e-9;
+    for (let j = 0; j < n; j++) {
+      const kj = j * 4;
+      if (bBox[kj + 1] < aMinE || bBox[kj] > aMaxE || bBox[kj + 3] < aMinN || bBox[kj + 2] > aMaxN) continue;
+      if (segsIntersectEnu(a1, a2, b[j], b[j + 1 === n ? 0 : j + 1])) return true;
+    }
+  }
+  return false;
+}
+
+function pointInRingEnu(pt: Point2D, ring: Point2D[]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i].east, yi = ring[i].north, xj = ring[j].east, yj = ring[j].north;
+    if ((yi > pt.north) !== (yj > pt.north) && pt.east < ((xj - xi) * (pt.north - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
 export function bufferPolygonEnu(polygon: Point2D[], offsetM: number): Point2D[] {
   if (polygon.length < 3 || !Number.isFinite(offsetM) || Math.abs(offsetM) < 1e-6) return polygon.map((p) => ({ ...p }));
   const deduped = dedupEnuPoints(polygon, true);
@@ -464,25 +622,70 @@ export function bufferPolygonEnu(polygon: Point2D[], offsetM: number): Point2D[]
   const ccw = signedArea >= 0 ? deduped : [...deduped].reverse();
   const n = ccw.length;
   const normals = edgeNormalsEnu(ccw, true);
-  const out = ccw.map((pt, i) => miterOffsetPoint(pt, normals[(i - 1 + n) % n], normals[i], offsetM, 3.0));
+  const out: Point2D[] = [];
+  const entryIdx = new Int32Array(n);
+  const exitIdx = new Int32Array(n);
 
-  if (offsetM < 0) {
-    const outArea = polygonSignedAreaEnu(out);
-    let oMinE = Infinity, oMaxE = -Infinity, oMinN = Infinity, oMaxN = -Infinity;
-    let nMinE = Infinity, nMaxE = -Infinity, nMinN = Infinity, nMaxN = -Infinity;
-    let edgeDotSum = 0;
-    for (let i = 0; i < n; i++) {
-      const p = ccw[i], q = out[i], next = (i + 1) % n;
-      oMinE = Math.min(oMinE, p.east); oMaxE = Math.max(oMaxE, p.east);
-      oMinN = Math.min(oMinN, p.north); oMaxN = Math.max(oMaxN, p.north);
-      nMinE = Math.min(nMinE, q.east); nMaxE = Math.max(nMaxE, q.east);
-      nMinN = Math.min(nMinN, q.north); nMaxN = Math.max(nMaxN, q.north);
-      edgeDotSum += (ccw[next].east - p.east) * (out[next].east - q.east) + (ccw[next].north - p.north) * (out[next].north - q.north);
+  for (let i = 0; i < n; i++) {
+    const pt = ccw[i];
+    const nPrev = normals[(i - 1 + n) % n];
+    const nCurr = normals[i];
+    entryIdx[i] = out.length;
+
+    if (offsetM > 0) {
+      const cross = nPrev.east * nCurr.north - nPrev.north * nCurr.east;
+      if (cross >= 0) {
+        const bx = nPrev.east + nCurr.east, by = nPrev.north + nCurr.north;
+        const bLen = Math.hypot(bx, by);
+        const ux = bLen > 1e-9 ? bx / bLen : -nPrev.north;
+        const uy = bLen > 1e-9 ? by / bLen : nPrev.east;
+        const cosHalf = bLen > 1e-9 ? ux * nCurr.east + uy * nCurr.north : 0;
+        if (cosHalf < 0.5) {
+          // Circumscribed tangent cap at sharp convex corner: guarantees >= offsetM clearance everywhere
+          const sinHalf = Math.sqrt(Math.max(0, 1 - cosHalf * cosHalf));
+          const t = (offsetM * (1 - Math.max(0, cosHalf))) / sinHalf;
+          out.push(
+            { east: pt.east + ux * offsetM + uy * t, north: pt.north + uy * offsetM - ux * t },
+            { east: pt.east + ux * offsetM - uy * t, north: pt.north + uy * offsetM + ux * t },
+          );
+          exitIdx[i] = out.length - 1;
+          continue;
+        }
+      }
     }
-    const escaped = nMinE < oMinE - 1e-6 || nMaxE > oMaxE + 1e-6 || nMinN < oMinN - 1e-6 || nMaxN > oMaxN + 1e-6;
-    if (outArea <= 1e-6 || outArea >= Math.abs(signedArea) || escaped || edgeDotSum <= 0) {
-      return deduped.map((p) => ({ ...p }));
+    out.push(miterOffsetPoint(pt, nPrev, nCurr, offsetM, 3.0));
+    exitIdx[i] = out.length - 1;
+  }
+
+  let edgeReversed = false;
+  let oMinE = Infinity, oMaxE = -Infinity, oMinN = Infinity, oMaxN = -Infinity;
+  let nMinE = Infinity, nMaxE = -Infinity, nMinN = Infinity, nMaxN = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const p = ccw[i], next = (i + 1) % n;
+    const qStart = out[exitIdx[i]], qEnd = out[entryIdx[next]];
+    const dot = (ccw[next].east - p.east) * (qEnd.east - qStart.east) + (ccw[next].north - p.north) * (qEnd.north - qStart.north);
+    if (dot <= 1e-9) { edgeReversed = true; break; }
+    if (offsetM < 0) {
+      if (p.east < oMinE) oMinE = p.east; if (p.east > oMaxE) oMaxE = p.east;
+      if (p.north < oMinN) oMinN = p.north; if (p.north > oMaxN) oMaxN = p.north;
+      if (qStart.east < nMinE) nMinE = qStart.east; if (qStart.east > nMaxE) nMaxE = qStart.east;
+      if (qStart.north < nMinN) nMinN = qStart.north; if (qStart.north > nMaxN) nMaxN = qStart.north;
     }
+  }
+  const outArea = polygonSignedAreaEnu(out);
+  const badInset = offsetM < 0 && (
+    outArea <= 1e-6 || outArea >= Math.abs(signedArea) ||
+    nMinE < oMinE - 1e-6 || nMaxE > oMaxE + 1e-6 || nMinN < oMinN - 1e-6 || nMaxN > oMaxN + 1e-6
+  );
+  const badOutset = offsetM > 0 && outArea <= Math.abs(signedArea);
+  if (edgeReversed || badInset || badOutset) return deduped.map((p) => ({ ...p }));
+  const outBox = buildEdgeAabbs(out);
+  if (
+    ringHasSelfIntersection(out, outBox) ||
+    ringsIntersectEnu(out, ccw, outBox) ||
+    (offsetM < 0 ? !pointInRingEnu(out[0], ccw) : (pointInRingEnu(out[0], ccw) || !pointInRingEnu(ccw[0], out)))
+  ) {
+    return deduped.map((p) => ({ ...p }));
   }
   return signedArea >= 0 ? out : out.reverse();
 }
@@ -552,8 +755,8 @@ export function countDistinctExecutableWaypoints(
   for (let i = 0; i < waypoints.length; i++) {
     const wp = waypoints[i];
     if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) continue;
-    const raw = useEllipsoid ? (wp.ellipsoidAlt ?? wp.alt) : wp.alt;
-    const h = Number.isFinite(raw) ? Math.round(raw * 100) / 100 : 0;
+    const raw = useEllipsoid && Number.isFinite(wp.ellipsoidAlt) ? wp.ellipsoidAlt! : wp.alt;
+    const h = Math.round(raw * 100) / 100;
     if (!keptLast || Math.hypot(haversineDistanceM(keptLast, wp), h - keptLastH) >= MIN_CONSECUTIVE_WP_SPACING_M) {
       keptLast = wp; keptLastH = h;
       if (++count >= maxCount) return count;

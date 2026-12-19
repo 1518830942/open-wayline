@@ -6,6 +6,7 @@ export interface EnuGizmoCallbacks {
   onDragStart?: (axis: EnuAxis) => void;
   onDrag: (nextPos: GeoPoint3D, axis: EnuAxis) => void;
   onDragEnd: (nextPos: GeoPoint3D, axis: EnuAxis) => void;
+  onDragCancel?: () => void;
 }
 
 const AXES: readonly [EnuAxis, string, string][] = [
@@ -14,6 +15,17 @@ const AXES: readonly [EnuAxis, string, string][] = [
   ['up', '#0284c7', 'U'],
 ];
 const METERS_PER_DEG_LAT = 111_320;
+const MIN_AXIS_PROJ_PX = 12;
+const MAX_UP_DRAG_DELTA_M = 400;
+const MAX_HORIZ_DRAG_DELTA_M = 20_000;
+
+const isFiniteGeo = (pos: GeoPoint3D | null | undefined): pos is GeoPoint3D =>
+  Boolean(pos && Number.isFinite(pos.lng) && Number.isFinite(pos.lat) && Number.isFinite(pos.alt));
+const clampLat = (lat: number): number => Math.max(-89.9999, Math.min(89.9999, lat));
+const wrapLng = (lng: number): number => {
+  const w = ((((lng + 180) % 360) + 360) % 360) - 180;
+  return w === -180 && lng > 0 ? 180 : w;
+};
 
 interface AxisPrim {
   shaft: Cesium.Polyline; handle: Cesium.PointPrimitive; label: Cesium.Label;
@@ -100,7 +112,7 @@ export class EnuGizmoController {
     this.syncRenderOrHide();
   }
   setAnchor(pos: GeoPoint3D | null): void {
-    this.anchor = pos ? { ...pos } : null;
+    this.anchor = isFiniteGeo(pos) ? { lng: wrapLng(pos.lng), lat: clampLat(pos.lat), alt: pos.alt } : null;
     if (!this.anchor || !this.visible || this.allowedAxes.length === 0) this.cancelDrag();
     this.syncRenderOrHide();
   }
@@ -111,6 +123,7 @@ export class EnuGizmoController {
     this.drag = null;
     this.viewer.scene.screenSpaceCameraController.enableInputs = true;
     this.visible && this.anchor && this.allowedAxes.length > 0 ? this.renderGizmo(this.anchor) : this.requestRender();
+    this.callbacks.onDragCancel?.();
     return true;
   }
 
@@ -136,7 +149,7 @@ export class EnuGizmoController {
 
   private renderGizmo(origin: GeoPoint3D): void {
     const axes = this.getEffectiveAxes();
-    if (axes.length === 0 || !this.visible) return this.hideAllPrimitives();
+    if (axes.length === 0 || !this.visible || !isFiniteGeo(origin)) return this.hideAllPrimitives();
     const originCar = Cesium.Cartesian3.fromDegrees(origin.lng, origin.lat, origin.alt);
     const enu = Cesium.Transforms.eastNorthUpToFixedFrame(originCar);
     const armLen = this.getArmLengthMeters(originCar);
@@ -188,7 +201,7 @@ export class EnuGizmoController {
       if (!s0 || !s1) return;
       const [dx, dy] = [s1.x - s0.x, s1.y - s0.y];
       const pxLen = Math.hypot(dx, dy);
-      if (pxLen < 4) return;
+      if (!Number.isFinite(pxLen) || pxLen < MIN_AXIS_PROJ_PX || !Number.isFinite(armLen) || armLen <= 0) return;
 
       this.drag = {
         axis, startAnchor: { ...this.anchor }, startMouse: ev.position.clone(),
@@ -203,11 +216,19 @@ export class EnuGizmoController {
       const d = this.drag;
       if (!d) return;
       const projPx = (ev.endPosition.x - d.startMouse.x) * d.screenUnit.x + (ev.endPosition.y - d.startMouse.y) * d.screenUnit.y;
-      const deltaM = projPx / Math.max(d.pxPerMeter, 0.01);
+      if (!Number.isFinite(projPx)) return;
+      const rawDeltaM = projPx / Math.max(d.pxPerMeter, 0.05);
       const next: GeoPoint3D = { ...d.startAnchor };
-      if (d.axis === 'east') next.lng += deltaM / (METERS_PER_DEG_LAT * Math.max(0.05, Math.cos((d.startAnchor.lat * Math.PI) / 180)));
-      else if (d.axis === 'north') next.lat += deltaM / METERS_PER_DEG_LAT;
-      else next.alt = Math.max(2, Math.round((d.startAnchor.alt + deltaM) * 10) / 10);
+      if (d.axis === 'east') {
+        const deltaM = Math.max(-MAX_HORIZ_DRAG_DELTA_M, Math.min(MAX_HORIZ_DRAG_DELTA_M, rawDeltaM));
+        next.lng = wrapLng(d.startAnchor.lng + deltaM / (METERS_PER_DEG_LAT * Math.max(0.05, Math.cos((d.startAnchor.lat * Math.PI) / 180))));
+      } else if (d.axis === 'north') {
+        const deltaM = Math.max(-MAX_HORIZ_DRAG_DELTA_M, Math.min(MAX_HORIZ_DRAG_DELTA_M, rawDeltaM));
+        next.lat = clampLat(d.startAnchor.lat + deltaM / METERS_PER_DEG_LAT);
+      } else {
+        const deltaM = Math.max(-MAX_UP_DRAG_DELTA_M, Math.min(MAX_UP_DRAG_DELTA_M, rawDeltaM));
+        next.alt = Math.max(2, Math.min(9000, Math.round((d.startAnchor.alt + deltaM) * 10) / 10));
+      }
       this.anchor = d.lastPos = next;
       this.renderGizmo(next);
       this.callbacks.onDrag(next, d.axis);

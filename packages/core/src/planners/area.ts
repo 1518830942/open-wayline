@@ -4,9 +4,9 @@ import {
 } from '../geodesy.js';
 import type { DroneProfile, Mission, SegmentActionTrigger, WaylineSegment, Waypoint, WaypointAction } from '../types.js';
 import {
-  MAX_PLANNED_WAYPOINTS, clamp, computeOverlapSpacing, emitEnuLegWaypoints, filterValidGeoPoints,
-  finiteOr, makeContinuousTrigger, posFinite, pushCappedWaypoint, pushSegmentIfNonEmpty,
-  round2, sanitizePositiveSpeed, type PlannerOutput,
+  MAX_PLANNED_WAYPOINTS, MAX_PLANNER_ALTITUDE_M, clamp, clampPitch, computeOverlapSpacing, emitEnuLegWaypoints,
+  filterValidGeoPoints, finiteOr, makeContinuousTrigger, pushCappedWaypoint, pushSegmentIfNonEmpty,
+  round2, sanitizeAltitudeM, sanitizePositiveSpeed, type PlannerOutput,
 } from './common.js';
 
 export function generatePolygonSweepEnu(
@@ -73,7 +73,10 @@ export function generatePolygonSweepEnu(
         lines.push([toEnu(x, yA), toEnu(x, yB)]);
         budget -= 2;
       } else {
-        const steps = Math.max(1, Math.min(Math.min(200, budget - 1), Math.ceil(Math.abs(yB - yA) / safePhotoStep)));
+        const rawSteps = Math.ceil(Math.abs(yB - yA) / safePhotoStep);
+        const maxSteps = Math.min(200, budget - 1);
+        if (rawSteps > maxSteps) truncated = true;
+        const steps = Math.max(1, Math.min(maxSteps, rawSteps));
         const legPts = new Array<Point2D>(steps + 1);
         for (let st = 0; st <= steps; st++) legPts[st] = toEnu(x, yA + ((yB - yA) * st) / steps);
         budget -= legPts.length;
@@ -97,8 +100,8 @@ export function planAreaMission(mission: Mission, drone: DroneProfile): PlannerO
   const rawAlt =
     params.useGsd && params.targetGsdCm && Number.isFinite(params.targetGsdCm) && params.targetGsdCm > 0
       ? computeAltitudeForGsd(params.targetGsdCm, drone.camera)
-      : posFinite(params.altitudeM, mission.config.globalAltitudeM || 80);
-  const altitudeM = Math.max(5, rawAlt);
+      : sanitizeAltitudeM(params.altitudeM, mission.config.globalAltitudeM, 80);
+  const altitudeM = clamp(Number.isFinite(rawAlt) ? rawAlt : 80, 5, MAX_PLANNER_ALTITUDE_M);
   const { trackSpacingM, photoSpacingM } = computeOverlapSpacing(
     altitudeM, params.frontOverlapPct, params.sideOverlapPct, drone.camera, 80, 70, 2, 2,
   );
@@ -106,11 +109,11 @@ export function planAreaMission(mission: Mission, drone: DroneProfile): PlannerO
   const center = polygonCentroid(polygon);
   const frame = createEnuFrame({ lng: center.lng, lat: center.lat, alt: 0 });
   const baseEnu = polygon.map((p) => frame.toEnuXY(p.lng, p.lat));
-  const marginM = finiteOr(params.marginM, 0);
+  const marginM = clamp(finiteOr(params.marginM, 0), -5000, 5000);
   const bufferedEnu = Math.abs(marginM) > 1e-3 ? bufferPolygonEnu(baseEnu, marginM) : baseEnu;
 
   const isOblique = mission.type === 'mapping3d' || Boolean(params.obliqueMode);
-  const obliquePitch = clamp(finiteOr(params.obliqueGimbalPitchDeg, -45), drone.gimbal.minPitchDeg, -15);
+  const obliquePitch = clamp(finiteOr(params.obliqueGimbalPitchDeg, -45), Math.max(-85, drone.gimbal.minPitchDeg), -15);
   const baseSpeed = sanitizePositiveSpeed(
     mission.config.globalSpeedMs, drone.flight.defaultSpeedMs, drone.flight.maxHorizontalSpeedMs, warnings, 'area flight speed',
   );
@@ -126,7 +129,7 @@ export function planAreaMission(mission: Mission, drone: DroneProfile): PlannerO
 
   const passes = [{
     angleDeg: normalizeHeadingDeg(baseAngle),
-    pitchDeg: isOblique ? -90 : finiteOr(params.gimbalPitchDeg, -90),
+    pitchDeg: isOblique ? clampPitch(-90, -90, drone) : clampPitch(params.gimbalPitchDeg, -90, drone),
     speedMs: baseSpeed, extraMarginM: 0, label: isOblique ? 'Nadir Pass' : '2D Ortho Pass',
   }];
   if (isOblique) {

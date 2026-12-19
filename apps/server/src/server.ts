@@ -90,19 +90,26 @@ class LruKmzCache {
   }
 }
 
-/** Fast zero-URL-allocation parser for origin-form targets; never touches `Host` header (S-07). */
+function stripTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+/** Fast zero-URL-allocation parser for origin-form targets; never passes `//` to `new URL` or touches `Host` (S-07/D1). */
 function parseRequestUrl(rawUrl: string): { pathname: string; sp: URLSearchParams | null } {
-  if (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) {
+  if (rawUrl.startsWith('/')) {
     const q = rawUrl.indexOf('?'), h = rawUrl.indexOf('#');
     const end = q !== -1 && h !== -1 ? Math.min(q, h) : q !== -1 ? q : h !== -1 ? h : rawUrl.length;
     const rawPath = rawUrl.slice(0, end);
-    const pathname = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') || '/' : rawPath || '/';
+    const pathname = rawPath.length > 1 ? stripTrailingSlashes(rawPath) || '/' : rawPath || '/';
     const sp = q !== -1 && (h === -1 || q < h) ? new URLSearchParams(h !== -1 ? rawUrl.slice(q + 1, h) : rawUrl.slice(q + 1)) : null;
     return { pathname, sp };
   }
   try {
-    const u = new URL(rawUrl, 'http://localhost');
-    return { pathname: u.pathname.replace(/\/+$/, '') || '/', sp: u.searchParams };
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error();
+    return { pathname: stripTrailingSlashes(u.pathname) || '/', sp: u.searchParams };
   } catch { throw new HttpError(400, 'INVALID_URL', 'Malformed request target URL.'); }
 }
 
@@ -173,14 +180,16 @@ export function createOpenWaylineServer(options: OpenWaylineServerOptions = {}):
   const writeKmz = (res: ServerResponse, entry: CachedKmz): void => {
     res.statusCode = 200;
     for (const [k, v] of entry.headers) res.setHeader(k, v);
-    res.end(entry.kmzBuffer);
+    if (res.req?.method?.toUpperCase() === 'HEAD') res.end();
+    else res.end(entry.kmzBuffer);
   };
 
   const handleMissionKmz = async (res: ServerResponse, id: string, sp: URLSearchParams | null) => {
     const mission = await storage.getMission(id);
     if (!mission) throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
 
-    const includeNfz = sp?.get('includeNfz') !== 'false';
+    const rawIncludeNfz = sp?.get('includeNfz')?.trim().toLowerCase();
+    const includeNfz = rawIncludeNfz === undefined || !['false', '0'].includes(rawIncludeNfz);
     const djiStrictMode = isTruthy(sp?.get('djiStrict')) || isTruthy(sp?.get('djiStrictMode'));
     let storedNfzs: NoFlyZoneRecord[] = [], nfzKey = 'nfz:off';
     if (includeNfz) {
@@ -269,17 +278,19 @@ export function createOpenWaylineServer(options: OpenWaylineServerOptions = {}):
     applyCorsHeaders(req, res, corsOrigin);
     const method = (req.method ?? 'GET').toUpperCase();
     if (method === 'OPTIONS') { res.statusCode = 204; res.end(); return; }
+    const isRead = method === 'GET' || method === 'HEAD';
 
     const { pathname, sp } = parseRequestUrl(req.url ?? '/');
-    if (method === 'GET' && pathname === '/api/health') {
+    if (isRead && pathname === '/api/health') {
       return sendJson(res, 200, { status: 'ok', service: 'open-wayline-server', version: SERVER_VERSION, storage: storage.kind, timestamp: new Date().toISOString() });
     }
-    if (method === 'GET' && pathname === '/api/openapi.yaml') {
+    if (isRead && pathname === '/api/openapi.yaml') {
       cachedOpenApiBuf ??= Buffer.from(await readFile(OPENAPI_PATH, 'utf8'), 'utf8');
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/yaml; charset=utf-8');
       res.setHeader('Content-Length', String(cachedOpenApiBuf.byteLength));
-      res.end(cachedOpenApiBuf);
+      if (method === 'HEAD') res.end();
+      else res.end(cachedOpenApiBuf);
       return;
     }
     if (method === 'POST' && (pathname === '/api/kmz/validate' || pathname === '/api/kmz/parse')) {
@@ -290,7 +301,7 @@ export function createOpenWaylineServer(options: OpenWaylineServerOptions = {}):
     const col = parts[1] === 'api' && parts[2] && Object.hasOwn(collections, parts[2]) ? collections[parts[2]] : undefined;
     if (col) {
       if (parts.length === 3) {
-        if (method === 'GET') {
+        if (isRead) {
           const result = await col.list(sp);
           return result.buf ? sendJsonBuffer(res, 200, result.buf) : sendJson(res, 200, { items: result.items!, total: result.items!.length });
         }
@@ -303,7 +314,7 @@ export function createOpenWaylineServer(options: OpenWaylineServerOptions = {}):
           return sendJson(res, 201, saved);
         }
       }
-      if (parts[2] === 'missions' && parts.length === 5 && parts[3] && parts[4] === 'kmz' && method === 'GET') {
+      if (parts[2] === 'missions' && parts.length === 5 && parts[3] && parts[4] === 'kmz' && isRead) {
         return handleMissionKmz(res, decodeSafeId(parts[3]), sp);
       }
       if (parts.length === 4 && parts[3]) {
@@ -316,7 +327,7 @@ export function createOpenWaylineServer(options: OpenWaylineServerOptions = {}):
         }
         if (parts[2] === 'missions') {
           const id = decodeSafeId(parts[3]);
-          if (method === 'GET') {
+          if (isRead) {
             const payload = storage.getMissionJsonBuffer ? await storage.getMissionJsonBuffer(id) : await storage.getMission(id);
             if (!payload) throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
             return Buffer.isBuffer(payload) ? sendJsonBuffer(res, 200, payload) : sendJson(res, 200, payload);

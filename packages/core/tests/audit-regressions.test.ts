@@ -1,14 +1,17 @@
+import zlib from 'node:zlib';
 import { strToU8, zipSync } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
-  DEFAULT_DEMO_CENTER, MAX_PLANNED_WAYPOINTS, bufferPolygonEnu, compileMissionToKmz,
-  computeFlightStats, createDefaultMission, createSyntheticDemGrid, encodeRawGeoTiffDem,
-  enuToWgs84, getDroneProfile, getEgm96UndulationM, haversineDistanceM, isClockwise,
-  parseGeoTiffDem, parseKmzToMission, parseRawGeoTiffFallback, planMission,
-  pointInPolygon, polygonSignedAreaEnu, sampleElevation, segmentIntersectsPolygon,
-  segmentsIntersect, validateDjiWpmlCompliance, wgs84ToEnu, type ElevationGrid, type MissionType,
+  DEFAULT_DEMO_CENTER, MAX_PLANNED_WAYPOINTS, bufferPolygonEnu, buildTemplateKml,
+  buildWaylinesWpml, compileMissionToKmz, computeFlightStats, createDefaultMission,
+  createSyntheticDemGrid, encodeRawGeoTiffDem, enuToWgs84, getDroneProfile,
+  getEgm96UndulationM, haversineDistanceM, isClockwise, parseGeoTiffDem,
+  parseKmzToMission, parseRawGeoTiffFallback, planMission, pointInPolygon,
+  polygonSignedAreaEnu, sampleElevation, segmentIntersectsPolygon, segmentsIntersect,
+  validateDjiWpmlCompliance, wgs84ToEnu, type ElevationGrid, type MissionType,
 } from '../src/index.js';
-import { decodeXmlEntities } from '../src/wpml/fastXml.js';
+import { decodeXmlEntities, utf8Encoder } from '../src/wpml/fastXml.js';
+import { findStrictWpmlEntry, safeUnzipKmz } from '../src/wpml/parser.js';
 import {
   ALL_MISSION_TYPES, CENTER, ORIGIN, enuPoly, enuRect, expectCompliant,
   expectTags, geoRect, hasCode, hasRule, kmlDoc, mkKmz, mkNfz, mkWp, stripExt, stripKmzExt,
@@ -486,5 +489,651 @@ describe('Pre-Release Security & Protocol Hardening Regressions (C-01..C-14 + UX
     const edgeExp = compileMissionToKmz(edgePitch, { djiStrictMode: true });
     expect(edgeExp.djiCompliance).toEqual(validateDjiWpmlCompliance(edgeExp.kmzBytes, { strictTemplate: true }));
     expectCompliant(edgeExp.djiCompliance);
+  });
+
+  it('Red-Team ZIP, ExtendedData, Parser & Compiler Hardening (F-02, F-04, F-08, F-09, F-11, F-12)', () => {
+    const baseM = createDefaultMission('waypoint', CENTER, 'm3e');
+    const baseS = compileMissionToKmz(baseM, { djiStrictMode: true });
+    const baseNS = compileMissionToKmz(baseM, { djiStrictMode: false });
+
+    const mkRawZip = (
+      entries: Array<{ name?: string; localName?: string; cdName?: string; data: string | Uint8Array; gpFlag?: number; localCrc?: number; cdCrc?: number }>,
+      trailing?: Uint8Array,
+    ) => {
+      const locals: Uint8Array[] = [], cds: Uint8Array[] = [];
+      let off = 0;
+      for (const e of entries) {
+        const ln = utf8Encoder.encode(e.localName ?? e.name!), cn = utf8Encoder.encode(e.cdName ?? e.name!);
+        const raw = typeof e.data === 'string' ? utf8Encoder.encode(e.data) : e.data;
+        const comp = new Uint8Array(zlib.deflateRawSync(raw)), crc = zlib.crc32(raw) >>> 0, fl = e.gpFlag ?? 0x0800;
+        const lh = new Uint8Array(30 + ln.length + comp.length), lv = new DataView(lh.buffer);
+        lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, fl, true); lv.setUint16(8, 8, true);
+        lv.setUint32(14, e.localCrc ?? crc, true); lv.setUint32(18, comp.length, true); lv.setUint32(22, raw.length, true);
+        lv.setUint16(26, ln.length, true); lh.set(ln, 30); lh.set(comp, 30 + ln.length); locals.push(lh);
+        const cd = new Uint8Array(46 + cn.length), cv = new DataView(cd.buffer);
+        cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, fl, true); cv.setUint16(10, 8, true);
+        cv.setUint32(16, e.cdCrc ?? crc, true); cv.setUint32(20, comp.length, true); cv.setUint32(24, raw.length, true);
+        cv.setUint16(28, cn.length, true); cv.setUint32(42, off, true); cd.set(cn, 46); cds.push(cd);
+        off += lh.length;
+      }
+      const cdSize = cds.reduce((s, p) => s + p.length, 0), eocd = new Uint8Array(22), ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, cds.length, true); ev.setUint16(10, cds.length, true);
+      ev.setUint32(12, cdSize, true); ev.setUint32(16, off, true);
+      const out = new Uint8Array(off + cdSize + 22 + (trailing?.length ?? 0));
+      let p = 0;
+      for (const b of [...locals, ...cds, eocd]) { out.set(b, p); p += b.length; }
+      if (trailing) out.set(trailing, p);
+      return out;
+    };
+
+    // F-02 & F-12: duplicate/case shadow, top-level conflict, LFH-vs-CD traversal, fallback CRC & encryption, non-ZIP garbage, wpmz/./ normalization
+    const badWl = baseS.waylinesWpml.replace('<wpml:executeHeight>50.00</wpml:executeHeight>', '<wpml:executeHeight>NaN</wpml:executeHeight>');
+    for (const badZip of [
+      mkRawZip([{ name: 'wpmz/template.kml', data: baseS.templateKml }, { name: 'wpmz/waylines.wpml', data: badWl }, { name: 'wpmz/waylines.wpml', data: baseS.waylinesWpml }]),
+      mkRawZip([{ name: 'wpmz/template.kml', data: baseS.templateKml }, { name: 'wpmz/waylines.wpml', data: baseS.waylinesWpml }, { name: 'WPMZ/WAYLINES.WPML', data: badWl }]),
+      mkRawZip([{ name: 'wpmz/template.kml', data: baseS.templateKml }, { name: 'waylines.wpml', data: baseS.waylinesWpml }, { name: 'wpmz/waylines.wpml', data: badWl }]),
+      mkRawZip([{ name: 'wpmz/template.kml', data: baseS.templateKml }, { localName: '../../etc/evil', cdName: 'wpmz/waylines.wpml', data: baseS.waylinesWpml }]),
+      mkRawZip([{ name: 'wpmz/template.kml', data: baseS.templateKml }, { name: 'wpmz/waylines.wpml', data: baseS.waylinesWpml, cdCrc: 0xdeadbeef, localCrc: 0xdeadbeef }], new Uint8Array([0])),
+      mkRawZip([{ name: 'wpmz/template.kml', data: baseS.templateKml, gpFlag: 1 }, { name: 'wpmz/waylines.wpml', data: baseS.waylinesWpml, gpFlag: 1 }]),
+    ]) {
+      expect(validateDjiWpmlCompliance(badZip, { strictTemplate: true }).compliant).toBe(false);
+    }
+    expect(() => safeUnzipKmz(new Uint8Array([0x50]))).toThrow(/invalid|truncated/i);
+    expect(() => safeUnzipKmz(new Uint8Array(100))).toThrow(/invalid/i);
+    const dotZip = mkRawZip([{ name: 'wpmz/./template.kml', data: baseS.templateKml }]);
+    expect(findStrictWpmlEntry(safeUnzipKmz(dotZip), 'template.kml')?.key).toBe('wpmz/template.kml');
+
+    // F-04: ExtendedData actionTrigger action fields & targetGsdCm bounds fall back safely
+    const mkExt = (obj: unknown) => zipSync({
+      'wpmz/template.kml': strToU8(baseNS.templateKml.replace(/<!\[CDATA\[[\s\S]*?\]\]>/, `<![CDATA[${JSON.stringify(obj)}]]>`)),
+      'wpmz/waylines.wpml': strToU8(baseNS.waylinesWpml),
+    });
+    const pExt1 = parseKmzToMission(mkExt({ ...baseM, actionTriggers: [{ startIndex: 0, endIndex: 1, triggerType: 'multipleDistance', triggerParam: 5, action: { type: 'orientedShoot', fileSuffix: 12345 } }] }));
+    expect(pExt1.warnings.some((w) => w.includes('failed JSON or schema validation'))).toBe(true);
+    expect(() => compileMissionToKmz(pExt1.mission)).not.toThrow();
+    const pExt2 = parseKmzToMission(mkExt({ ...baseM, type: 'mapping2d', areaParams: { polygon: [{ lng: 113.94, lat: 22.54 }, { lng: 113.95, lat: 22.54 }, { lng: 113.95, lat: 22.55 }], altitudeM: 60, useGsd: true, targetGsdCm: 1e307 } }));
+    expect(pExt2.warnings.some((w) => w.includes('failed JSON or schema validation'))).toBe(true);
+    expect(() => compileMissionToKmz(pExt2.mission)).not.toThrow();
+
+    // F-08: parser fidelity (spaced <wpml:actionGroup >, multi-pass/useStraightLine, empty coords, ellipsoidHeight/AGL/mixed executeHeightMode)
+    const noAgTpl = baseS.templateKml.replace(/<wpml:actionGroup>[\s\S]*?<\/wpml:actionGroup>/g, '');
+    const spacedWl = baseS.waylinesWpml
+      .replace(/<wpml:actionGroup>[\s\S]*?<\/wpml:actionGroup>/g, '')
+      .replace('</Placemark>', '<wpml:actionGroup ><wpml:actionGroupId>0</wpml:actionGroupId><wpml:actionGroupStartIndex>0</wpml:actionGroupStartIndex><wpml:actionGroupEndIndex>0</wpml:actionGroupEndIndex><wpml:actionTrigger><wpml:actionTriggerType>reachPoint</wpml:actionTriggerType></wpml:actionTrigger><wpml:action><wpml:actionId>0</wpml:actionId><wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc></wpml:action></wpml:actionGroup></Placemark>');
+    expect(parseKmzToMission(mkKmz(noAgTpl, spacedWl)).mission.waypoints[0].actions).toHaveLength(1);
+
+    const mp = createDefaultMission('waypoint', CENTER, 'm3e');
+    mp.waypoints.forEach((w, i) => { w.passIndex = i < 2 ? 0 : 1; w.useStraightLine = false; });
+    const mpKmz = compileMissionToKmz(mp, { djiStrictMode: true });
+    const mpBack = parseKmzToMission(mpKmz.kmzBytes);
+    expect(mpBack.mission.waypoints.map((w) => w.passIndex)).toEqual([0, 0, 1, 1]);
+    expect(mpBack.mission.waypoints.map((w) => w.useStraightLine)).toEqual([false, false, false, false]);
+
+    const badPoly = kmlDoc('<Folder><wpml:templateType>mapping2d</wpml:templateType><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>113.943,22.541,0 ,22.542,0 113.944,,0 ,</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></Folder>');
+    expect(parseKmzToMission(mkKmz(badPoly)).mission.areaParams).toBeUndefined();
+
+    const ellipTpl = kmlDoc('<Folder><wpml:templateType>waypoint</wpml:templateType><wpml:waylineCoordinateSysParam><wpml:coordinateMode>WGS84</wpml:coordinateMode><wpml:heightMode>WGS84</wpml:heightMode></wpml:waylineCoordinateSysParam><Placemark><Point><coordinates>113.9432,22.5412</coordinates></Point><wpml:index>0</wpml:index><wpml:ellipsoidHeight>185.5</wpml:ellipsoidHeight></Placemark><Placemark><Point><coordinates>113.9442,22.5412</coordinates></Point><wpml:index>1</wpml:index><wpml:ellipsoidHeight>190.0</wpml:ellipsoidHeight></Placemark></Folder>');
+    expect(parseKmzToMission(mkKmz(ellipTpl)).mission.waypoints.map((w) => w.alt)).toEqual([185.5, 190]);
+
+    const mAgl = createDefaultMission('waypoint', CENTER, 'm3e');
+    mAgl.config.heightMode = 'aboveGroundLevel'; mAgl.config.takeoffPoint.alt = 500;
+    const pAglTpl = parseKmzToMission(mkKmz(compileMissionToKmz(mAgl, { djiStrictMode: true }).templateKml));
+    expect([pAglTpl.mission.config.heightMode, pAglTpl.mission.waypoints[0].alt]).toEqual(['aboveGroundLevel', 50]);
+
+    const mixedWl = mpKmz.waylinesWpml.replace('<wpml:executeHeightMode>relativeToStartPoint</wpml:executeHeightMode>', '<wpml:executeHeightMode>WGS84</wpml:executeHeightMode>');
+    expect(parseKmzToMission(mkKmz(mpKmz.templateKml, mixedWl)).warnings.some((w) => /executeHeightMode/i.test(w))).toBe(true);
+
+    // F-09: cross-pass actionTriggers split cleanly per folder slice
+    const mCross = createDefaultMission('waypoint', CENTER, 'm3e');
+    mCross.waypoints.forEach((w, i) => { w.passIndex = i < 2 ? 0 : 1; });
+    mCross.actionTriggers = [{ startIndex: 0, endIndex: 3, triggerType: 'multipleDistance', triggerParam: 5, action: { id: 'tc', type: 'takePhoto' } }];
+    const rCross = compileMissionToKmz(mCross, { djiStrictMode: true });
+    expect((rCross.waylinesWpml.match(/multipleDistance/g) ?? []).length).toBe(2);
+    expectCompliant(rCross.djiCompliance);
+
+    // F-11: invalid polygon vertex filtering, orientedShoot zoomRatio, prepared cache mutation invalidation
+    const mArea = createDefaultMission('mapping2d', CENTER, 'm3e');
+    mArea.areaParams!.polygon.push({ lng: 999, lat: 999 });
+    expectCompliant(compileMissionToKmz(mArea, { djiStrictMode: true }).djiCompliance);
+
+    const mOz = createDefaultMission('waypoint', CENTER, 'm3e');
+    mOz.waypoints[1].actions = [{ id: 'oz', type: 'orientedShoot', gimbalPitchDeg: -45, gimbalYawDeg: 0, zoomRatio: 10 }];
+    expect(compileMissionToKmz(mOz).waylinesWpml.match(/<wpml:focalLength>([^<]+)</)?.[1]).toBe('122.90');
+
+    const mC = createDefaultMission('waypoint', CENTER, 'm3e');
+    const compC = planMission(mC);
+    buildTemplateKml(mC, compC);
+    mC.config.globalSpeedMs = 14;
+    compC.waypoints.forEach((w) => { w.speedMs = undefined; });
+    const wlC = buildWaylinesWpml(mC, compC);
+    expect([wlC.match(/<wpml:autoFlightSpeed>([^<]+)</)?.[1], wlC.match(/<wpml:waypointSpeed>([^<]+)</)?.[1]]).toEqual(['14.00', '14.00']);
+  });
+
+  it('Round-2 Red-Team ZIP, Compiler & Parser Hardening (D-02 native + fflate + GP Bit 3 streaming, D-07)', async () => {
+    const base = compileMissionToKmz(createDefaultMission('waypoint', CENTER, 'm3e'), { djiStrictMode: true });
+
+    interface RawZipSpec {
+      name: string;
+      localName?: string;
+      cdName?: string;
+      data: string | Uint8Array;
+      method?: number;
+      gpFlag?: number;
+      localFlag?: number;
+      cdFlag?: number;
+      localCrc?: number;
+      cdCrc?: number;
+      localOff?: number;
+      omitCd?: boolean;
+      ddWithSig?: boolean;
+      lfhUncompOverride?: number;
+    }
+    const buildRawZip = (entries: RawZipSpec[], opts: { eocdCount?: number; trailing?: Uint8Array } = {}) => {
+      const locals: Uint8Array[] = [], cds: Uint8Array[] = [];
+      let off = 0;
+      for (const e of entries) {
+        const ln = utf8Encoder.encode(e.localName ?? e.name), cn = utf8Encoder.encode(e.cdName ?? e.name);
+        const raw = typeof e.data === 'string' ? utf8Encoder.encode(e.data) : e.data;
+        const method = e.method ?? 8;
+        const comp = method === 0 ? raw : new Uint8Array(zlib.deflateRawSync(raw));
+        const crc = zlib.crc32(raw) >>> 0;
+        const lfl = e.localFlag ?? e.gpFlag ?? 0x0800, cfl = e.cdFlag ?? e.gpFlag ?? 0x0800;
+        const isBit3 = (lfl & 8) !== 0;
+        let dd = new Uint8Array(0);
+        if (isBit3) {
+          const withSig = e.ddWithSig !== false;
+          dd = new Uint8Array(withSig ? 16 : 12);
+          const dv = new DataView(dd.buffer);
+          let dOff = 0;
+          if (withSig) { dv.setUint32(0, 0x08074b50, true); dOff = 4; }
+          dv.setUint32(dOff, e.cdCrc ?? crc, true);
+          dv.setUint32(dOff + 4, comp.length, true);
+          dv.setUint32(dOff + 8, raw.length, true);
+        }
+        const lh = new Uint8Array(30 + ln.length + comp.length + dd.length), lv = new DataView(lh.buffer);
+        lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, lfl, true); lv.setUint16(8, method, true);
+        lv.setUint32(14, e.localCrc ?? (isBit3 ? 0 : crc), true);
+        lv.setUint32(18, isBit3 ? 0 : comp.length, true);
+        lv.setUint32(22, e.lfhUncompOverride ?? (isBit3 ? 0 : raw.length), true);
+        lv.setUint16(26, ln.length, true); lh.set(ln, 30); lh.set(comp, 30 + ln.length); lh.set(dd, 30 + ln.length + comp.length);
+        locals.push(lh);
+        if (!e.omitCd) {
+          const cd = new Uint8Array(46 + cn.length), cv = new DataView(cd.buffer);
+          cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+          cv.setUint16(8, cfl, true); cv.setUint16(10, method, true);
+          cv.setUint32(16, e.cdCrc ?? crc, true); cv.setUint32(20, comp.length, true); cv.setUint32(24, raw.length, true);
+          cv.setUint16(28, cn.length, true); cv.setUint32(42, e.localOff ?? off, true); cd.set(cn, 46);
+          cds.push(cd);
+        }
+        off += lh.length;
+      }
+      const cdSize = cds.reduce((s, p) => s + p.length, 0);
+      const trailing = opts.trailing ?? new Uint8Array(0);
+      const eocd = new Uint8Array(22), ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(8, opts.eocdCount ?? cds.length, true);
+      ev.setUint16(10, opts.eocdCount ?? cds.length, true);
+      ev.setUint32(12, cdSize, true); ev.setUint32(16, off, true);
+      const out = new Uint8Array(off + cdSize + 22 + trailing.length);
+      let p = 0;
+      for (const b of [...locals, ...cds, eocd]) { out.set(b, p); p += b.length; }
+      out.set(trailing, p);
+      return out;
+    };
+
+    const poisonedWl = base.waylinesWpml.replace('<wpml:executeHeight>50.00</wpml:executeHeight>', '<wpml:executeHeight>NaN</wpml:executeHeight>');
+    const badZips: Array<[string, Uint8Array]> = [
+      ['fake ZIP64 EOCD + bad CRC', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml, gpFlag: 0x0808 },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, gpFlag: 0x0800, localCrc: 0xdeadbeef, cdCrc: 0xdeadbeef },
+      ], { eocdCount: 0xffff })],
+      ['fake ZIP64 EOCD + encrypted entry 2', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml, gpFlag: 0x0808 },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, gpFlag: 0x0801 },
+      ], { eocdCount: 0xffff })],
+      ['OOB localOff + encrypted LFH', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml, localFlag: 1, cdFlag: 0, localOff: 0x00ffffff },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, localFlag: 1, cdFlag: 0, localOff: 0x00ffffff },
+      ])],
+      ['0xffffffff localOff + encrypted LFH', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml, localFlag: 1, cdFlag: 0, localOff: 0xffffffff },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, localFlag: 1, cdFlag: 0, localOff: 0xffffffff },
+      ])],
+      ['forged LFH CRC mismatch', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml, localCrc: 0xdeadbeef },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml },
+      ])],
+      ['stored method 0 bad CRC', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml, method: 0, localCrc: 0xdeadbeef, cdCrc: 0xdeadbeef },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, method: 0 },
+      ])],
+      ['hidden LFH shadow polyglot', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml },
+        { name: 'wpmz/waylines.wpml', data: poisonedWl, omitCd: true },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml },
+      ])],
+      ['hidden LFH shadow polyglot + trailing byte', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml },
+        { name: 'wpmz/waylines.wpml', data: poisonedWl, omitCd: true },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml },
+      ], { trailing: new Uint8Array([0]) })],
+    ];
+
+    // Legitimate GP Flag Bit 3 streaming ZIPs (16-byte DD with sig, 12-byte DD without sig, macOS zip - style) MUST pass
+    const validStreamingZips: Array<[string, Uint8Array]> = [
+      ['GP Bit 3 with 16-byte DD sig', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml, gpFlag: 0x0808, ddWithSig: true },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, gpFlag: 0x0808, ddWithSig: true },
+      ])],
+      ['GP Bit 3 with 12-byte signatureless DD', buildRawZip([
+        { name: 'wpmz/template.kml', data: base.templateKml, gpFlag: 0x0808, ddWithSig: false },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, gpFlag: 0x0808, ddWithSig: false },
+      ])],
+      ['macOS zip - style (GP Bit 3 + non-zero LFH uncompSize + dir)', buildRawZip([
+        { name: 'wpmz/', data: new Uint8Array(0), method: 0, gpFlag: 0 },
+        { name: 'wpmz/template.kml', data: base.templateKml, gpFlag: 0x0008, ddWithSig: true, lfhUncompOverride: utf8Encoder.encode(base.templateKml).length },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, gpFlag: 0x0008, ddWithSig: true, lfhUncompOverride: utf8Encoder.encode(base.waylinesWpml).length },
+      ])],
+    ];
+
+    // Verify on BOTH native Node zlib AND pure-JS fflate fallback paths
+    for (const [label, z] of badZips) {
+      expect(validateDjiWpmlCompliance(z, { strictTemplate: true }).compliant, `native: ${label}`).toBe(false);
+    }
+    for (const [label, z] of validStreamingZips) {
+      expectCompliant(validateDjiWpmlCompliance(z, { strictTemplate: true }));
+      expect(parseKmzToMission(z).mission.waypoints.length, `native valid: ${label}`).toBeGreaterThanOrEqual(2);
+    }
+
+    const origGetBuiltin = (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule;
+    try {
+      (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule = undefined;
+      vi.resetModules();
+      const { validateDjiWpmlCompliance: fflateValidate } = await import('../src/wpml/djiCompliance.js');
+      const { parseKmzToMission: fflateParse } = await import('../src/wpml/parser.js');
+      for (const [label, z] of badZips) {
+        expect(fflateValidate(z, { strictTemplate: true }).compliant, `fflate: ${label}`).toBe(false);
+      }
+      for (const [label, z] of validStreamingZips) {
+        expectCompliant(fflateValidate(z, { strictTemplate: true }));
+        expect(fflateParse(z).mission.waypoints.length, `fflate valid: ${label}`).toBeGreaterThanOrEqual(2);
+      }
+    } finally {
+      (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule = origGetBuiltin;
+      vi.resetModules();
+    }
+
+    // D-07(a): Mutating compiled.waypoints[1..N-1] between buildTemplateKml and buildWaylinesWpml must not serve stale cache
+    const mMut = createDefaultMission('waypoint', CENTER, 'm3e');
+    const compMut = planMission(mMut);
+    buildTemplateKml(mMut, compMut);
+    compMut.waypoints[1].alt = 123;
+    compMut.waypoints[1].speedMs = 13;
+    const wlMut = buildWaylinesWpml(mMut, compMut);
+    expect(wlMut).toContain('<wpml:executeHeight>123.00</wpml:executeHeight>');
+    expect(wlMut).toContain('<wpml:waypointSpeed>13.00</wpml:waypointSpeed>');
+
+    // D-07(b): canSkipWaylinesPlacemarksParse must not drop CDATA/entity/comment-encoded useStraightLine=0
+    const mSl = createDefaultMission('waypoint', CENTER, 'm3e');
+    mSl.waypoints.forEach((w) => { w.actions = []; w.headingDeg = 10; });
+    const kmzSl = compileMissionToKmz(mSl, { djiStrictMode: true });
+    const wlNoGimb = kmzSl.waylinesWpml.replace(/<wpml:waypointGimbalHeadingParam>[\s\S]*?<\/wpml:waypointGimbalHeadingParam>/g, '');
+    for (const encodedZero of [
+      '<wpml:useStraightLine><![CDATA[0]]></wpml:useStraightLine>',
+      '<wpml:useStraightLine>&#48;</wpml:useStraightLine>',
+      '<wpml:useStraightLine><!-- c -->0</wpml:useStraightLine>',
+      '<wpml:useStraightLine >0</wpml:useStraightLine>',
+    ]) {
+      const wlZero = wlNoGimb.replace('<wpml:useStraightLine>1</wpml:useStraightLine>', encodedZero);
+      const parsedSl = parseKmzToMission(mkKmz(kmzSl.templateKml, wlZero));
+      expect(parsedSl.mission.waypoints[0].useStraightLine, encodedZero).toBe(false);
+    }
+  });
+
+  it('Round-3 Red-Team ZIP & Parser Hardening (R3-B1 native + fflate parity, R3-B4 dir bomb, R3-B5 PI-split trigger)', async () => {
+    const base = compileMissionToKmz(createDefaultMission('waypoint', CENTER, 'm3e'), { djiStrictMode: true });
+
+    interface R3ZipEntry {
+      name: string;
+      data?: string | Uint8Array;
+      comp?: Uint8Array;
+      uLen?: number;
+      crc?: number;
+      method?: number;
+      gpFlag?: number;
+      ddWithSig?: boolean;
+    }
+    const mkR3Zip = (entries: R3ZipEntry[]) => {
+      const locals: Uint8Array[] = [], cds: Uint8Array[] = [];
+      let off = 0;
+      for (const e of entries) {
+        const n = utf8Encoder.encode(e.name);
+        const raw = e.data === undefined ? new Uint8Array(0) : typeof e.data === 'string' ? utf8Encoder.encode(e.data) : e.data;
+        const method = e.method ?? 8;
+        const comp = e.comp ?? (method === 0 ? raw : new Uint8Array(zlib.deflateRawSync(raw)));
+        const uLen = e.uLen ?? raw.length;
+        const crc = e.crc ?? (zlib.crc32(raw) >>> 0);
+        const fl = e.gpFlag ?? 0x0800;
+        const isBit3 = (fl & 8) !== 0;
+        let dd = new Uint8Array(0);
+        if (isBit3) {
+          const withSig = e.ddWithSig !== false;
+          dd = new Uint8Array(withSig ? 16 : 12);
+          const dv = new DataView(dd.buffer);
+          let dOff = 0;
+          if (withSig) { dv.setUint32(0, 0x08074b50, true); dOff = 4; }
+          dv.setUint32(dOff, crc, true); dv.setUint32(dOff + 4, comp.length, true); dv.setUint32(dOff + 8, uLen, true);
+        }
+        const lh = new Uint8Array(30 + n.length + comp.length + dd.length), lv = new DataView(lh.buffer);
+        lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, fl, true); lv.setUint16(8, method, true);
+        lv.setUint32(14, isBit3 ? 0 : crc, true); lv.setUint32(18, isBit3 ? 0 : comp.length, true); lv.setUint32(22, isBit3 ? 0 : uLen, true);
+        lv.setUint16(26, n.length, true); lh.set(n, 30); lh.set(comp, 30 + n.length); lh.set(dd, 30 + n.length + comp.length);
+        locals.push(lh);
+        const cd = new Uint8Array(46 + n.length), cv = new DataView(cd.buffer);
+        cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+        cv.setUint16(8, fl, true); cv.setUint16(10, method, true);
+        cv.setUint32(16, crc, true); cv.setUint32(20, comp.length, true); cv.setUint32(24, uLen, true);
+        cv.setUint16(28, n.length, true); cv.setUint32(42, off, true); cd.set(n, 46);
+        cds.push(cd);
+        off += lh.length;
+      }
+      const cdSize = cds.reduce((s, p) => s + p.length, 0);
+      const eocd = new Uint8Array(22), ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, cds.length, true); ev.setUint16(10, cds.length, true);
+      ev.setUint32(12, cdSize, true); ev.setUint32(16, off, true);
+      const out = new Uint8Array(off + cdSize + 22);
+      let p = 0;
+      for (const b of [...locals, ...cds, eocd]) { out.set(b, p); p += b.length; }
+      return out;
+    };
+
+    // R3-B1(a): UTF-8 non-ASCII resource filename with GP Bit 11 = 0 (macOS /usr/bin/zip & Finder ditto)
+    const jpgStub = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const utf8NoBit11Zip = mkR3Zip([
+      { name: 'wpmz/', method: 0, gpFlag: 0 },
+      { name: 'wpmz/res/', method: 0, gpFlag: 0 },
+      { name: 'wpmz/template.kml', data: base.templateKml, gpFlag: 0 },
+      { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, gpFlag: 0 },
+      { name: 'wpmz/res/航线_01.jpg', data: jpgStub, method: 0, gpFlag: 0 },
+    ]);
+
+    // R3-B1(b): Stored GP Bit 3 streaming archive with binary payload containing PK\x07\x08 (macOS zip -r -0 -q -)
+    const binWithDdSig = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x50, 0x4b, 0x07, 0x08, 0x01, 0x02, 0x03, 0x04, 0xff, 0xd9]);
+    const storedBit3SigZip = mkR3Zip([
+      { name: 'wpmz/', method: 0, gpFlag: 0 },
+      { name: 'wpmz/template.kml', data: base.templateKml, method: 0, gpFlag: 0x0008 },
+      { name: 'wpmz/waylines.wpml', data: base.waylinesWpml, method: 0, gpFlag: 0x0008 },
+      { name: 'wpmz/ref.jpg', data: binWithDdSig, method: 0, gpFlag: 0x0008 },
+    ]);
+
+    // R3-B4: Non-empty directory entry bombs (35MB deflate bomb, stored payload, GP-bit-3 non-zero CRC)
+    const bomb35Mb = new Uint8Array(35 * 1024 * 1024);
+    const bomb35Comp = new Uint8Array(zlib.deflateRawSync(bomb35Mb, { level: 9 }));
+    const bomb35Crc = zlib.crc32(bomb35Mb) >>> 0;
+    const dirBombZips: Array<[string, Uint8Array]> = [
+      ['35MB deflate bomb in wpmz/', mkR3Zip([
+        { name: 'wpmz/', comp: bomb35Comp, uLen: bomb35Mb.length, crc: bomb35Crc, method: 8 },
+        { name: 'wpmz/template.kml', data: base.templateKml },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml },
+      ])],
+      ['non-empty stored dir wpmz/', mkR3Zip([
+        { name: 'wpmz/', data: 'hidden', method: 0 },
+        { name: 'wpmz/template.kml', data: base.templateKml },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml },
+      ])],
+      ['GP-bit-3 dir with non-zero CRC', mkR3Zip([
+        { name: 'wpmz/', data: new Uint8Array(0), crc: 0x12345678, method: 0, gpFlag: 0x0008 },
+        { name: 'wpmz/template.kml', data: base.templateKml },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml },
+      ])],
+      ['forged uncompSize deflate bomb', mkR3Zip([
+        { name: 'wpmz/template.kml', data: base.templateKml },
+        { name: 'wpmz/waylines.wpml', data: base.waylinesWpml },
+        { name: 'wpmz/bomb.bin', comp: bomb35Comp, uLen: 16, crc: bomb35Crc, method: 8 },
+      ])],
+    ];
+
+    const nativeUtf8Entries = safeUnzipKmz(utf8NoBit11Zip);
+    const nativeSigEntries = safeUnzipKmz(storedBit3SigZip);
+    expect(Array.from(nativeUtf8Entries['wpmz/res/航线_01.jpg'])).toEqual(Array.from(jpgStub));
+    expect(Array.from(nativeSigEntries['wpmz/ref.jpg'])).toEqual(Array.from(binWithDdSig));
+    for (const [label, z] of [['utf8NoBit11', utf8NoBit11Zip], ['storedBit3Sig', storedBit3SigZip]] as const) {
+      expectCompliant(validateDjiWpmlCompliance(z, { strictTemplate: true }));
+      expect(parseKmzToMission(z).mission.waypoints.length, `native ${label}`).toBeGreaterThanOrEqual(2);
+    }
+    for (const [label, z] of dirBombZips) {
+      expect(() => safeUnzipKmz(z), `native reject: ${label}`).toThrow(/KMZ archive rejected|Failed to unzip/i);
+      expect(validateDjiWpmlCompliance(z, { strictTemplate: true }).compliant, `native lint: ${label}`).toBe(false);
+    }
+
+    const origGetBuiltin = (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule;
+    try {
+      (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule = undefined;
+      vi.resetModules();
+      const { validateDjiWpmlCompliance: fflateValidate } = await import('../src/wpml/djiCompliance.js');
+      const { parseKmzToMission: fflateParse, safeUnzipKmz: fflateUnzip } = await import('../src/wpml/parser.js');
+      const fflateUtf8Entries = fflateUnzip(utf8NoBit11Zip);
+      const fflateSigEntries = fflateUnzip(storedBit3SigZip);
+      expect(fflateUtf8Entries).toEqual(nativeUtf8Entries);
+      expect(fflateSigEntries).toEqual(nativeSigEntries);
+      for (const [label, z] of [['utf8NoBit11', utf8NoBit11Zip], ['storedBit3Sig', storedBit3SigZip]] as const) {
+        expectCompliant(fflateValidate(z, { strictTemplate: true }));
+        expect(fflateParse(z).mission.waypoints.length, `fflate ${label}`).toBeGreaterThanOrEqual(2);
+      }
+      for (const [label, z] of dirBombZips) {
+        expect(() => fflateUnzip(z), `fflate reject: ${label}`).toThrow(/KMZ archive rejected|Failed to unzip/i);
+        expect(fflateValidate(z, { strictTemplate: true }).compliant, `fflate lint: ${label}`).toBe(false);
+      }
+    } finally {
+      (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule = origGetBuiltin;
+      vi.resetModules();
+    }
+
+    // R3-B5: canSkipWaylinesPlacemarksParse must guard XML Processing Instructions (<?...?>)
+    const mPi = createDefaultMission('waypoint', CENTER, 'm3e');
+    mPi.waypoints.forEach((w) => { w.actions = [{ id: 'p', type: 'takePhoto' }]; w.headingDeg = 10; w.gimbalPitchDeg = -45; });
+    const rPi = compileMissionToKmz(mPi, { djiStrictMode: true });
+    const wlNoGimb = rPi.waylinesWpml.replace(/<wpml:waypointGimbalHeadingParam>[\s\S]*?<\/wpml:waypointGimbalHeadingParam>/g, '');
+    const wlPi = wlNoGimb.replace(
+      '</Folder>',
+      '<wpml:actionGroup><wpml:actionGroupId>4</wpml:actionGroupId><wpml:actionGroupStartIndex>0</wpml:actionGroupStartIndex>' +
+      '<wpml:actionGroupEndIndex>1</wpml:actionGroupEndIndex><wpml:actionGroupMode>sequence</wpml:actionGroupMode>' +
+      '<wpml:actionTrigger><wpml:actionTriggerType>multiple<?pi?>Distance</wpml:actionTriggerType>' +
+      '<wpml:actionTriggerParam>5.00</wpml:actionTriggerParam></wpml:actionTrigger>' +
+      '<wpml:action><wpml:actionId>0</wpml:actionId><wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>' +
+      '<wpml:actionActuatorFuncParam/></wpml:action></wpml:actionGroup></Folder>',
+    );
+    const kmzPi = mkKmz(rPi.templateKml, wlPi);
+    expectCompliant(validateDjiWpmlCompliance(kmzPi, { strictTemplate: true }));
+    expect(parseKmzToMission(kmzPi).mission.actionTriggers).toHaveLength(1);
+    expect(parseKmzToMission(mkKmz(rPi.templateKml, wlPi + '<!-- full -->')).mission.actionTriggers).toHaveLength(1);
+  });
+
+  it('Round-4 Red-Team ZIP BOM Filenames, Doc-BOM Parsing & Parser Fast-Path Parity (R4-B3, R4-B5)', async () => {
+    const baseStrict = compileMissionToKmz(createDefaultMission('waypoint', CENTER, 'm3e'), { djiStrictMode: true });
+    const baseExt = compileMissionToKmz(createDefaultMission('waypoint', CENTER, 'm3e'), { djiStrictMode: false });
+
+    const mkBomNameZip = (entries: Array<{ rawNameBytes?: Uint8Array; name: string; data: string | Uint8Array }>) => {
+      const locals: Uint8Array[] = [], cds: Uint8Array[] = [];
+      let off = 0;
+      for (const e of entries) {
+        const n = e.rawNameBytes ?? utf8Encoder.encode(e.name);
+        const raw = typeof e.data === 'string' ? utf8Encoder.encode(e.data) : e.data;
+        const comp = new Uint8Array(zlib.deflateRawSync(raw));
+        const crc = zlib.crc32(raw) >>> 0;
+        const lh = new Uint8Array(30 + n.length + comp.length), lv = new DataView(lh.buffer);
+        lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true); lv.setUint16(8, 8, true);
+        lv.setUint32(14, crc, true); lv.setUint32(18, comp.length, true); lv.setUint32(22, raw.length, true); lv.setUint16(26, n.length, true);
+        lh.set(n, 30); lh.set(comp, 30 + n.length); locals.push(lh);
+        const cd = new Uint8Array(46 + n.length), cv = new DataView(cd.buffer);
+        cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x0800, true); cv.setUint16(10, 8, true);
+        cv.setUint32(16, crc, true); cv.setUint32(20, comp.length, true); cv.setUint32(24, raw.length, true);
+        cv.setUint16(28, n.length, true); cv.setUint32(42, off, true); cd.set(n, 46); cds.push(cd);
+        off += lh.length;
+      }
+      const cdSize = cds.reduce((s, p) => s + p.length, 0);
+      const eocd = new Uint8Array(22), ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, cds.length, true); ev.setUint16(10, cds.length, true);
+      ev.setUint32(12, cdSize, true); ev.setUint32(16, off, true);
+      const out = new Uint8Array(off + cdSize + 22);
+      let p = 0;
+      for (const b of [...locals, ...cds, eocd]) { out.set(b, p); p += b.length; }
+      return out;
+    };
+
+    // R4-B3(a): BOM-prefixed ZIP entry filename must preserve U+FEFF & fail compliance (native + fflate)
+    const bomNameZip = mkBomNameZip([
+      { name: 'bom', rawNameBytes: new Uint8Array([0xef, 0xbb, 0xbf, ...utf8Encoder.encode('wpmz/template.kml')]), data: baseStrict.templateKml },
+      { name: 'wpmz/waylines.wpml', data: baseStrict.waylinesWpml },
+    ]);
+    expect(Object.keys(safeUnzipKmz(bomNameZip))).toEqual(['\uFEFFwpmz/template.kml', 'wpmz/waylines.wpml']);
+    expect(validateDjiWpmlCompliance(bomNameZip, { strictTemplate: true }).compliant).toBe(false);
+
+    // R4-B3(b): Legitimate document-level UTF-8 BOM at byte 0 of template.kml/waylines.wpml still parses & passes
+    const addBom = (s: string) => new Uint8Array([0xef, 0xbb, 0xbf, ...utf8Encoder.encode(s)]);
+    const docBomStrictZip = mkBomNameZip([
+      { name: 'wpmz/template.kml', data: addBom(baseStrict.templateKml) },
+      { name: 'wpmz/waylines.wpml', data: addBom(baseStrict.waylinesWpml) },
+    ]);
+    const docBomExtZip = mkBomNameZip([
+      { name: 'wpmz/template.kml', data: addBom(baseExt.templateKml) },
+      { name: 'wpmz/waylines.wpml', data: addBom(baseExt.waylinesWpml) },
+    ]);
+    expectCompliant(validateDjiWpmlCompliance(docBomStrictZip, { strictTemplate: true }));
+    const parsedDocBomStrict = parseKmzToMission(docBomStrictZip);
+    expect(parsedDocBomStrict.mission.waypoints).toHaveLength(4);
+    expect(parsedDocBomStrict.templateKml.startsWith('<?xml')).toBe(true);
+    expect(parsedDocBomStrict.waylinesWpml.startsWith('<?xml')).toBe(true);
+    const parsedDocBomExt = parseKmzToMission(docBomExtZip);
+    expect(parsedDocBomExt.mission.waypoints).toHaveLength(4);
+    expect(parsedDocBomExt.templateKml.startsWith('<?xml')).toBe(true);
+
+    const origGetBuiltin = (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule;
+    try {
+      (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule = undefined;
+      vi.resetModules();
+      const { validateDjiWpmlCompliance: fflateValidate } = await import('../src/wpml/djiCompliance.js');
+      const { safeUnzipKmz: fflateUnzip } = await import('../src/wpml/parser.js');
+      expect(Object.keys(fflateUnzip(bomNameZip))).toEqual(['\uFEFFwpmz/template.kml', 'wpmz/waylines.wpml']);
+      expect(fflateValidate(bomNameZip, { strictTemplate: true }).compliant).toBe(false);
+    } finally {
+      (process as unknown as { getBuiltinModule?: unknown }).getBuiltinModule = origGetBuiltin;
+      vi.resetModules();
+    }
+
+    // R4-B5(a): template placemarks with multipleDistance or empty actionGroup + waylines reachPoint actions
+    const m5 = createDefaultMission('waypoint', CENTER, 'm3e');
+    m5.waypoints.forEach((w) => { w.actions = [{ id: 'p', type: 'takePhoto' }]; w.headingDeg = 10; w.gimbalPitchDeg = -45; });
+    const r5 = compileMissionToKmz(m5, { djiStrictMode: true });
+    const wl5 = r5.waylinesWpml.replace(/<wpml:waypointGimbalHeadingParam>[\s\S]*?<\/wpml:waypointGimbalHeadingParam>/g, '');
+    const tpl5Trig = r5.templateKml.replace(
+      /<wpml:actionTriggerType>reachPoint<\/wpml:actionTriggerType>/g,
+      '<wpml:actionTriggerType>multipleDistance</wpml:actionTriggerType><wpml:actionTriggerParam>5.00</wpml:actionTriggerParam>',
+    );
+    const tpl5EmptyAg = r5.templateKml.replace(/<wpml:actionGroup>[\s\S]*?<\/wpml:actionGroup>/g, '<wpml:actionGroup></wpml:actionGroup>');
+    for (const [label, tplVariant] of [['multipleDistance in template', tpl5Trig], ['empty actionGroup in template', tpl5EmptyAg]] as const) {
+      const pFast = parseKmzToMission(mkKmz(tplVariant, wl5));
+      const pFull = parseKmzToMission(mkKmz(tplVariant, `${wl5}<!--full-->`));
+      expect(pFast.mission.waypoints.map((w) => w.actions.length), label).toEqual(pFull.mission.waypoints.map((w) => w.actions.length));
+      expect(pFast.mission.waypoints[0].actions, label).toHaveLength(1);
+    }
+
+    // R4-B5(b): 2-folder template.kml + 1-folder waylines.wpml must preserve identical passIndex
+    const m5Multi = createDefaultMission('waypoint', CENTER, 'm3e');
+    m5Multi.waypoints.forEach((w) => { w.headingDeg = 10; w.gimbalPitchDeg = -45; });
+    const r5Multi = compileMissionToKmz(m5Multi, { djiStrictMode: true });
+    const wl5Single = r5Multi.waylinesWpml.replace(/<wpml:waypointGimbalHeadingParam>[\s\S]*?<\/wpml:waypointGimbalHeadingParam>/g, '');
+    const pms = r5Multi.templateKml.match(/<Placemark>[\s\S]*?<\/Placemark>/g)!;
+    expect(pms).toHaveLength(4);
+    const fStart = r5Multi.templateKml.indexOf('<Folder>');
+    const fEnd = r5Multi.templateKml.indexOf('</Folder>') + '</Folder>'.length;
+    const fHead = r5Multi.templateKml.slice(fStart, r5Multi.templateKml.indexOf('<Placemark>'));
+    const twoFolderTpl =
+      r5Multi.templateKml.slice(0, fStart) +
+      `${fHead}${pms[0]}\n${pms[1]}\n    </Folder>\n    ${fHead}${pms[2]}\n${pms[3]}\n    </Folder>` +
+      r5Multi.templateKml.slice(fEnd);
+    const p2Fast = parseKmzToMission(mkKmz(twoFolderTpl, wl5Single));
+    const p2Full = parseKmzToMission(mkKmz(twoFolderTpl, `${wl5Single}<!--full-->`));
+    expect(p2Fast.mission.waypoints.map((w) => w.passIndex)).toEqual(p2Full.mission.waypoints.map((w) => w.passIndex));
+    expect(p2Fast.mission.waypoints.map((w) => w.passIndex)).toEqual([0, 0, 0, 0]);
+  });
+
+  it('Round-5 Red-Team Parser Fast-Path Coords & Double-BOM Sanitization Regressions (R5-B1, R5-B3)', () => {
+    const baseStrict = compileMissionToKmz(createDefaultMission('waypoint', CENTER, 'm3e'), { djiStrictMode: true });
+    const baseExt = compileMissionToKmz(createDefaultMission('waypoint', CENTER, 'm3e'), { djiStrictMode: false });
+    const wlNoYaw = baseStrict.waylinesWpml.replace(/<wpml:waypointGimbalHeadingParam>[\s\S]*?<\/wpml:waypointGimbalHeadingParam>/g, '');
+
+    // R5-B1: canSkipWaylinesPlacemarksParse must verify parseFirstKmlCoordScratch on every template placemark
+    const tplEmptyCoords = baseStrict.templateKml.replace(/<coordinates>[^<]*<\/coordinates>/g, '<coordinates></coordinates>');
+    const tplOobCoords = baseStrict.templateKml.replace(/<coordinates>[^<]*<\/coordinates>/g, '<coordinates>999,999</coordinates>');
+    const tplSpacedCoords = baseStrict.templateKml.replace(/<coordinates>([^,<]+),([^<]+)<\/coordinates>/g, '<coordinates>$1, $2</coordinates>');
+    const wlSpacedCoords = baseStrict.waylinesWpml.replace(/<coordinates>([^,<]+),([^<]+)<\/coordinates>/g, '<coordinates>$1, $2</coordinates>');
+    for (const [label, tplMut] of [
+      ['empty coords in template', tplEmptyCoords],
+      ['OOB coords in template', tplOobCoords],
+      ['spaced coords in template', tplSpacedCoords],
+    ] as const) {
+      const fastWp = parseKmzToMission(mkKmz(tplMut, wlNoYaw)).mission.waypoints.length;
+      const fullWp = parseKmzToMission(mkKmz(tplMut, `${wlNoYaw}<!--full-->`)).mission.waypoints.length;
+      expect([fastWp, fullWp], label).toEqual([4, 4]);
+    }
+    const bothSpacedKmz = mkKmz(tplSpacedCoords, wlSpacedCoords);
+    expect(validateDjiWpmlCompliance(bothSpacedKmz, { strictTemplate: true }).compliant).toBe(false);
+    expect(parseKmzToMission(bothSpacedKmz).mission.waypoints).toHaveLength(0);
+
+    // R5-B3: sanitizeUtf8BytesForXml10 must decode rawBytes (preserving BOMs) so scanXmlBytes is the sole BOM stripper
+    const BOM = new Uint8Array([0xef, 0xbb, 0xbf]);
+    const cat = (...arrs: Uint8Array[]) => {
+      const out = new Uint8Array(arrs.reduce((s, a) => s + a.length, 0));
+      let p = 0;
+      for (const a of arrs) { out.set(a, p); p += a.length; }
+      return out;
+    };
+    const mkBytesKmz = (tpl: Uint8Array, wl: Uint8Array) => zipSync({ 'wpmz/template.kml': tpl, 'wpmz/waylines.wpml': wl });
+
+    for (const [label, base] of [['strict', baseStrict], ['extendedData', baseExt]] as const) {
+      const tplClean = utf8Encoder.encode(base.templateKml);
+      const tplCtrl = utf8Encoder.encode(base.templateKml.replace('<name>', '<name>\x01'));
+      const wlClean = utf8Encoder.encode(base.waylinesWpml);
+      const wlCtrl = utf8Encoder.encode(base.waylinesWpml.replace('<Document>', '<Document><!--\x01-->'));
+      expect(wlCtrl.includes(1)).toBe(true);
+      expect(tplCtrl.includes(1)).toBe(true);
+
+      // Single legitimate BOM + illegal XML 1.0 control char parses cleanly via sanitization (while compliance rejects \x01)
+      const singleBomCtrl = mkBytesKmz(cat(BOM, tplCtrl), cat(BOM, wlClean));
+      expect(parseKmzToMission(singleBomCtrl).mission.waypoints, `${label} single-BOM + ctrl`).toHaveLength(4);
+      expect(validateDjiWpmlCompliance(singleBomCtrl, { strictTemplate: true }).compliant, `${label} single-BOM + ctrl lint`).toBe(false);
+
+      // Double BOM (clean or with illegal control char) in template.kml OR waylines.wpml MUST be rejected
+      for (const [caseName, z] of [
+        ['double-BOM clean tpl', mkBytesKmz(cat(BOM, BOM, tplClean), wlClean)],
+        ['double-BOM + ctrl tpl', mkBytesKmz(cat(BOM, BOM, tplCtrl), wlClean)],
+        ['double-BOM + ctrl wl', mkBytesKmz(tplClean, cat(BOM, BOM, wlCtrl))],
+      ] as const) {
+        expect(() => parseKmzToMission(z), `${label} ${caseName} parse`).toThrow(/Malformed XML/i);
+        expect(validateDjiWpmlCompliance(z, { strictTemplate: true }).compliant, `${label} ${caseName} lint`).toBe(false);
+      }
+    }
+  });
+
+  it('R6-B1: canSkipWaylinesPlacemarksParse does not drop passIndex on prefixed multi-folder <kml:Folder>', () => {
+    const m = createDefaultMission('waypoint', DEFAULT_DEMO_CENTER, 'm3e');
+    m.waypoints = m.waypoints.slice(0, 4).map((wp, i) => ({ ...wp, index: i, passIndex: i < 2 ? 0 : 1 }));
+    const exp = compileMissionToKmz(m, { djiStrictMode: true });
+    // Replace Folder tags in waylines.wpml with namespace-prefixed <kml:Folder> and xmlns:kml
+    const prefixedWl = exp.waylinesWpml
+      .replace('<kml xmlns="http://www.opengis.net/kml/2.2"', '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:kml="http://www.opengis.net/kml/2.2"')
+      .replace(/<Folder>/g, '<kml:Folder>')
+      .replace(/<\/Folder>/g, '</kml:Folder>');
+    const singleTpl = exp.templateKml;
+    const kmz = zipSync({ 'wpmz/template.kml': strToU8(singleTpl), 'wpmz/waylines.wpml': strToU8(prefixedWl) });
+    expect(validateDjiWpmlCompliance(kmz, { strictTemplate: true }).compliant).toBe(true);
+    const parsedFast = parseKmzToMission(kmz);
+    const kmzFull = zipSync({ 'wpmz/template.kml': strToU8(singleTpl), 'wpmz/waylines.wpml': strToU8(`${prefixedWl}<!--full-->`) });
+    const parsedFull = parseKmzToMission(kmzFull);
+    expect(parsedFast.mission.waypoints.map((w) => w.passIndex)).toEqual([0, 0, 1, 1]);
+    expect(parsedFast.mission.waypoints.map((w) => w.passIndex)).toEqual(parsedFull.mission.waypoints.map((w) => w.passIndex));
+    const recompiled = compileMissionToKmz(parsedFast.mission, { djiStrictMode: true });
+    expect((recompiled.waylinesWpml.match(/<Folder>/g) ?? []).length).toBe(2);
   });
 });

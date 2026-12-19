@@ -40,11 +40,11 @@ const ACT_EXTRA_KEYS = [
   'imageWidthPx', 'imageHeightPx', 'afPos', 'focusX', 'focusY',
 ] as const;
 
-// Bitmask layout: WP 0..7=WP_OPT_NUMS, 8..10=headingMode, 11..13=turnMode, 14..20=bools/meta
+// Bitmask layout: WP 0..7=WP_OPT_NUMS, 8..10=headingMode, 11..13=turnMode, 14..21=bools/meta/extra
 const WP = {
   hmShift: 8, tmShift: 11, enumBits: (7 << 8) | (7 << 11),
   hasGlobalSpeed: 1 << 14, valGlobalSpeed: 1 << 15, hasStraight: 1 << 16, valStraight: 1 << 17,
-  hasPassIdx: 1 << 18, hasPoi: 1 << 19, hasLabel: 1 << 20, surveyMask: 0x3f | (1 << 18),
+  hasPassIdx: 1 << 18, hasPoi: 1 << 19, hasLabel: 1 << 20, hasExtra: 1 << 21, surveyMask: 0x3f | (1 << 18),
 } as const;
 // Action bits: 0..4=type, 5..11=ACT_OPT_NUMS, 12..13=useFocalFactor, 14..17=enums, 18=extra
 const ACT = {
@@ -53,6 +53,8 @@ const ACT = {
 } as const;
 const TRIG_TYPE_TIMING = 1 << 0;
 const TRIG_HAS_PASS_INDEX = 1 << 1;
+const TRIG_HAS_EXTRA = 1 << 2;
+const TRIG_VALID_MASK = TRIG_TYPE_TIMING | TRIG_HAS_PASS_INDEX | TRIG_HAS_EXTRA;
 const STRIDE = { wpN: 11, wpI: 4, actN: 7, trigI: 4 } as const;
 
 export interface SequentialIdPattern { prefix: string; start: number; }
@@ -74,7 +76,10 @@ export interface PackedCompiledWaylineEnvelope
   wpIdSeq: SequentialIdPattern | null; wpIds: string[] | null;
   actIdSeq: SequentialIdPattern | null; actIds: string[] | null;
   poiCoords: number[] | null; wpLabels: string[] | null;
+  wpExtras?: Array<Partial<Waypoint>> | null;
   actExtras: Array<Partial<WaypointAction>> | null;
+  trigExtras?: Array<Partial<SegmentActionTrigger>> | null;
+  elevNaNWaypointIndices?: number[] | null;
 }
 export interface PackedCompileKmzEnvelope
   extends Pick<CompileKmzResult, 'kmzBytes' | 'templateKml' | 'waylinesWpml' | 'djiCompliance'> {
@@ -105,11 +110,96 @@ function unpackOptNums(dst: unknown, keys: readonly string[], src: Float64Array,
   }
 }
 
+const isInt32 = (n: number): boolean => (n | 0) === n && !Object.is(n, -0);
+const isNonNegInt = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
+const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+const arrayBufferDetachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
+const sharedArrayBufferByteLengthGetter = typeof SharedArrayBuffer !== 'undefined'
+  ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+  : undefined;
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayBufferGetter = Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer')?.get as
+  | ((this: ArrayBufferView) => ArrayBufferLike)
+  | undefined;
+const typedArrayByteOffsetGetter = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteOffset')?.get as
+  | ((this: ArrayBufferView) => number)
+  | undefined;
+const typedArrayByteLengthGetter = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteLength')?.get as
+  | ((this: ArrayBufferView) => number)
+  | undefined;
+const typedArrayToStringTagGetter = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag)?.get as
+  | ((this: unknown) => string | undefined)
+  | undefined;
+const dataViewBufferGetter = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer')?.get as
+  | ((this: DataView) => ArrayBufferLike)
+  | undefined;
+const dataViewByteOffsetGetter = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset')?.get as
+  | ((this: DataView) => number)
+  | undefined;
+const dataViewByteLengthGetter = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength')?.get as
+  | ((this: DataView) => number)
+  | undefined;
+const isSharedArrayBuffer = (value: unknown): value is SharedArrayBuffer => {
+  if (!sharedArrayBufferByteLengthGetter || !value || typeof value !== 'object') return false;
+  try {
+    sharedArrayBufferByteLengthGetter.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const getArrayBufferByteLength = (value: unknown): number => {
+  if (!value || typeof value !== 'object') return -1;
+  if (!arrayBufferByteLengthGetter) {
+    if (Object.prototype.toString.call(value) !== '[object ArrayBuffer]') return -1;
+    try {
+      new Uint8Array(value as ArrayBuffer, 0, 0);
+      return (value as ArrayBuffer).byteLength;
+    } catch {
+      return -1;
+    }
+  }
+  try {
+    const byteLength = arrayBufferByteLengthGetter.call(value);
+    if (arrayBufferDetachedGetter) {
+      if (arrayBufferDetachedGetter.call(value)) return -1;
+    } else {
+      new Uint8Array(value as ArrayBuffer, 0, 0);
+    }
+    return byteLength;
+  } catch {
+    return -1;
+  }
+};
+
+function validateSeqIdSource(seq: SequentialIdPattern | null, ids: string[] | null, count: number, label: string): void {
+  if (count === 0) return;
+  if (seq !== null) {
+    if (typeof seq !== 'object' || typeof seq.prefix !== 'string' || !Number.isSafeInteger(seq.start)) {
+      throw new RangeError(`Malformed SoA envelope: invalid ${label} sequential ID pattern`);
+    }
+    return;
+  }
+  if (!Array.isArray(ids) || ids.length < count) {
+    throw new RangeError(`Malformed SoA envelope: ${label} ID array length ${Array.isArray(ids) ? ids.length : 0} < ${count}`);
+  }
+}
+
 /** Allocates or binds TypedArray views over one 8-byte-aligned ArrayBuffer slab (Float64s first). */
 function bindSlab(wpCount: number, totalActions: number, totalTriggers: number, elevCount: number, existing?: ArrayBuffer) {
   const wpN = wpCount * STRIDE.wpN, actN = totalActions * STRIDE.actN, elevN = elevCount * ELEV_SAMPLE_STRIDE;
   const wpI = wpCount * STRIDE.wpI, trigI = totalTriggers * STRIDE.trigI;
-  const slabBuffer = existing ?? new ArrayBuffer((wpN + actN + totalTriggers + elevN) * 8 + (wpI + totalActions + trigI) * 4);
+  const requiredBytes = (wpN + actN + totalTriggers + elevN) * 8 + (wpI + totalActions + trigI) * 4;
+  if (existing !== undefined) {
+    const existingByteLength = getArrayBufferByteLength(existing);
+    if (existingByteLength < 0) {
+      throw new RangeError('Malformed SoA envelope: slabBuffer must be an ArrayBuffer');
+    }
+    if (existingByteLength < requiredBytes) {
+      throw new RangeError(`Malformed SoA envelope: slabBuffer too small (${existingByteLength} < ${requiredBytes} bytes)`);
+    }
+  }
+  const slabBuffer = existing ?? new ArrayBuffer(requiredBytes);
   let off = 0;
   const f64 = (n: number) => { const v = new Float64Array(slabBuffer, off, n); off += n * 8; return v; };
   const i32 = (n: number) => { const v = new Int32Array(slabBuffer, off, n); off += n * 4; return v; };
@@ -192,17 +282,29 @@ export function packCompiledWaylineToSoA(compiled: CompiledWayline): {
   const wpIdPacker = createSeqIdPacker(wpCount);
   const actIdPacker = createSeqIdPacker(totalActions);
   let poiCoords: number[] | null = null, wpLabels: string[] | null = null;
+  let wpExtras: Array<Partial<Waypoint>> | null = null;
   let actExtras: Array<Partial<WaypointAction>> | null = null, actCursor = 0;
+  let trigExtras: Array<Partial<SegmentActionTrigger>> | null = null;
 
   const packAction = (act: WaypointAction): void => {
     const aIdx = actCursor++;
     actIdPacker.push(aIdx, act.id);
-    let af = (ACTION_ENUM.toCode[act.type] ?? 1)
+    const typeCode = ACTION_ENUM.toCode[act.type] ?? 0;
+    let af = typeCode
       | packOptNums(act, ACT_OPT_NUMS, actNums, aIdx * STRIDE.actN, ACT.numShift)
       | packOptBool(act.useFocalFactor, ACT.hasUseFocal, ACT.valUseFocal);
-    if (act.panoMode !== undefined) af |= (PANO_ENUM.toCode[act.panoMode] ?? 0) << ACT.panoShift;
-    if (act.orientedPhotoMode !== undefined) af |= (ORIENTED_ENUM.toCode[act.orientedPhotoMode] ?? 0) << ACT.orientedShift;
-    const extra = extractActionExtra(act);
+    let extra = extractActionExtra(act);
+    if (typeCode === 0) (extra ??= {}).type = act.type;
+    if (act.panoMode !== undefined) {
+      const pc = PANO_ENUM.toCode[act.panoMode];
+      if (pc) af |= pc << ACT.panoShift;
+      else (extra ??= {}).panoMode = act.panoMode;
+    }
+    if (act.orientedPhotoMode !== undefined) {
+      const oc = ORIENTED_ENUM.toCode[act.orientedPhotoMode];
+      if (oc) af |= oc << ACT.orientedShift;
+      else (extra ??= {}).orientedPhotoMode = act.orientedPhotoMode;
+    }
     if (extra) { af |= ACT.hasExtra; (actExtras ??= []).push(extra); }
     actFlags[aIdx] = af;
   };
@@ -213,17 +315,36 @@ export function packCompiledWaylineToSoA(compiled: CompiledWayline): {
     wpIdPacker.push(i, wp.id);
     wpNums[nBase] = wp.lng; wpNums[nBase + 1] = wp.lat; wpNums[nBase + 2] = wp.alt;
 
+    let wpExtra: Partial<Waypoint> | null = null;
     let flags = packOptNums(wp, WP_OPT_NUMS, wpNums, nBase + 3, 0)
       | packOptBool(wp.useGlobalSpeed, WP.hasGlobalSpeed, WP.valGlobalSpeed)
       | packOptBool(wp.useStraightLine, WP.hasStraight, WP.valStraight);
-    if (wp.headingMode !== undefined) flags |= (HEADING_ENUM.toCode[wp.headingMode] ?? 0) << WP.hmShift;
-    if (wp.turnMode !== undefined) flags |= (TURN_ENUM.toCode[wp.turnMode] ?? 0) << WP.tmShift;
-    if (wp.passIndex !== undefined) flags |= WP.hasPassIdx;
+    if (wp.headingMode !== undefined) {
+      const hc = HEADING_ENUM.toCode[wp.headingMode];
+      if (hc) flags |= hc << WP.hmShift;
+      else (wpExtra ??= {}).headingMode = wp.headingMode;
+    }
+    if (wp.turnMode !== undefined) {
+      const tc = TURN_ENUM.toCode[wp.turnMode];
+      if (tc) flags |= tc << WP.tmShift;
+      else (wpExtra ??= {}).turnMode = wp.turnMode;
+    }
+    const idxInt32 = isInt32(wp.index);
+    if (!idxInt32) (wpExtra ??= {}).index = wp.index;
+    let passInt32Val = 0;
+    if (wp.passIndex !== undefined) {
+      if (isInt32(wp.passIndex)) { flags |= WP.hasPassIdx; passInt32Val = wp.passIndex; }
+      else (wpExtra ??= {}).passIndex = wp.passIndex;
+    }
     if (wp.poiPoint !== undefined) { flags |= WP.hasPoi; (poiCoords ??= []).push(wp.poiPoint.lng, wp.poiPoint.lat, wp.poiPoint.alt); }
     if (wp.label !== undefined) { flags |= WP.hasLabel; (wpLabels ??= []).push(wp.label); }
+    if (wpExtra) { flags |= WP.hasExtra; (wpExtras ??= []).push(wpExtra); }
 
     for (let j = 0; j < wp.actions.length; j += 1) packAction(wp.actions[j]!);
-    wpInts[iBase] = wp.index; wpInts[iBase + 1] = wp.passIndex ?? 0; wpInts[iBase + 2] = flags; wpInts[iBase + 3] = actCursor;
+    wpInts[iBase] = idxInt32 ? wp.index : 0;
+    wpInts[iBase + 1] = passInt32Val;
+    wpInts[iBase + 2] = flags;
+    wpInts[iBase + 3] = actCursor;
   }
 
   let trigCursor = 0;
@@ -231,8 +352,22 @@ export function packCompiledWaylineToSoA(compiled: CompiledWayline): {
     if (!list?.length) return;
     for (let t = 0; t < list.length; t += 1) {
       const tr = list[t]!, tIdx = trigCursor++, b = tIdx * STRIDE.trigI;
-      trigInts[b] = tr.startIndex; trigInts[b + 1] = tr.endIndex; trigInts[b + 2] = tr.passIndex ?? 0;
-      trigInts[b + 3] = (tr.triggerType === 'multipleTiming' ? TRIG_TYPE_TIMING : 0) | (tr.passIndex !== undefined ? TRIG_HAS_PASS_INDEX : 0);
+      let trigExtra: Partial<SegmentActionTrigger> | null = null;
+      const startOk = isInt32(tr.startIndex), endOk = isInt32(tr.endIndex);
+      if (!startOk) (trigExtra ??= {}).startIndex = tr.startIndex;
+      if (!endOk) (trigExtra ??= {}).endIndex = tr.endIndex;
+      let tf = 0, passVal = 0;
+      if (tr.triggerType === 'multipleTiming') tf |= TRIG_TYPE_TIMING;
+      else if (tr.triggerType !== 'multipleDistance') (trigExtra ??= {}).triggerType = tr.triggerType;
+      if (tr.passIndex !== undefined) {
+        if (isInt32(tr.passIndex)) { tf |= TRIG_HAS_PASS_INDEX; passVal = tr.passIndex; }
+        else (trigExtra ??= {}).passIndex = tr.passIndex;
+      }
+      if (trigExtra) { tf |= TRIG_HAS_EXTRA; (trigExtras ??= []).push(trigExtra); }
+      trigInts[b] = startOk ? tr.startIndex : 0;
+      trigInts[b + 1] = endOk ? tr.endIndex : 0;
+      trigInts[b + 2] = passVal;
+      trigInts[b + 3] = tf;
       trigParams[tIdx] = tr.triggerParam;
       packAction(tr.action);
     }
@@ -240,11 +375,18 @@ export function packCompiledWaylineToSoA(compiled: CompiledWayline): {
   packTriggers(topTriggers);
   for (let s = 0; s < segments.length; s += 1) packTriggers(segments[s]!.actionTriggers);
 
+  let elevNaNWaypointIndices: number[] | null = null;
   for (let e = 0; e < elevCount; e += 1) {
     const s = elevProfile[e]!, b = e * ELEV_SAMPLE_STRIDE;
     elevNums[b] = s.distanceM; elevNums[b + 1] = s.lng; elevNums[b + 2] = s.lat;
     elevNums[b + 3] = s.flightAltM; elevNums[b + 4] = s.flightEllipsoidAltM;
-    elevNums[b + 5] = s.groundAltM; elevNums[b + 6] = s.aglM; elevNums[b + 7] = s.waypointIndex ?? Number.NaN;
+    elevNums[b + 5] = s.groundAltM; elevNums[b + 6] = s.aglM;
+    if (s.waypointIndex !== undefined && Number.isNaN(s.waypointIndex)) {
+      (elevNaNWaypointIndices ??= []).push(e);
+      elevNums[b + 7] = Number.NaN;
+    } else {
+      elevNums[b + 7] = s.waypointIndex ?? Number.NaN;
+    }
   }
 
   const { elevationProfile: _elev, ...restStats } = compiled.stats;
@@ -257,12 +399,18 @@ export function packCompiledWaylineToSoA(compiled: CompiledWayline): {
       totalActionCount: totalActions, topTriggerCount, totalPackedTriggers: totalTriggers,
       missionId, missionType, wpmlTemplateType, drone, segmentsMeta,
       statsMeta: { ...restStats, elevationSampleCount: elevCount },
-      safety, warnings, wpIdSeq, wpIds, actIdSeq, actIds, poiCoords, wpLabels, actExtras,
+      safety, warnings, wpIdSeq, wpIds, actIdSeq, actIds, poiCoords, wpLabels,
+      wpExtras, actExtras, trigExtras, elevNaNWaypointIndices,
     },
   };
 }
 
 export function decodePackedElevationProfile(elevNums: Float64Array): ElevationSample[] {
+  if (elevNums.length % ELEV_SAMPLE_STRIDE !== 0) {
+    throw new RangeError(
+      `Invalid packed elevation profile length ${elevNums.length}: must be a multiple of ${ELEV_SAMPLE_STRIDE}.`,
+    );
+  }
   const count = elevNums.length / ELEV_SAMPLE_STRIDE;
   const out = new Array<ElevationSample>(count);
   for (let e = 0; e < count; e += 1) {
@@ -279,29 +427,70 @@ export function decodePackedElevationProfile(elevNums: Float64Array): ElevationS
 }
 
 export function unpackCompiledWaylineFromSoA(env: PackedCompiledWaylineEnvelope): CompiledWayline {
+  if (!env || typeof env !== 'object' || !env.statsMeta || typeof env.statsMeta !== 'object' || !Array.isArray(env.segmentsMeta)) {
+    throw new RangeError('Malformed SoA envelope: missing required metadata');
+  }
   const {
     waypointCount: wpCount, totalActionCount: totalActions, totalPackedTriggers: totalTriggers,
     missionId, missionType, wpmlTemplateType, drone, safety, warnings,
-    wpIdSeq, wpIds, actIdSeq, actIds, poiCoords, wpLabels, actExtras,
+    wpIdSeq, wpIds, actIdSeq, actIds, poiCoords, wpLabels, wpExtras, actExtras, trigExtras, elevNaNWaypointIndices,
   } = env;
-  const { wpNums, actNums, trigParams, elevNums, wpInts, actFlags, trigInts } =
-    bindSlab(wpCount, totalActions, totalTriggers, env.statsMeta.elevationSampleCount, env.slabBuffer);
+  const elevCount = env.statsMeta.elevationSampleCount;
+  if (
+    !isNonNegInt(wpCount) || !isNonNegInt(totalActions) || !isNonNegInt(totalTriggers) || !isNonNegInt(elevCount)
+    || typeof env.topTriggerCount !== 'number' || !Number.isInteger(env.topTriggerCount) || env.topTriggerCount < -1
+  ) {
+    throw new RangeError('Malformed SoA envelope: invalid section counts');
+  }
+  validateSeqIdSource(wpIdSeq, wpIds, wpCount, 'waypoint');
+  validateSeqIdSource(actIdSeq, actIds, totalActions, 'action');
 
-  let poiCursor = 0, labelCursor = 0, actExtraCursor = 0, prevActEnd = 0;
+  if (env.slabBuffer === undefined) {
+    throw new RangeError('Malformed SoA envelope: slabBuffer must be an ArrayBuffer');
+  }
+  const { wpNums, actNums, trigParams, elevNums, wpInts, actFlags, trigInts } =
+    bindSlab(wpCount, totalActions, totalTriggers, elevCount, env.slabBuffer);
+
+  let poiCursor = 0, labelCursor = 0, wpExtraCursor = 0, actExtraCursor = 0, trigExtraCursor = 0, prevActEnd = 0;
 
   const decodeAction = (aIdx: number): WaypointAction => {
+    if (aIdx < 0 || aIdx >= totalActions) {
+      throw new RangeError(`Malformed SoA envelope: action index ${aIdx} out of bounds [0, ${totalActions})`);
+    }
     const af = actFlags[aIdx]!;
-    const act: WaypointAction = { id: decodeSeqId(actIdSeq, actIds, aIdx), type: ACTION_ENUM.list[af & ACT.typeMask]! };
+    const typeCode = af & ACT.typeMask;
+    if (typeCode >= ACTION_ENUM.list.length) {
+      throw new RangeError(`Malformed SoA envelope: invalid action type code ${typeCode}`);
+    }
+    if (typeCode === 0 && !(af & ACT.hasExtra)) {
+      throw new RangeError('Malformed SoA envelope: action type code 0 without extra payload');
+    }
+    const panoCode = (af >> ACT.panoShift) & 3;
+    if (panoCode >= PANO_ENUM.list.length) {
+      throw new RangeError(`Malformed SoA envelope: invalid panoMode code ${panoCode}`);
+    }
+    const orientedCode = (af >> ACT.orientedShift) & 3;
+    if (orientedCode >= ORIENTED_ENUM.list.length) {
+      throw new RangeError(`Malformed SoA envelope: invalid orientedPhotoMode code ${orientedCode}`);
+    }
+    const act: WaypointAction = { id: decodeSeqId(actIdSeq, actIds, aIdx), type: ACTION_ENUM.list[typeCode]! };
     unpackOptNums(act, ACT_OPT_NUMS, actNums, aIdx * STRIDE.actN, af, ACT.numShift);
     if (af & ACT.hasUseFocal) act.useFocalFactor = Boolean(af & ACT.valUseFocal);
-    const panoCode = (af >> ACT.panoShift) & 3;
     if (panoCode) act.panoMode = PANO_ENUM.list[panoCode];
-    const orientedCode = (af >> ACT.orientedShift) & 3;
     if (orientedCode) act.orientedPhotoMode = ORIENTED_ENUM.list[orientedCode];
     if (af & ACT.hasExtra) {
-      const ext = actExtras![actExtraCursor++]!;
+      if (!actExtras || actExtraCursor >= actExtras.length) {
+        throw new RangeError('Malformed SoA envelope: truncated actExtras');
+      }
+      const ext = actExtras[actExtraCursor++];
+      if (!ext || typeof ext !== 'object') {
+        throw new RangeError('Malformed SoA envelope: invalid actExtras entry');
+      }
       Object.assign(act, ext);
       if (ext.targetPoint) act.targetPoint = { ...ext.targetPoint };
+    }
+    if (typeCode === 0 && typeof act.type !== 'string') {
+      throw new RangeError('Malformed SoA envelope: missing action type in extra payload');
     }
     return act;
   };
@@ -310,12 +499,21 @@ export function unpackCompiledWaylineFromSoA(env: PackedCompiledWaylineEnvelope)
   for (let i = 0; i < wpCount; i += 1) {
     const nBase = i * STRIDE.wpN, iBase = i * STRIDE.wpI;
     const flags = wpInts[iBase + 2]!, actEnd = wpInts[iBase + 3]!;
+    if (actEnd < prevActEnd || actEnd > totalActions) {
+      throw new RangeError(`Malformed SoA envelope: waypoint ${i} action range [${prevActEnd}, ${actEnd}) exceeds totalActionCount ${totalActions}`);
+    }
     const actions = new Array<WaypointAction>(actEnd - prevActEnd);
     for (let j = 0; j < actions.length; j += 1) actions[j] = decodeAction(prevActEnd + j);
     prevActEnd = actEnd;
 
     const id = decodeSeqId(wpIdSeq, wpIds, i);
     const hmCode = (flags >> WP.hmShift) & 7, tmCode = (flags >> WP.tmShift) & 7;
+    if (hmCode >= HEADING_ENUM.list.length) {
+      throw new RangeError(`Malformed SoA envelope: invalid headingMode code ${hmCode}`);
+    }
+    if (tmCode >= TURN_ENUM.list.length) {
+      throw new RangeError(`Malformed SoA envelope: invalid turnMode code ${tmCode}`);
+    }
 
     // Monomorphic V8 hidden-class fast path for standard planned survey/corridor/orbit waypoints
     if ((flags & ~WP.enumBits) === WP.surveyMask && hmCode && tmCode) {
@@ -336,27 +534,67 @@ export function unpackCompiledWaylineFromSoA(env: PackedCompiledWaylineEnvelope)
     if (hmCode) wp.headingMode = HEADING_ENUM.list[hmCode];
     if (tmCode) wp.turnMode = TURN_ENUM.list[tmCode];
     if (flags & WP.hasStraight) wp.useStraightLine = Boolean(flags & WP.valStraight);
-    if (flags & WP.hasPoi) wp.poiPoint = { lng: poiCoords![poiCursor++]!, lat: poiCoords![poiCursor++]!, alt: poiCoords![poiCursor++]! };
+    if (flags & WP.hasPoi) {
+      if (!poiCoords || poiCursor + 3 > poiCoords.length) {
+        throw new RangeError('Malformed SoA envelope: truncated poiCoords');
+      }
+      wp.poiPoint = { lng: poiCoords[poiCursor++]!, lat: poiCoords[poiCursor++]!, alt: poiCoords[poiCursor++]! };
+    }
     if (flags & WP.hasPassIdx) wp.passIndex = wpInts[iBase + 1]!;
-    if (flags & WP.hasLabel) wp.label = wpLabels![labelCursor++]!;
+    if (flags & WP.hasLabel) {
+      if (!wpLabels || labelCursor >= wpLabels.length) {
+        throw new RangeError('Malformed SoA envelope: truncated wpLabels');
+      }
+      wp.label = wpLabels[labelCursor++]!;
+    }
+    if (flags & WP.hasExtra) {
+      if (!wpExtras || wpExtraCursor >= wpExtras.length) {
+        throw new RangeError('Malformed SoA envelope: truncated wpExtras');
+      }
+      const ext = wpExtras[wpExtraCursor++];
+      if (!ext || typeof ext !== 'object') {
+        throw new RangeError('Malformed SoA envelope: invalid wpExtras entry');
+      }
+      Object.assign(wp, ext);
+    }
     waypoints[i] = wp;
   }
 
   let trigActionSlot = prevActEnd, trigDecodeCursor = 0;
-  const decodeTriggers = (count: number): SegmentActionTrigger[] =>
-    Array.from({ length: count }, () => {
+  const decodeTriggers = (count: number): SegmentActionTrigger[] => {
+    if (count < 0 || trigDecodeCursor + count > totalTriggers || trigActionSlot + count > totalActions) {
+      throw new RangeError(`Malformed SoA envelope: trigger slice count ${count} exceeds packed bounds`);
+    }
+    return Array.from({ length: count }, () => {
       const tIdx = trigDecodeCursor++, b = tIdx * STRIDE.trigI, tf = trigInts[b + 3]!;
+      if ((tf & ~TRIG_VALID_MASK) !== 0) {
+        throw new RangeError(`Malformed SoA envelope: invalid trigger flags ${tf}`);
+      }
       const tr: SegmentActionTrigger = {
         startIndex: trigInts[b]!, endIndex: trigInts[b + 1]!,
         triggerType: tf & TRIG_TYPE_TIMING ? 'multipleTiming' : 'multipleDistance',
         triggerParam: trigParams[tIdx]!, action: decodeAction(trigActionSlot++),
       };
       if (tf & TRIG_HAS_PASS_INDEX) tr.passIndex = trigInts[b + 2]!;
+      if (tf & TRIG_HAS_EXTRA) {
+        if (!trigExtras || trigExtraCursor >= trigExtras.length) {
+          throw new RangeError('Malformed SoA envelope: truncated trigExtras');
+        }
+        const ext = trigExtras[trigExtraCursor++];
+        if (!ext || typeof ext !== 'object') {
+          throw new RangeError('Malformed SoA envelope: invalid trigExtras entry');
+        }
+        Object.assign(tr, ext);
+      }
       return tr;
     });
+  };
 
   const topActionTriggers = env.topTriggerCount >= 0 ? decodeTriggers(env.topTriggerCount) : undefined;
   const segments = env.segmentsMeta.map((sm) => {
+    if (!sm || typeof sm !== 'object' || typeof sm.triggerCount !== 'number' || !Number.isInteger(sm.triggerCount) || sm.triggerCount < -1) {
+      throw new RangeError('Malformed SoA envelope: invalid segment metadata');
+    }
     const seg: WaylineSegment = { startIndex: sm.startIndex, endIndex: sm.endIndex };
     if (sm.label !== undefined) seg.label = sm.label;
     if (sm.passIndex !== undefined) seg.passIndex = sm.passIndex;
@@ -367,12 +605,24 @@ export function unpackCompiledWaylineFromSoA(env: PackedCompiledWaylineEnvelope)
   const { elevationSampleCount: _cnt, ...restStats } = env.statsMeta;
   const stats = { ...restStats } as FlightStats;
   Object.defineProperty(stats, PACKED_ELEVATION_PROFILE_SYMBOL, { value: elevNums, enumerable: false, configurable: true });
-  const setElev = (value: ElevationSample[]) =>
-    Object.defineProperty(stats, 'elevationProfile', { value, writable: true, enumerable: true, configurable: true });
+  let cachedProfile: ElevationSample[] | null = null;
   Object.defineProperty(stats, 'elevationProfile', {
     enumerable: true, configurable: true,
-    get() { const d = decodePackedElevationProfile(elevNums); setElev(d); return d; },
-    set: setElev,
+    get() {
+      if (cachedProfile === null) {
+        cachedProfile = decodePackedElevationProfile(elevNums);
+        if (elevNaNWaypointIndices?.length) {
+          for (const idx of elevNaNWaypointIndices) {
+            if (idx >= 0 && idx < cachedProfile.length) cachedProfile[idx]!.waypointIndex = Number.NaN;
+          }
+        }
+      }
+      return cachedProfile;
+    },
+    set(value: ElevationSample[]) {
+      delete (stats as unknown as Record<symbol, unknown>)[PACKED_ELEVATION_PROFILE_SYMBOL];
+      Object.defineProperty(stats, 'elevationProfile', { value, writable: true, enumerable: true, configurable: true });
+    },
   });
 
   return {
@@ -385,17 +635,64 @@ export function unpackCompiledWaylineFromSoA(env: PackedCompiledWaylineEnvelope)
 export function packCompileKmzResultToSoA(res: CompileKmzResult): {
   envelope: PackedCompileKmzEnvelope; transferables: Transferable[];
 } {
-  const b = res.kmzBytes;
-  const kmzBytes = b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : new Uint8Array(b);
+  const b: unknown = res.kmzBytes;
+  if (!ArrayBuffer.isView(b)) {
+    throw new TypeError('Expected ArrayBufferView for kmzBytes.');
+  }
+  const tag = typedArrayToStringTagGetter ? typedArrayToStringTagGetter.call(b) : undefined;
+  let buffer: ArrayBufferLike;
+  let byteOffset: number;
+  let byteLength: number;
+  if (tag !== undefined && typedArrayBufferGetter && typedArrayByteOffsetGetter && typedArrayByteLengthGetter) {
+    buffer = typedArrayBufferGetter.call(b);
+    byteOffset = typedArrayByteOffsetGetter.call(b);
+    byteLength = typedArrayByteLengthGetter.call(b);
+  } else if (dataViewBufferGetter && dataViewByteOffsetGetter && dataViewByteLengthGetter) {
+    buffer = dataViewBufferGetter.call(b as DataView);
+    byteOffset = dataViewByteOffsetGetter.call(b as DataView);
+    byteLength = dataViewByteLengthGetter.call(b as DataView);
+  } else {
+    buffer = b.buffer;
+    byteOffset = b.byteOffset;
+    byteLength = b.byteLength;
+  }
+  const bufByteLength = getArrayBufferByteLength(buffer);
+  if (bufByteLength < 0 && !isSharedArrayBuffer(buffer)) {
+    throw new TypeError('Cannot pack detached kmzBytes ArrayBuffer');
+  }
+  let kmzBytes: Uint8Array;
+  let kmzBuffer: ArrayBuffer;
+  if (
+    tag === 'Uint8Array'
+    && b instanceof Uint8Array
+    && Object.getPrototypeOf(b) === Uint8Array.prototype
+    && !Object.prototype.hasOwnProperty.call(b, 'buffer')
+    && !Object.prototype.hasOwnProperty.call(b, 'byteOffset')
+    && !Object.prototype.hasOwnProperty.call(b, 'byteLength')
+    && bufByteLength >= 0
+    && byteOffset === 0
+    && byteLength === bufByteLength
+  ) {
+    kmzBytes = b;
+    kmzBuffer = buffer as ArrayBuffer;
+  } else {
+    const view = new Uint8Array(buffer, byteOffset, byteLength);
+    kmzBytes = new Uint8Array(byteLength);
+    kmzBytes.set(view);
+    kmzBuffer = kmzBytes.buffer as ArrayBuffer;
+  }
   const { envelope: compiled, slabBuffer } = packCompiledWaylineToSoA(res.compiled);
   const { templateKml, waylinesWpml, djiCompliance } = res;
   return {
     envelope: { __owKmzSoA: 1, kmzBytes, templateKml, waylinesWpml, compiled, djiCompliance },
-    transferables: [kmzBytes.buffer, slabBuffer],
+    transferables: [kmzBuffer, slabBuffer],
   };
 }
 
 export function unpackCompileKmzResultFromSoA(env: PackedCompileKmzEnvelope): CompileKmzResult {
+  if (!env || typeof env !== 'object' || !env.compiled) {
+    throw new RangeError('Malformed KMZ SoA envelope');
+  }
   const compiled = unpackCompiledWaylineFromSoA(env.compiled);
   const { kmzBytes, templateKml, waylinesWpml, djiCompliance } = env;
   return { kmzBytes, templateKml, waylinesWpml, compiled, stats: compiled.stats, safety: compiled.safety, djiCompliance };

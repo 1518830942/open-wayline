@@ -4,7 +4,7 @@ import type { IconName } from './AppIcon.vue';
 export interface NumberField {
   kind: 'number'; id: string; label: string; value: number | ''; min: number; max: number;
   step?: number | 'any'; required?: boolean; testId?: string;
-  onInput: (ev: Event) => void; onChange?: () => void;
+  onInput: (ev: Event) => void; onChange?: (ev: Event) => void; onBlur?: (ev: Event) => void;
 }
 export interface RangeField {
   kind: 'range'; id: string; label: string; value: number; displayValue: string; min: number; max: number;
@@ -36,6 +36,23 @@ export type FieldDescriptor =
 import AppIcon from './AppIcon.vue';
 defineOptions({ name: 'FieldRow' });
 defineProps<{ field: FieldDescriptor }>();
+
+function syncNumberFallback(field: NumberField, ev: Event): void {
+  const el = ev.target as HTMLInputElement | null;
+  if (!el) return;
+  const display = field.value === '' ? '' : Number.isFinite(field.value) ? String(field.value) : '';
+  if (el.value !== display || el.validity.badInput) el.value = display;
+}
+
+function onNumberChange(field: NumberField, ev: Event): void {
+  field.onChange?.(ev);
+  if (!field.onBlur) syncNumberFallback(field, ev);
+}
+
+function onNumberBlur(field: NumberField, ev: Event): void {
+  if (field.onBlur) field.onBlur(ev);
+  else syncNumberFallback(field, ev);
+}
 </script>
 
 <template>
@@ -78,7 +95,7 @@ defineProps<{ field: FieldDescriptor }>();
       class="input mono" type="number"
       :min="field.min" :max="field.max" :step="field.step ?? 'any'"
       :required="field.required || undefined" :data-testid="field.testId" :value="field.value"
-      @input="field.onInput($event)" @change="field.onChange?.()"
+      @input="field.onInput($event)" @change="onNumberChange(field, $event)" @blur="onNumberBlur(field, $event)"
     />
   </div>
 
