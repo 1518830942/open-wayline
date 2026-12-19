@@ -4,17 +4,13 @@ import {
   destinationPointInto,
   getEgm96UndulationM,
   haversineDistanceM,
+  isValidWgs84Coord,
   resolveEgm96AltScalar,
 } from './geodesy.js';
-import type {
-  ElevationGrid,
-  GeoPoint2D,
-  MissionGlobalConfig,
-  Waypoint,
-} from './types.js';
+import type { ElevationGrid, GeoPoint2D, GeoPoint3D, MissionGlobalConfig, Waypoint } from './types.js';
 
-/** Maximum GeoTIFF raster pixels allowed (64M pixels ≈ 256 MiB Float32) to prevent OOM DoS */
 export const MAX_GEOTIFF_PIXELS = 64_000_000;
+const TIFF_TYPE_SIZES: Record<number, number> = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 8: 2, 9: 4, 11: 4, 12: 8 };
 
 class GeoTiffLimitError extends Error {
   constructor(message: string) {
@@ -23,908 +19,364 @@ class GeoTiffLimitError extends Error {
   }
 }
 
-function flipRowsInPlace(data: Float32Array, width: number, height: number): void {
-  const half = Math.floor(height / 2);
-  for (let r = 0; r < half; r++) {
-    const topOff = r * width;
-    const botOff = (height - 1 - r) * width;
-    for (let c = 0; c < width; c++) {
-      const tmp = data[topOff + c];
-      data[topOff + c] = data[botOff + c];
-      data[botOff + c] = tmp;
+function assertRasterDimensions(width: number, height: number): number {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    throw new GeoTiffLimitError('Invalid GeoTIFF: non-positive image dimensions');
+  }
+  const pixels = width * height;
+  if (!Number.isSafeInteger(pixels) || pixels > MAX_GEOTIFF_PIXELS) {
+    throw new GeoTiffLimitError(`GeoTIFF raster dimensions (${width}x${height} = ${pixels} pixels) exceed limit of ${MAX_GEOTIFF_PIXELS} pixels`);
+  }
+  return pixels;
+}
+
+function flipGridInPlace(data: Float32Array, width: number, height: number, rows: boolean): void {
+  const outer = rows ? height >> 1 : height;
+  const inner = rows ? width : width >> 1;
+  for (let r = 0; r < outer; r++) {
+    const aBase = r * width;
+    const bBase = rows ? (height - 1 - r) * width : aBase;
+    for (let c = 0; c < inner; c++) {
+      const i = aBase + c, j = rows ? bBase + c : bBase + width - 1 - c;
+      const tmp = data[i]; data[i] = data[j]; data[j] = tmp;
     }
   }
 }
 
-function flipColsInPlace(data: Float32Array, width: number, height: number): void {
-  const half = Math.floor(width / 2);
-  for (let r = 0; r < height; r++) {
-    const rowOff = r * width;
-    for (let c = 0; c < half; c++) {
-      const tmp = data[rowOff + c];
-      data[rowOff + c] = data[rowOff + width - 1 - c];
-      data[rowOff + width - 1 - c] = tmp;
-    }
-  }
-}
-
-/**
- * Parses a GeoTIFF DEM/DSM file into a canonical ElevationGrid.
- * Uses the MIT-licensed `geotiff` library first, with a clean-room raw TIFF
- * fallback for uncompressed Float32 / Int16 / UInt16 GeoTIFFs.
- */
-export async function parseGeoTiffDem(
-  input: ArrayBuffer | Uint8Array,
-  sourceName = 'dem.tif',
-): Promise<ElevationGrid> {
-  const arrayBuffer: ArrayBuffer =
-    input instanceof ArrayBuffer
-      ? input
-      : (input.buffer.slice(
-          input.byteOffset,
-          input.byteOffset + input.byteLength,
-        ) as ArrayBuffer);
+export async function parseGeoTiffDem(input: ArrayBuffer | Uint8Array, sourceName = 'dem.tif'): Promise<ElevationGrid> {
+  const arrayBuffer: ArrayBuffer = input instanceof ArrayBuffer
+    ? input
+    : (input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength) as ArrayBuffer);
 
   try {
-    const tiff = await fromArrayBuffer(arrayBuffer);
-    const image = await tiff.getImage();
-    const width = image.getWidth();
-    const height = image.getHeight();
-    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
-      throw new GeoTiffLimitError('Invalid GeoTIFF: non-positive image dimensions');
-    }
-    if (width * height > MAX_GEOTIFF_PIXELS) {
-      throw new GeoTiffLimitError(
-        `GeoTIFF raster dimensions (${width}x${height} = ${width * height} pixels) exceed limit of ${MAX_GEOTIFF_PIXELS} pixels`,
-      );
-    }
-
+    const image = await (await fromArrayBuffer(arrayBuffer)).getImage();
+    const width = image.getWidth(), height = image.getHeight();
+    const pixelCount = assertRasterDimensions(width, height);
     const bboxRaw = image.getBoundingBox();
     if (!bboxRaw || bboxRaw.length < 4 || bboxRaw.some((v) => !Number.isFinite(v))) {
       throw new Error('Invalid GeoTIFF: missing or non-finite bounding box');
     }
-
     const rasters = await image.readRasters({ samples: [0] });
-    const band0 = Array.isArray(rasters) ? rasters[0] : rasters;
-    const rawArr = band0 as ArrayLike<number>;
+    const rawArr = (Array.isArray(rasters) ? rasters[0] : rasters) as ArrayLike<number>;
+    const data = new Float32Array(pixelCount);
+    for (let i = 0; i < pixelCount; i++) data[i] = Number(rawArr[i] ?? NaN);
 
-    const data = new Float32Array(width * height);
-    for (let i = 0; i < data.length; i++) {
-      data[i] = Number(rawArr[i] ?? NaN);
+    let [minLng, minLat, maxLng, maxLat] = [bboxRaw[0], bboxRaw[1], bboxRaw[2], bboxRaw[3]];
+    let resX = 0, resY = 0;
+    try { [resX, resY] = image.getResolution(); } catch { /* optional */ }
+    if (minLng > maxLng || resX < 0) {
+      if (minLng > maxLng) [minLng, maxLng] = [maxLng, minLng];
+      flipGridInPlace(data, width, height, false);
+    }
+    if (minLat > maxLat || resY > 0) {
+      if (minLat > maxLat) [minLat, maxLat] = [maxLat, minLat];
+      flipGridInPlace(data, width, height, true);
     }
 
-    let [minLng, minLat, maxLng, maxLat] = [
-      bboxRaw[0],
-      bboxRaw[1],
-      bboxRaw[2],
-      bboxRaw[3],
-    ];
-
-    // Check pixel scale orientation (negative Y resolution means north-up in geotiff.js,
-    // while positive Y resolution means south-up and requires vertical row flip)
-    let resX = 0;
-    let resY = 0;
-    try {
-      const res = image.getResolution();
-      resX = res[0];
-      resY = res[1];
-    } catch {
-      // ignore if resolution unavailable
-    }
-
-    if (minLng > maxLng) {
-      [minLng, maxLng] = [maxLng, minLng];
-      flipColsInPlace(data, width, height);
-    } else if (resX < 0) {
-      flipColsInPlace(data, width, height);
-    }
-
-    if (minLat > maxLat) {
-      [minLat, maxLat] = [maxLat, minLat];
-      flipRowsInPlace(data, width, height);
-    } else if (resY > 0) {
-      // geotiff.js negates ModelPixelScale[1] by default, so resY > 0 implies ModelPixelScale[1] < 0 (south-up)
-      flipRowsInPlace(data, width, height);
-    }
-
-    const noDataVal = image.getGDALNoData();
+    const nd = image.getGDALNoData();
     return {
-      width,
-      height,
-      bbox: [minLng, minLat, maxLng, maxLat],
-      data,
-      noDataValue:
-        noDataVal !== null && noDataVal !== undefined && Number.isFinite(Number(noDataVal))
-          ? Number(noDataVal)
-          : undefined,
-      verticalDatum: 'EGM96',
-      sourceName,
+      width, height, bbox: [minLng, minLat, maxLng, maxLat], data,
+      noDataValue: nd !== null && nd !== undefined && Number.isFinite(Number(nd)) ? Number(nd) : undefined,
+      verticalDatum: 'EGM96', sourceName,
     };
   } catch (err) {
-    if (err instanceof GeoTiffLimitError) {
-      throw err;
-    }
+    if (err instanceof GeoTiffLimitError) throw err;
     return parseRawGeoTiffFallback(arrayBuffer, sourceName);
   }
 }
 
-/**
- * Clean-room pure-JS Baseline TIFF/GeoTIFF parser fallback for uncompressed
- * single-band Float32, Int16, or UInt16 elevation rasters.
- */
-export function parseRawGeoTiffFallback(
-  buffer: ArrayBuffer,
-  sourceName = 'dem.tif',
-): ElevationGrid {
+export function parseRawGeoTiffFallback(buffer: ArrayBuffer, sourceName = 'dem.tif'): ElevationGrid {
   const byteLength = buffer.byteLength;
-  const ensureBounds = (offset: number, length: number, context: string): void => {
-    if (
-      !Number.isInteger(offset) ||
-      !Number.isInteger(length) ||
-      offset < 0 ||
-      length < 0 ||
-      offset + length > byteLength
-    ) {
-      throw new Error(
-        `Invalid GeoTIFF: out-of-bounds ${context} (offset=${offset}, length=${length}, buffer=${byteLength})`,
-      );
+  const ensureBounds = (offset: number, length: number, ctx: string): void => {
+    if (!Number.isInteger(offset) || !Number.isInteger(length) || offset < 0 || length < 0 || offset + length > byteLength) {
+      throw new Error(`Invalid GeoTIFF: out-of-bounds ${ctx} (offset=${offset}, length=${length}, buffer=${byteLength})`);
     }
   };
 
   ensureBounds(0, 8, 'TIFF header');
   const view = new DataView(buffer);
-
   const byteOrder = view.getUint16(0, false);
-  const littleEndian = byteOrder === 0x4949; // 'II'
-  if (!littleEndian && byteOrder !== 0x4d4d) {
-    throw new Error('Invalid TIFF byte order marker');
-  }
-  const magic = view.getUint16(2, littleEndian);
-  if (magic !== 42) {
-    throw new Error(`Unsupported TIFF magic number: ${magic}`);
-  }
+  const le = byteOrder === 0x4949;
+  if (!le && byteOrder !== 0x4d4d) throw new Error('Invalid TIFF byte order marker');
+  const magic = view.getUint16(2, le);
+  if (magic !== 42) throw new Error(`Unsupported TIFF magic number: ${magic}`);
 
-  const ifdOffset = view.getUint32(4, littleEndian);
-  ensureBounds(ifdOffset, 2, 'IFD entry count');
-  const entryCount = view.getUint16(ifdOffset, littleEndian);
-  if (entryCount > 2048) {
-    throw new Error(`Invalid GeoTIFF: excessive IFD entry count (${entryCount})`);
-  }
-  ensureBounds(ifdOffset + 2, entryCount * 12, 'IFD entries');
+  const ifdOff = view.getUint32(4, le);
+  ensureBounds(ifdOff, 2, 'IFD entry count');
+  const entryCount = view.getUint16(ifdOff, le);
+  if (entryCount > 2048) throw new Error(`Invalid GeoTIFF: excessive IFD entry count (${entryCount})`);
+  ensureBounds(ifdOff + 2, entryCount * 12, 'IFD entries');
 
-  let width = 0;
-  let height = 0;
-  let bitsPerSample = 32;
-  let compression = 1;
-  let sampleFormat = 3; // 1=uint, 2=int, 3=float
-  let stripOffsets: number[] = [];
-  let stripByteCounts: number[] = [];
-  let pixelScale: number[] = [];
-  let tiepoints: number[] = [];
-  let noDataValue: number | undefined;
-
-  const readNumericArray = (
-    type: number,
-    count: number,
-    valueOffsetField: number,
-    tagName: string,
-  ): number[] => {
-    const typeSizes: Record<number, number> = {
-      1: 1,
-      2: 1,
-      3: 2,
-      4: 4,
-      5: 8,
-      6: 1,
-      8: 2,
-      9: 4,
-      11: 4,
-      12: 8,
-    };
-    const size = typeSizes[type];
-    if (!size) {
-      throw new Error(`Invalid GeoTIFF: unsupported TIFF tag type ${type} for ${tagName}`);
-    }
-    if (count > 1_000_000) {
-      throw new Error(`Invalid GeoTIFF: excessive tag value count (${count}) for ${tagName}`);
-    }
-    const totalBytes = size * count;
-    const dataOffset =
-      totalBytes <= 4
-        ? valueOffsetField
-        : view.getUint32(valueOffsetField, littleEndian);
-    ensureBounds(dataOffset, totalBytes, `tag ${tagName}`);
-
-    const out: number[] = [];
+  const readTag = (type: number, count: number, valOff: number, name: string): number[] => {
+    const size = TIFF_TYPE_SIZES[type];
+    if (!size) throw new Error(`Invalid GeoTIFF: unsupported TIFF tag type ${type} for ${name}`);
+    if (count > 1_000_000) throw new Error(`Invalid GeoTIFF: excessive tag value count (${count}) for ${name}`);
+    const total = size * count;
+    const dataOff = total <= 4 ? valOff : view.getUint32(valOff, le);
+    ensureBounds(dataOff, total, `tag ${name}`);
+    const out = new Array<number>(count);
     for (let i = 0; i < count; i++) {
-      const off = dataOffset + i * size;
-      switch (type) {
-        case 3:
-          out.push(view.getUint16(off, littleEndian));
-          break;
-        case 4:
-          out.push(view.getUint32(off, littleEndian));
-          break;
-        case 8:
-          out.push(view.getInt16(off, littleEndian));
-          break;
-        case 9:
-          out.push(view.getInt32(off, littleEndian));
-          break;
-        case 11:
-          out.push(view.getFloat32(off, littleEndian));
-          break;
-        case 12:
-          out.push(view.getFloat64(off, littleEndian));
-          break;
-        default:
-          out.push(view.getUint8(off));
-          break;
-      }
+      const o = dataOff + i * size;
+      out[i] = type === 3 ? view.getUint16(o, le) : type === 4 ? view.getUint32(o, le)
+        : type === 8 ? view.getInt16(o, le) : type === 9 ? view.getInt32(o, le)
+        : type === 11 ? view.getFloat32(o, le) : type === 12 ? view.getFloat64(o, le)
+        : view.getUint8(o);
     }
     return out;
   };
 
-  for (let i = 0; i < entryCount; i++) {
-    const entryOffset = ifdOffset + 2 + i * 12;
-    const tag = view.getUint16(entryOffset, littleEndian);
-    const type = view.getUint16(entryOffset + 2, littleEndian);
-    const count = view.getUint32(entryOffset + 4, littleEndian);
-    const valueOffsetField = entryOffset + 8;
+  let width = 0, height = 0, bps = 32, compression = 1, fmt = 3;
+  let stripOffsets: number[] = [], stripCounts: number[] = [], pixelScale: number[] = [], tiepoints: number[] = [];
+  let noDataValue: number | undefined;
 
-    switch (tag) {
-      case 256:
-        width = readNumericArray(type, count, valueOffsetField, 'ImageWidth')[0];
-        break;
-      case 257:
-        height = readNumericArray(type, count, valueOffsetField, 'ImageLength')[0];
-        break;
-      case 258:
-        bitsPerSample = readNumericArray(type, count, valueOffsetField, 'BitsPerSample')[0];
-        break;
-      case 259:
-        compression = readNumericArray(type, count, valueOffsetField, 'Compression')[0];
-        break;
-      case 273:
-        stripOffsets = readNumericArray(type, count, valueOffsetField, 'StripOffsets');
-        break;
-      case 279:
-        stripByteCounts = readNumericArray(type, count, valueOffsetField, 'StripByteCounts');
-        break;
-      case 339:
-        sampleFormat = readNumericArray(type, count, valueOffsetField, 'SampleFormat')[0];
-        break;
-      case 33550: // ModelPixelScaleTag
-        pixelScale = readNumericArray(type, count, valueOffsetField, 'ModelPixelScale');
-        break;
-      case 33922: // ModelTiepointTag
-        tiepoints = readNumericArray(type, count, valueOffsetField, 'ModelTiepoint');
-        break;
-      case 42113: {
-        // GDAL_NODATA ASCII string
-        const bytes = readNumericArray(1, count, valueOffsetField, 'GDAL_NODATA');
-        const text = String.fromCharCode(...bytes).replace(/\0+$/, '').trim();
-        const parsed = Number(text);
-        if (Number.isFinite(parsed)) noDataValue = parsed;
-        break;
-      }
+  for (let i = 0; i < entryCount; i++) {
+    const off = ifdOff + 2 + i * 12;
+    const tag = view.getUint16(off, le), type = view.getUint16(off + 2, le), count = view.getUint32(off + 4, le);
+    const valOff = off + 8;
+    if (tag === 256) width = readTag(type, count, valOff, 'ImageWidth')[0];
+    else if (tag === 257) height = readTag(type, count, valOff, 'ImageLength')[0];
+    else if (tag === 258) bps = readTag(type, count, valOff, 'BitsPerSample')[0];
+    else if (tag === 259) compression = readTag(type, count, valOff, 'Compression')[0];
+    else if (tag === 273) stripOffsets = readTag(type, count, valOff, 'StripOffsets');
+    else if (tag === 279) stripCounts = readTag(type, count, valOff, 'StripByteCounts');
+    else if (tag === 339) fmt = readTag(type, count, valOff, 'SampleFormat')[0];
+    else if (tag === 33550) pixelScale = readTag(type, count, valOff, 'ModelPixelScale');
+    else if (tag === 33922) tiepoints = readTag(type, count, valOff, 'ModelTiepoint');
+    else if (tag === 42113) {
+      const parsed = Number(String.fromCharCode(...readTag(1, count, valOff, 'GDAL_NODATA')).replace(/\0+$/, '').trim());
+      if (Number.isFinite(parsed)) noDataValue = parsed;
     }
   }
 
-  if (width <= 0 || height <= 0) {
-    throw new Error('Invalid GeoTIFF: missing width/height tags');
-  }
-  const pixelCount = width * height;
-  if (!Number.isSafeInteger(pixelCount) || pixelCount > MAX_GEOTIFF_PIXELS) {
-    throw new GeoTiffLimitError(
-      `GeoTIFF raster dimensions (${width}x${height} = ${pixelCount} pixels) exceed limit of ${MAX_GEOTIFF_PIXELS} pixels`,
-    );
-  }
-  if (compression !== 1) {
-    throw new Error(`Unsupported raw TIFF compression code: ${compression}`);
-  }
-  if (bitsPerSample !== 16 && bitsPerSample !== 32) {
-    throw new Error(`Unsupported GeoTIFF BitsPerSample: ${bitsPerSample}`);
-  }
-  if (pixelScale.length < 2 || tiepoints.length < 6) {
-    throw new Error('Invalid GeoTIFF: missing ModelPixelScale/ModelTiepoint tags');
-  }
+  if (width <= 0 || height <= 0) throw new Error('Invalid GeoTIFF: missing width/height tags');
+  const pixelCount = assertRasterDimensions(width, height);
+  if (compression !== 1) throw new Error(`Unsupported raw TIFF compression code: ${compression}`);
+  if (bps !== 16 && bps !== 32) throw new Error(`Unsupported GeoTIFF BitsPerSample: ${bps}`);
+  if (pixelScale.length < 2 || tiepoints.length < 6) throw new Error('Invalid GeoTIFF: missing ModelPixelScale/ModelTiepoint tags');
 
-  const scaleX = pixelScale[0];
-  const scaleY = pixelScale[1];
+  const [scaleX, scaleY] = pixelScale;
   if (!Number.isFinite(scaleX) || !Number.isFinite(scaleY) || scaleX === 0 || scaleY === 0) {
     throw new Error('Invalid GeoTIFF: zero or non-finite ModelPixelScale');
   }
-
-  const bytesPerPixel = bitsPerSample / 8;
-  // Uncompressed TIFF cannot legitimately declare more pixel bytes than exist in the buffer
-  if (pixelCount * bytesPerPixel > byteLength) {
-    throw new Error(
-      `Invalid GeoTIFF: declared raster size (${pixelCount * bytesPerPixel} bytes) exceeds buffer size (${byteLength} bytes)`,
-    );
+  const bpp = bps / 8;
+  if (pixelCount * bpp > byteLength) {
+    throw new Error(`Invalid GeoTIFF: declared raster size (${pixelCount * bpp} bytes) exceeds buffer size (${byteLength} bytes)`);
   }
-  if (stripOffsets.length === 0) {
-    throw new Error('Invalid GeoTIFF: missing StripOffsets');
-  }
+  if (stripOffsets.length === 0) throw new Error('Invalid GeoTIFF: missing StripOffsets');
 
-  const rawLngA = tiepoints[3] - tiepoints[0] * scaleX;
-  const rawLngB = rawLngA + width * scaleX;
-  const rawLatA = tiepoints[4] + tiepoints[1] * scaleY;
-  const rawLatB = rawLatA - height * scaleY;
-
-  const minLng = Math.min(rawLngA, rawLngB);
-  const maxLng = Math.max(rawLngA, rawLngB);
-  const minLat = Math.min(rawLatA, rawLatB);
-  const maxLat = Math.max(rawLatA, rawLatB);
+  const readPx: (o: number) => number =
+    bps === 32 && fmt === 3 ? (o) => view.getFloat32(o, le)
+    : bps === 16 && fmt === 2 ? (o) => view.getInt16(o, le)
+    : bps === 16 ? (o) => view.getUint16(o, le)
+    : bps === 32 && fmt === 2 ? (o) => view.getInt32(o, le)
+    : (() => { throw new Error(`Unsupported GeoTIFF pixel format: ${bps}-bit format=${fmt}`); })();
 
   const data = new Float32Array(pixelCount);
-  let pixelCursor = 0;
-
-  for (let s = 0; s < stripOffsets.length; s++) {
-    const start = stripOffsets[s];
-    const remainingPixels = pixelCount - pixelCursor;
-    if (remainingPixels <= 0) break;
-    const rawStripBytes = stripByteCounts[s] ?? remainingPixels * bytesPerPixel;
-    const pixelsInStrip = Math.min(
-      Math.floor(rawStripBytes / bytesPerPixel),
-      remainingPixels,
-    );
-    ensureBounds(start, pixelsInStrip * bytesPerPixel, `strip #${s}`);
-
-    for (let p = 0; p < pixelsInStrip; p++) {
-      const off = start + p * bytesPerPixel;
-      let val: number;
-      if (bitsPerSample === 32 && sampleFormat === 3) {
-        val = view.getFloat32(off, littleEndian);
-      } else if (bitsPerSample === 16 && sampleFormat === 2) {
-        val = view.getInt16(off, littleEndian);
-      } else if (bitsPerSample === 16) {
-        val = view.getUint16(off, littleEndian);
-      } else if (bitsPerSample === 32 && sampleFormat === 2) {
-        val = view.getInt32(off, littleEndian);
-      } else {
-        throw new Error(
-          `Unsupported GeoTIFF pixel format: ${bitsPerSample}-bit format=${sampleFormat}`,
-        );
-      }
-      data[pixelCursor++] = val;
-    }
+  let cursor = 0;
+  for (let s = 0; s < stripOffsets.length && cursor < pixelCount; s++) {
+    const start = stripOffsets[s], remaining = pixelCount - cursor;
+    const count = Math.min(Math.floor((stripCounts[s] ?? remaining * bpp) / bpp), remaining);
+    ensureBounds(start, count * bpp, `strip #${s}`);
+    for (let p = 0; p < count; p++) data[cursor++] = readPx(start + p * bpp);
   }
+  if (scaleY < 0) flipGridInPlace(data, width, height, true);
+  if (scaleX < 0) flipGridInPlace(data, width, height, false);
 
-  // Normalize raster orientation so row 0 = maxLat (north) and col 0 = minLng (west)
-  if (scaleY < 0) {
-    flipRowsInPlace(data, width, height);
-  }
-  if (scaleX < 0) {
-    flipColsInPlace(data, width, height);
-  }
-
+  const lngA = tiepoints[3] - tiepoints[0] * scaleX, latA = tiepoints[4] + tiepoints[1] * scaleY;
   return {
-    width,
-    height,
-    bbox: [minLng, minLat, maxLng, maxLat],
-    data,
-    noDataValue,
-    verticalDatum: 'EGM96',
-    sourceName,
+    width, height,
+    bbox: [Math.min(lngA, lngA + width * scaleX), Math.min(latA, latA - height * scaleY), Math.max(lngA, lngA + width * scaleX), Math.max(latA, latA - height * scaleY)],
+    data, noDataValue, verticalDatum: 'EGM96', sourceName,
   };
 }
 
-/**
- * Encodes an ElevationGrid into a valid uncompressed Float32 GeoTIFF byte array,
- * preserving GDAL_NODATA (tag 42113) when `grid.noDataValue` is set.
- */
 export function encodeRawGeoTiffDem(grid: ElevationGrid): Uint8Array {
-  const { width, height, bbox, data } = grid;
-  const [minLng, minLat, maxLng, maxLat] = bbox;
-  const scaleX = (maxLng - minLng) / Math.max(1, width);
-  const scaleY = (maxLat - minLat) / Math.max(1, height);
+  const { width, height, bbox: [minLng, minLat, maxLng, maxLat], data } = grid;
+  const scaleX = (maxLng - minLng) / Math.max(1, width), scaleY = (maxLat - minLat) / Math.max(1, height);
+  const hasNd = grid.noDataValue !== undefined && Number.isFinite(grid.noDataValue);
+  const ndBytes = hasNd ? Array.from(`${grid.noDataValue}\0`, (c) => c.charCodeAt(0) & 0x7f) : [];
+  const ndExt = hasNd && ndBytes.length > 4 ? Math.ceil(ndBytes.length / 4) * 4 : 0;
 
-  const hasNoData =
-    grid.noDataValue !== undefined && Number.isFinite(grid.noDataValue);
-  const noDataBytes = hasNoData
-    ? Array.from(`${grid.noDataValue}\0`).map((ch) => ch.charCodeAt(0) & 0x7f)
-    : [];
-  // Pad external ASCII storage to 4-byte boundary for neat alignment
-  const noDataExternalBytes =
-    hasNoData && noDataBytes.length > 4
-      ? Math.ceil(noDataBytes.length / 4) * 4
-      : 0;
+  const numEntries = hasNd ? 13 : 12;
+  const scaleOff = 8 + 2 + numEntries * 12 + 4, tieOff = scaleOff + 24, ndOff = tieOff + 48, pxOff = ndOff + ndExt;
+  const pxBytes = width * height * 4;
+  const buf = new ArrayBuffer(pxOff + pxBytes);
+  const view = new DataView(buf), u8 = new Uint8Array(buf);
+  view.setUint16(0, 0x4949, false); view.setUint16(2, 42, true); view.setUint32(4, 8, true); view.setUint16(8, numEntries, true);
 
-  const numEntries = hasNoData ? 13 : 12;
-  const headerSize = 8;
-  const ifdOffset = headerSize;
-  const ifdSize = 2 + numEntries * 12 + 4;
-  const pixelScaleOffset = ifdOffset + ifdSize; // 3 * 8 = 24 bytes
-  const tiepointOffset = pixelScaleOffset + 24; // 6 * 8 = 48 bytes
-  const noDataOffset = tiepointOffset + 48;
-  const pixelDataOffset = noDataOffset + noDataExternalBytes;
-  const pixelByteCount = width * height * 4;
-  const totalBytes = pixelDataOffset + pixelByteCount;
-
-  const buf = new ArrayBuffer(totalBytes);
-  const view = new DataView(buf);
-  const u8 = new Uint8Array(buf);
-
-  // Little-endian TIFF header ('II', 42, ifdOffset)
-  view.setUint16(0, 0x4949, false);
-  view.setUint16(2, 42, true);
-  view.setUint32(4, ifdOffset, true);
-
-  let cursor = ifdOffset;
-  view.setUint16(cursor, numEntries, true);
-  cursor += 2;
-
-  const writeEntry = (tag: number, type: number, count: number, valueOrOffset: number) => {
-    view.setUint16(cursor, tag, true);
-    view.setUint16(cursor + 2, type, true);
-    view.setUint32(cursor + 4, count, true);
-    if (type === 3 && count === 1) {
-      view.setUint16(cursor + 8, valueOrOffset, true);
-      view.setUint16(cursor + 10, 0, true);
-    } else {
-      view.setUint32(cursor + 8, valueOrOffset, true);
-    }
-    cursor += 12;
-  };
-
-  // Tags MUST be sorted in ascending tag order per TIFF 6.0 spec
-  writeEntry(256, 4, 1, width); // ImageWidth
-  writeEntry(257, 4, 1, height); // ImageLength
-  writeEntry(258, 3, 1, 32); // BitsPerSample
-  writeEntry(259, 3, 1, 1); // Compression = None
-  writeEntry(262, 3, 1, 1); // PhotometricInterpretation = BlackIsZero
-  writeEntry(273, 4, 1, pixelDataOffset); // StripOffsets
-  writeEntry(277, 3, 1, 1); // SamplesPerPixel
-  writeEntry(278, 4, 1, height); // RowsPerStrip
-  writeEntry(279, 4, 1, pixelByteCount); // StripByteCounts
-  writeEntry(339, 3, 1, 3); // SampleFormat = IEEE Float
-  writeEntry(33550, 12, 3, pixelScaleOffset); // ModelPixelScaleTag
-  writeEntry(33922, 12, 6, tiepointOffset); // ModelTiepointTag
-
-  if (hasNoData) {
-    view.setUint16(cursor, 42113, true); // GDAL_NODATA
-    view.setUint16(cursor + 2, 2, true); // ASCII
-    view.setUint32(cursor + 4, noDataBytes.length, true);
-    if (noDataBytes.length <= 4) {
-      for (let i = 0; i < 4; i++) {
-        u8[cursor + 8 + i] = noDataBytes[i] ?? 0;
-      }
-    } else {
-      view.setUint32(cursor + 8, noDataOffset, true);
-      for (let i = 0; i < noDataBytes.length; i++) {
-        u8[noDataOffset + i] = noDataBytes[i];
-      }
-    }
+  let cursor = 10;
+  const tags: ReadonlyArray<readonly [number, number, number, number]> = [
+    [256, 4, 1, width], [257, 4, 1, height], [258, 3, 1, 32], [259, 3, 1, 1],
+    [262, 3, 1, 1], [273, 4, 1, pxOff], [277, 3, 1, 1], [278, 4, 1, height],
+    [279, 4, 1, pxBytes], [339, 3, 1, 3], [33550, 12, 3, scaleOff], [33922, 12, 6, tieOff],
+  ];
+  for (const [tag, type, count, val] of tags) {
+    view.setUint16(cursor, tag, true); view.setUint16(cursor + 2, type, true); view.setUint32(cursor + 4, count, true);
+    if (type === 3 && count === 1) { view.setUint16(cursor + 8, val, true); view.setUint16(cursor + 10, 0, true); }
+    else view.setUint32(cursor + 8, val, true);
     cursor += 12;
   }
-
-  // Next IFD offset = 0
+  if (hasNd) {
+    view.setUint16(cursor, 42113, true); view.setUint16(cursor + 2, 2, true); view.setUint32(cursor + 4, ndBytes.length, true);
+    if (ndBytes.length <= 4) for (let i = 0; i < 4; i++) u8[cursor + 8 + i] = ndBytes[i] ?? 0;
+    else { view.setUint32(cursor + 8, ndOff, true); for (let i = 0; i < ndBytes.length; i++) u8[ndOff + i] = ndBytes[i]; }
+    cursor += 12;
+  }
   view.setUint32(cursor, 0, true);
-
-  // ModelPixelScale: [scaleX, scaleY, 0]
-  view.setFloat64(pixelScaleOffset, scaleX, true);
-  view.setFloat64(pixelScaleOffset + 8, scaleY, true);
-  view.setFloat64(pixelScaleOffset + 16, 0, true);
-
-  // ModelTiepoint: [0, 0, 0, minLng, maxLat, 0]
-  view.setFloat64(tiepointOffset, 0, true);
-  view.setFloat64(tiepointOffset + 8, 0, true);
-  view.setFloat64(tiepointOffset + 16, 0, true);
-  view.setFloat64(tiepointOffset + 24, minLng, true);
-  view.setFloat64(tiepointOffset + 32, maxLat, true);
-  view.setFloat64(tiepointOffset + 40, 0, true);
-
-  // Raster pixels
-  for (let i = 0; i < width * height; i++) {
-    view.setFloat32(pixelDataOffset + i * 4, data[i], true);
-  }
-
+  const doubles = [scaleX, scaleY, 0, 0, 0, 0, minLng, maxLat, 0];
+  for (let i = 0; i < doubles.length; i++) view.setFloat64(scaleOff + i * 8, doubles[i], true);
+  for (let i = 0; i < width * height; i++) view.setFloat32(pxOff + i * 4, data[i], true);
   return u8;
 }
 
-/**
- * Samples terrain elevation in meters using bilinear interpolation.
- * Returns `undefined` when outside the DEM bounding box or at a NoData cell.
- */
-export function sampleElevation(
-  grid: ElevationGrid | undefined,
-  lng: number,
-  lat: number,
-): number | undefined {
+export function sampleElevation(grid: ElevationGrid | undefined, lng: number, lat: number): number | undefined {
+  if (!grid || grid.width <= 0 || grid.height <= 0 || !Number.isFinite(lng) || !Number.isFinite(lat)) return undefined;
+  const [minLng, minLat, maxLng, maxLat] = grid.bbox;
   if (
-    !grid ||
-    grid.width <= 0 ||
-    grid.height <= 0 ||
-    !Number.isFinite(lng) ||
-    !Number.isFinite(lat)
-  ) {
-    return undefined;
-  }
-  const bbox = grid.bbox;
-  const minLng = bbox[0];
-  const minLat = bbox[1];
-  const maxLng = bbox[2];
-  const maxLat = bbox[3];
-  if (
-    !Number.isFinite(minLng) ||
-    !Number.isFinite(minLat) ||
-    !Number.isFinite(maxLng) ||
-    !Number.isFinite(maxLat) ||
-    minLng > maxLng ||
-    minLat > maxLat
-  ) {
-    return undefined;
-  }
-  if (lng < minLng || lng > maxLng || lat < minLat || lat > maxLat) {
-    return undefined;
-  }
+    !Number.isFinite(minLng) || !Number.isFinite(minLat) || !Number.isFinite(maxLng) || !Number.isFinite(maxLat) ||
+    minLng > maxLng || minLat > maxLat || lng < minLng || lng > maxLng || lat < minLat || lat > maxLat
+  ) return undefined;
 
-  const lngSpan = maxLng - minLng;
-  const latSpan = maxLat - minLat;
-  const u =
-    lngSpan === 0 || grid.width === 1
-      ? 0
-      : ((lng - minLng) / lngSpan) * (grid.width - 1);
-  const v =
-    latSpan === 0 || grid.height === 1
-      ? 0
-      : ((maxLat - lat) / latSpan) * (grid.height - 1);
+  const u = maxLng === minLng || grid.width === 1 ? 0 : ((lng - minLng) / (maxLng - minLng)) * (grid.width - 1);
+  const v = maxLat === minLat || grid.height === 1 ? 0 : ((maxLat - lat) / (maxLat - minLat)) * (grid.height - 1);
+  const x0 = Math.max(0, Math.min(grid.width - 1, Math.floor(u))), x1 = Math.min(grid.width - 1, x0 + 1);
+  const y0 = Math.max(0, Math.min(grid.height - 1, Math.floor(v))), y1 = Math.min(grid.height - 1, y0 + 1);
+  const fx = u - x0, fy = v - y0, w = grid.width;
 
-  const x0 = Math.max(0, Math.min(grid.width - 1, Math.floor(u)));
-  const x1 = Math.min(grid.width - 1, x0 + 1);
-  const y0 = Math.max(0, Math.min(grid.height - 1, Math.floor(v)));
-  const y1 = Math.min(grid.height - 1, y0 + 1);
+  const v00 = grid.data[y0 * w + x0], v10 = grid.data[y0 * w + x1];
+  const v01 = grid.data[y1 * w + x0], v11 = grid.data[y1 * w + x1];
+  const nd = grid.noDataValue;
+  const ok = (val: number) => Number.isFinite(val) && (nd === undefined || Math.abs(val - nd) > 1e-4);
+  const ok00 = ok(v00), ok10 = ok(v10), ok01 = ok(v01), ok11 = ok(v11);
+  if (ok00 && ok10 && ok01 && ok11) return (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
 
-  const fx = u - x0;
-  const fy = v - y0;
-
-  const width = grid.width;
-  const v00 = grid.data[y0 * width + x0];
-  const v10 = grid.data[y0 * width + x1];
-  const v01 = grid.data[y1 * width + x0];
-  const v11 = grid.data[y1 * width + x1];
-
-  const noData = grid.noDataValue;
-  const hasNoData = noData !== undefined;
-  const ok00 =
-    Number.isFinite(v00) && (!hasNoData || Math.abs(v00 - noData) > 1e-4);
-  const ok10 =
-    Number.isFinite(v10) && (!hasNoData || Math.abs(v10 - noData) > 1e-4);
-  const ok01 =
-    Number.isFinite(v01) && (!hasNoData || Math.abs(v01 - noData) > 1e-4);
-  const ok11 =
-    Number.isFinite(v11) && (!hasNoData || Math.abs(v11 - noData) > 1e-4);
-
-  if (ok00 && ok10 && ok01 && ok11) {
-    const top = v00 * (1 - fx) + v10 * fx;
-    const bot = v01 * (1 - fx) + v11 * fx;
-    return top * (1 - fy) + bot * fy;
-  }
-
-  let wSum = 0;
-  let vSum = 0;
-  let firstVal: number | undefined;
-  if (ok00) {
-    const w = (1 - fx) * (1 - fy);
-    wSum += w;
-    vSum += v00 * w;
-    firstVal = v00;
-  }
-  if (ok10) {
-    const w = fx * (1 - fy);
-    wSum += w;
-    vSum += v10 * w;
-    if (firstVal === undefined) firstVal = v10;
-  }
-  if (ok01) {
-    const w = (1 - fx) * fy;
-    wSum += w;
-    vSum += v01 * w;
-    if (firstVal === undefined) firstVal = v01;
-  }
-  if (ok11) {
-    const w = fx * fy;
-    wSum += w;
-    vSum += v11 * w;
-    if (firstVal === undefined) firstVal = v11;
-  }
-  if (firstVal === undefined) return undefined;
-  return wSum <= 0 ? firstVal : vSum / wSum;
+  let wSum = 0, vSum = 0, first: number | undefined;
+  if (ok00) { const wt = (1 - fx) * (1 - fy); wSum += wt; vSum += v00 * wt; first = v00; }
+  if (ok10) { const wt = fx * (1 - fy); wSum += wt; vSum += v10 * wt; if (first === undefined) first = v10; }
+  if (ok01) { const wt = (1 - fx) * fy; wSum += wt; vSum += v01 * wt; if (first === undefined) first = v01; }
+  if (ok11) { const wt = fx * fy; wSum += wt; vSum += v11 * wt; if (first === undefined) first = v11; }
+  return first === undefined ? undefined : wSum <= 0 ? first : vSum / wSum;
 }
 
-/**
- * Samples terrain elevation converted to EGM96 orthometric meters.
- */
-export function sampleElevationEgm96(
-  grid: ElevationGrid | undefined,
-  lng: number,
-  lat: number,
-): number | undefined {
+export function sampleElevationEgm96(grid: ElevationGrid | undefined, lng: number, lat: number): number | undefined {
   const raw = sampleElevation(grid, lng, lat);
-  if (raw === undefined) return undefined;
-  if (grid?.verticalDatum === 'WGS84') {
-    return raw - getEgm96UndulationM(lat, lng);
-  }
-  return raw;
+  return raw === undefined ? undefined : grid?.verticalDatum === 'WGS84' ? raw - getEgm96UndulationM(lat, lng) : raw;
 }
 
-/**
- * Generates a synthetic hill/ridge ElevationGrid around a geographic center
- * for offline demos and automated terrain-following verification.
- */
+export function resolveTakeoffEgm96(takeoff: GeoPoint3D, elevationGrid?: ElevationGrid): number {
+  if (Number.isFinite(takeoff.alt) && takeoff.alt !== 0) return takeoff.alt;
+  return elevationGrid && isValidWgs84Coord(takeoff.lng, takeoff.lat)
+    ? (sampleElevationEgm96(elevationGrid, takeoff.lng, takeoff.lat) ?? 0)
+    : 0;
+}
+
 export function createSyntheticDemGrid(
   center: GeoPoint2D,
-  options?: {
-    spanDeg?: number;
-    resolution?: number;
-    baseElevationM?: number;
-    hillHeightM?: number;
-    sourceName?: string;
-  },
+  options?: { spanDeg?: number; resolution?: number; baseElevationM?: number; hillHeightM?: number; sourceName?: string },
 ): ElevationGrid {
-  const span = options?.spanDeg ?? 0.02;
-  const size = options?.resolution ?? 64;
-  const base = options?.baseElevationM ?? 20;
-  const hill = options?.hillHeightM ?? 45;
-
-  const minLng = center.lng - span / 2;
-  const maxLng = center.lng + span / 2;
-  const minLat = center.lat - span / 2;
-  const maxLat = center.lat + span / 2;
-  const data = new Float32Array(size * size);
-
+  const span = options?.spanDeg ?? 0.02, size = options?.resolution ?? 64;
+  const base = options?.baseElevationM ?? 20, hill = options?.hillHeightM ?? 45;
+  const data = new Float32Array(size * size), denom = Math.max(1, size - 1);
   for (let row = 0; row < size; row++) {
-    const ny = row / Math.max(1, size - 1) - 0.5;
+    const ny = row / denom - 0.5;
     for (let col = 0; col < size; col++) {
-      const nx = col / Math.max(1, size - 1) - 0.5;
-      const gaussianHill =
-        hill * Math.exp(-((nx - 0.1) ** 2 + (ny + 0.05) ** 2) * 18);
-      const ridge =
+      const nx = col / denom - 0.5;
+      data[row * size + col] =
+        base + hill * Math.exp(-((nx - 0.1) ** 2 + (ny + 0.05) ** 2) * 18) +
         hill * 0.35 * Math.sin(nx * Math.PI * 2) * Math.cos(ny * Math.PI);
-      data[row * size + col] = base + gaussianHill + ridge;
     }
   }
-
   return {
-    width: size,
-    height: size,
-    bbox: [minLng, minLat, maxLng, maxLat],
-    data,
-    verticalDatum: 'EGM96',
-    sourceName: options?.sourceName ?? 'synthetic-dem.tif',
+    width: size, height: size,
+    bbox: [center.lng - span / 2, center.lat - span / 2, center.lng + span / 2, center.lat + span / 2],
+    data, verticalDatum: 'EGM96', sourceName: options?.sourceName ?? 'synthetic-dem.tif',
   };
 }
 
-export interface TerrainFollowResult {
-  waypoints: Waypoint[];
-  /** Maps each original input waypoint index -> its new index after terrain densification */
-  origToNewIndex: number[];
-}
+export interface TerrainFollowResult { waypoints: Waypoint[]; origToNewIndex: number[] }
+
+const cloneWaypoint = (wp: Waypoint): Waypoint => ({
+  ...wp, actions: wp.actions.length === 0 ? [] : wp.actions.map((a) => ({ ...a })),
+});
 
 function enrichWaypointAltitudesInPlace(
-  waypoints: Waypoint[],
-  config: MissionGlobalConfig,
-  takeoffEgm96: number,
-  elevationGrid?: ElevationGrid,
+  waypoints: Waypoint[], config: MissionGlobalConfig, takeoffEgm96: number, elevationGrid?: ElevationGrid,
 ): void {
-  const heightMode = config.heightMode;
+  const hm = config.heightMode;
   for (let idx = 0; idx < waypoints.length; idx++) {
     const wp = waypoints[idx];
-    const groundEgm96 =
-      sampleElevationEgm96(elevationGrid, wp.lng, wp.lat) ??
-      (Number.isFinite(wp.groundAlt) ? wp.groundAlt : undefined);
+    const groundEgm96 = sampleElevationEgm96(elevationGrid, wp.lng, wp.lat) ?? (Number.isFinite(wp.groundAlt) ? wp.groundAlt : undefined);
     const geoidN = getEgm96UndulationM(wp.lat, wp.lng);
-    const egm96AltM = resolveEgm96AltScalar(
-      wp.alt,
-      heightMode,
-      takeoffEgm96,
-      groundEgm96 ?? takeoffEgm96,
-      geoidN,
-    );
+    const egm96AltM = resolveEgm96AltScalar(wp.alt, hm, takeoffEgm96, groundEgm96 ?? takeoffEgm96, geoidN);
     const wgs84AltM = egm96AltM + geoidN;
     wp.index = idx;
     wp.groundAlt = groundEgm96;
-    wp.egm96Alt = Number.isFinite(egm96AltM)
-      ? Math.round(egm96AltM * 1000) / 1000
-      : undefined;
-    wp.ellipsoidAlt = Number.isFinite(wgs84AltM)
-      ? Math.round(wgs84AltM * 1000) / 1000
-      : undefined;
+    wp.egm96Alt = Number.isFinite(egm96AltM) ? Math.round(egm96AltM * 1000) / 1000 : undefined;
+    wp.ellipsoidAlt = Number.isFinite(wgs84AltM) ? Math.round(wgs84AltM * 1000) / 1000 : undefined;
   }
 }
 
-function densifyTerrainWaypoints(
-  waypoints: Waypoint[],
-  spacingM: number,
-  takeoffEgm96: number,
-  elevationGrid: ElevationGrid,
-  cloneInputs: boolean,
-): { densified: Waypoint[]; origToNewIndex: number[] } {
-  const n = waypoints.length;
-  const densified: Waypoint[] = [];
-  const origToNewIndex: number[] = new Array(n);
-  const scratchPt: GeoPoint2D = { lng: 0, lat: 0 };
+function applyElevationCore(
+  waypoints: Waypoint[], config: MissionGlobalConfig, elevationGrid: ElevationGrid | undefined, cloneInputs: boolean,
+): { waypoints: Waypoint[]; origToNewIndex: number[] | null } {
+  if (waypoints.length === 0) return { waypoints: cloneInputs ? [] : waypoints, origToNewIndex: null };
+  const takeoffEgm96 = resolveTakeoffEgm96(config.takeoffPoint, elevationGrid);
+  const shouldDensify = Boolean(elevationGrid) && (config.heightMode === 'aboveGroundLevel' || config.heightMode === 'realTimeFollowSurface');
+  if (!shouldDensify || !elevationGrid) {
+    const out = cloneInputs ? waypoints.map(cloneWaypoint) : waypoints;
+    enrichWaypointAltitudesInPlace(out, config, takeoffEgm96, elevationGrid);
+    return { waypoints: out, origToNewIndex: null };
+  }
 
-  for (let i = 0; i < n; i++) {
+  const spacingM = Math.max(5, config.terrainFollowSpacingM ?? 25);
+  const densified: Waypoint[] = [];
+  const origToNewIndex = new Array<number>(waypoints.length);
+  const scratch: GeoPoint2D = { lng: 0, lat: 0 };
+
+  for (let i = 0; i < waypoints.length; i++) {
     const curr = waypoints[i];
     origToNewIndex[i] = densified.length;
-    if (cloneInputs) {
-      const srcActs = curr.actions;
-      densified.push({
-        ...curr,
-        actions:
-          srcActs.length === 0 ? [] : srcActs.map((a) => ({ ...a })),
-      });
-    } else {
-      densified.push(curr);
-    }
+    densified.push(cloneInputs ? cloneWaypoint(curr) : curr);
+    if (i === waypoints.length - 1) continue;
+    const next = waypoints[i + 1];
+    if ((curr.passIndex ?? 0) !== (next.passIndex ?? 0)) continue;
+    const segDist = haversineDistanceM(curr, next);
+    if (segDist <= spacingM * 1.25) continue;
 
-    if (i < n - 1) {
-      const next = waypoints[i + 1];
-      // Do not densify inter-pass transit legs across distinct sub-waylines/passes (C-13)
-      if ((curr.passIndex ?? 0) !== (next.passIndex ?? 0)) {
-        continue;
-      }
-      const segDist = haversineDistanceM(curr, next);
-      if (segDist > spacingM * 1.25) {
-        const steps = Math.min(200, Math.ceil(segDist / spacingM));
-        const brng = bearingDeg(curr, next);
-        const gCurr =
-          sampleElevationEgm96(elevationGrid, curr.lng, curr.lat) ?? takeoffEgm96;
-        const gNext =
-          sampleElevationEgm96(elevationGrid, next.lng, next.lat) ?? takeoffEgm96;
-
-        for (let s = 1; s < steps; s++) {
-          const t = s / steps;
-          destinationPointInto(curr.lng, curr.lat, segDist * t, brng, scratchPt);
-          const gSample = sampleElevationEgm96(
-            elevationGrid,
-            scratchPt.lng,
-            scratchPt.lat,
-          );
-          if (gSample === undefined) continue;
-          const linearGround = gCurr + (gNext - gCurr) * t;
-          if (Math.abs(gSample - linearGround) >= 0.5 || segDist > spacingM * 2) {
-            densified.push({
-              id: `${curr.id}_tf_${s}`,
-              index: densified.length,
-              lng: scratchPt.lng,
-              lat: scratchPt.lat,
-              alt: curr.alt + (next.alt - curr.alt) * t,
-              speedMs: curr.speedMs,
-              useGlobalSpeed: curr.useGlobalSpeed,
-              headingDeg: curr.headingDeg,
-              headingMode: curr.headingMode,
-              gimbalPitchDeg: curr.gimbalPitchDeg,
-              gimbalYawDeg: curr.gimbalYawDeg,
-              turnMode: curr.turnMode,
-              actions: [],
-              passIndex: curr.passIndex,
-              label: 'terrain-follow',
-            });
-          }
-        }
+    const steps = Math.min(200, Math.ceil(segDist / spacingM)), brng = bearingDeg(curr, next);
+    const gCurr = sampleElevationEgm96(elevationGrid, curr.lng, curr.lat) ?? takeoffEgm96;
+    const gNext = sampleElevationEgm96(elevationGrid, next.lng, next.lat) ?? takeoffEgm96;
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      destinationPointInto(curr.lng, curr.lat, segDist * t, brng, scratch);
+      const gSample = sampleElevationEgm96(elevationGrid, scratch.lng, scratch.lat);
+      if (gSample === undefined) continue;
+      if (Math.abs(gSample - (gCurr + (gNext - gCurr) * t)) >= 0.5 || segDist > spacingM * 2) {
+        densified.push({
+          id: `${curr.id}_tf_${s}`, index: densified.length, lng: scratch.lng, lat: scratch.lat,
+          alt: curr.alt + (next.alt - curr.alt) * t, speedMs: curr.speedMs, useGlobalSpeed: curr.useGlobalSpeed,
+          headingDeg: curr.headingDeg, headingMode: curr.headingMode, gimbalPitchDeg: curr.gimbalPitchDeg,
+          gimbalYawDeg: curr.gimbalYawDeg, turnMode: curr.turnMode, actions: [], passIndex: curr.passIndex, label: 'terrain-follow',
+        });
       }
     }
   }
-
-  return { densified, origToNewIndex };
-}
-
-/**
- * Internal fast path for `planMission` where `waypoints` was freshly constructed
- * by a geometric planner and is not shared with caller input.
- * Avoids redundant waypoint/action re-cloning and returns `origToNewIndex: null`
- * whenever waypoint indices are unchanged (skipping downstream segment/trigger `.map()`).
- */
-export function applyElevationForPlanner(
-  waypoints: Waypoint[],
-  config: MissionGlobalConfig,
-  elevationGrid?: ElevationGrid,
-): { waypoints: Waypoint[]; origToNewIndex: number[] | null } {
-  if (waypoints.length === 0) return { waypoints, origToNewIndex: null };
-
-  const takeoffGround = sampleElevationEgm96(
-    elevationGrid,
-    config.takeoffPoint.lng,
-    config.takeoffPoint.lat,
-  );
-  const takeoffEgm96 =
-    Number.isFinite(config.takeoffPoint.alt) && config.takeoffPoint.alt !== 0
-      ? config.takeoffPoint.alt
-      : (takeoffGround ?? 0);
-
-  const shouldDensify =
-    Boolean(elevationGrid) &&
-    (config.heightMode === 'aboveGroundLevel' ||
-      config.heightMode === 'realTimeFollowSurface');
-
-  if (!shouldDensify || !elevationGrid) {
-    enrichWaypointAltitudesInPlace(waypoints, config, takeoffEgm96, elevationGrid);
-    return { waypoints, origToNewIndex: null };
-  }
-
-  const spacingM = Math.max(5, config.terrainFollowSpacingM ?? 25);
-  const { densified, origToNewIndex } = densifyTerrainWaypoints(
-    waypoints,
-    spacingM,
-    takeoffEgm96,
-    elevationGrid,
-    false,
-  );
   enrichWaypointAltitudesInPlace(densified, config, takeoffEgm96, elevationGrid);
-  return {
-    waypoints: densified,
-    origToNewIndex: densified.length === waypoints.length ? null : origToNewIndex,
-  };
+  return { waypoints: densified, origToNewIndex: !cloneInputs && densified.length === waypoints.length ? null : origToNewIndex };
 }
 
-/**
- * Enriches waypoints with resolved ground, EGM96, and WGS84 ellipsoidal altitudes,
- * returning both the densified waypoints and an exact original->new index map so
- * segment spans and continuous actionTriggers remain 1:1 aligned.
- */
+export const applyElevationForPlanner = (
+  waypoints: Waypoint[], config: MissionGlobalConfig, elevationGrid?: ElevationGrid,
+): { waypoints: Waypoint[]; origToNewIndex: number[] | null } =>
+  applyElevationCore(waypoints, config, elevationGrid, false);
+
 export function applyElevationAndTerrainFollowWithMap(
-  waypoints: Waypoint[],
-  config: MissionGlobalConfig,
-  elevationGrid?: ElevationGrid,
+  waypoints: Waypoint[], config: MissionGlobalConfig, elevationGrid?: ElevationGrid,
 ): TerrainFollowResult {
-  if (waypoints.length === 0) return { waypoints: [], origToNewIndex: [] };
-
-  const takeoffGround = sampleElevationEgm96(
-    elevationGrid,
-    config.takeoffPoint.lng,
-    config.takeoffPoint.lat,
-  );
-  const takeoffEgm96 =
-    Number.isFinite(config.takeoffPoint.alt) && config.takeoffPoint.alt !== 0
-      ? config.takeoffPoint.alt
-      : (takeoffGround ?? 0);
-
-  const shouldDensify =
-    Boolean(elevationGrid) &&
-    (config.heightMode === 'aboveGroundLevel' ||
-      config.heightMode === 'realTimeFollowSurface');
-
-  if (!shouldDensify || !elevationGrid) {
-    const n = waypoints.length;
-    const cloned = new Array<Waypoint>(n);
-    const origToNewIndex = new Array<number>(n);
-    for (let i = 0; i < n; i++) {
-      const curr = waypoints[i];
-      const srcActs = curr.actions;
-      origToNewIndex[i] = i;
-      cloned[i] = {
-        ...curr,
-        actions: srcActs.length === 0 ? [] : srcActs.map((a) => ({ ...a })),
-      };
-    }
-    enrichWaypointAltitudesInPlace(cloned, config, takeoffEgm96, elevationGrid);
-    return { waypoints: cloned, origToNewIndex };
-  }
-
-  const spacingM = Math.max(5, config.terrainFollowSpacingM ?? 25);
-  const { densified, origToNewIndex } = densifyTerrainWaypoints(
-    waypoints,
-    spacingM,
-    takeoffEgm96,
-    elevationGrid,
-    true,
-  );
-  enrichWaypointAltitudesInPlace(densified, config, takeoffEgm96, elevationGrid);
-  return { waypoints: densified, origToNewIndex };
+  const { waypoints: out, origToNewIndex } = applyElevationCore(waypoints, config, elevationGrid, true);
+  return { waypoints: out, origToNewIndex: origToNewIndex ?? Array.from({ length: out.length }, (_, i) => i) };
 }
 
-/**
- * Enriches waypoints with resolved ground, EGM96, and WGS84 ellipsoidal altitudes.
- * When heightMode is `aboveGroundLevel` or `realTimeFollowSurface` and a DEM is provided,
- * automatically densifies long intra-pass segments so the trajectory follows terrain relief.
- */
-export function applyElevationAndTerrainFollow(
-  waypoints: Waypoint[],
-  config: MissionGlobalConfig,
-  elevationGrid?: ElevationGrid,
-): Waypoint[] {
-  return applyElevationAndTerrainFollowWithMap(waypoints, config, elevationGrid).waypoints;
-}
+export const applyElevationAndTerrainFollow = (
+  waypoints: Waypoint[], config: MissionGlobalConfig, elevationGrid?: ElevationGrid,
+): Waypoint[] => applyElevationAndTerrainFollowWithMap(waypoints, config, elevationGrid).waypoints;

@@ -1,6 +1,4 @@
-/**
- * @open-wayline/server — Public Library Exports
- */
+/** @open-wayline/server — Public Library Exports */
 
 export {
   SERVER_VERSION,
@@ -19,10 +17,5 @@ export {
   type StorageAdapter,
 } from './storage.js';
 
-export {
-  S3PresignedStorageAdapter,
-  type PresignedUrlOptions,
-  type S3StorageConfig,
-} from './s3-adapter.js';
-
+export { S3PresignedStorageAdapter, type PresignedUrlOptions, type S3StorageConfig } from './s3-adapter.js';
 export { HttpError } from './http-utils.js';

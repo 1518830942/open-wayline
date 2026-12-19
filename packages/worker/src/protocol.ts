@@ -1,30 +1,12 @@
 import type {
-  CameraFrustum,
-  CameraSpec,
-  CompileKmzOptions,
-  CompileKmzResult,
-  CompiledWayline,
-  ComputeFrustumOptions,
-  DjiComplianceOptions,
-  DjiComplianceReport,
-  ElevationGrid,
-  GeoPoint3D,
-  Mission,
-  NoFlyZone,
-  ParseKmzResult,
-  PlanMissionOptions,
-  SafetyReport,
+  CameraFrustum, CameraSpec, CompileKmzOptions, CompileKmzResult, CompiledWayline,
+  ComputeFrustumOptions, DjiComplianceOptions, DjiComplianceReport, ElevationGrid,
+  GeoPoint3D, Mission, NoFlyZone, ParseKmzResult, PlanMissionOptions, SafetyReport,
 } from '@open-wayline/core';
 
 export type WorkerMethod =
-  | 'setContext'
-  | 'plan'
-  | 'compileKmz'
-  | 'parseKmz'
-  | 'validate'
-  | 'validateDjiCompliance'
-  | 'computeFrustum'
-  | 'parseGeoTiff';
+  | 'setContext' | 'plan' | 'compileKmz' | 'parseKmz'
+  | 'validate' | 'validateDjiCompliance' | 'computeFrustum' | 'parseGeoTiff';
 
 export interface WorkerContextPayload {
   elevationGrid?: ElevationGrid | null;
@@ -32,38 +14,21 @@ export interface WorkerContextPayload {
   revision?: number;
 }
 
+type MissionPayload<O> = {
+  mission: Mission;
+  options?: O;
+  useCachedContext?: boolean;
+  contextUpdate?: WorkerContextPayload;
+};
+
 export interface WorkerRequestMap {
   setContext: WorkerContextPayload;
-  plan: {
-    mission: Mission;
-    options?: PlanMissionOptions;
-    useCachedContext?: boolean;
-    contextUpdate?: WorkerContextPayload;
-  };
-  compileKmz: {
-    mission: Mission;
-    options?: CompileKmzOptions;
-    useCachedContext?: boolean;
-    contextUpdate?: WorkerContextPayload;
-  };
+  plan: MissionPayload<PlanMissionOptions>;
+  compileKmz: MissionPayload<CompileKmzOptions>;
   parseKmz: { kmzBuffer: ArrayBuffer };
-  validate: {
-    mission: Mission;
-    options?: PlanMissionOptions;
-    useCachedContext?: boolean;
-    contextUpdate?: WorkerContextPayload;
-  };
-  validateDjiCompliance: {
-    kmzBuffer: ArrayBuffer;
-    options?: DjiComplianceOptions;
-  };
-  computeFrustum: {
-    origin: GeoPoint3D;
-    yawDeg: number;
-    pitchDeg: number;
-    camera: CameraSpec;
-    options?: ComputeFrustumOptions;
-  };
+  validate: MissionPayload<PlanMissionOptions>;
+  validateDjiCompliance: { kmzBuffer: ArrayBuffer; options?: DjiComplianceOptions };
+  computeFrustum: { origin: GeoPoint3D; yawDeg: number; pitchDeg: number; camera: CameraSpec; options?: ComputeFrustumOptions };
   parseGeoTiff: { buffer: ArrayBuffer; sourceName?: string };
 }
 
@@ -78,36 +43,17 @@ export interface WorkerResultMap {
   parseGeoTiff: ElevationGrid;
 }
 
-export type WorkerRequest<M extends WorkerMethod = WorkerMethod> = {
-  id: number;
-  method: M;
-  payload: WorkerRequestMap[M];
-};
-
+export type WorkerRequest<M extends WorkerMethod = WorkerMethod> = { id: number; method: M; payload: WorkerRequestMap[M] };
 export type WorkerResponse<M extends WorkerMethod = WorkerMethod> =
-  | {
-      id: number;
-      ok: true;
-      result: WorkerResultMap[M];
-    }
-  | {
-      id: number;
-      ok: false;
-      error: string;
-    };
+  | { id: number; ok: true; result: WorkerResultMap[M] }
+  | { id: number; ok: false; error: string };
 
 export class WorkerCancelledError extends Error {
-  readonly requestId: number;
-  readonly channel: string;
-
-  constructor(requestId: number, channel: string) {
+  constructor(readonly requestId: number, readonly channel: string) {
     super(`Worker request #${requestId} superseded on channel "${channel}"`);
     this.name = 'WorkerCancelledError';
-    this.requestId = requestId;
-    this.channel = channel;
   }
 }
 
-export function isWorkerCancelledError(err: unknown): err is WorkerCancelledError {
-  return err instanceof WorkerCancelledError;
-}
+export const isWorkerCancelledError = (err: unknown): err is WorkerCancelledError =>
+  err instanceof WorkerCancelledError;

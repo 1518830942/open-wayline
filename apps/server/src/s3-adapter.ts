@@ -1,45 +1,23 @@
 /**
- * Clean-room S3-Compatible Presigned URL Storage Adapter
- *
- * Uses pure Node.js `node:crypto` AWS Signature Version 4 (HMAC-SHA256) so teams
- * deploying against MinIO, RustFS, AWS S3, or Cloudflare R2 can plug in object
- * storage without pulling in heavyweight cloud SDK dependency trees.
- *
- * Object key layout:
- * - `${prefix}missions/${id}.json`
- * - `${prefix}missions/${id}.kmz` (optional binary artifact)
- * - `${prefix}nfz/${id}.json`
- * - `${prefix}models/${id}.json`
+ * Clean-room S3-Compatible Presigned URL Storage Adapter (pure `node:crypto` AWS SigV4).
+ * Object layout: `${prefix}{missions|nfz|models}/${id}.json` (+ `missions/${id}.kmz`).
  */
 
 import { createHash, createHmac } from 'node:crypto';
 import {
-  assertSafeResourceId,
-  type MissionRecord,
-  type ModelAssetRecord,
-  type ModelAssetType,
-  type NoFlyZoneRecord,
-  type StorageAdapter,
+  assertSafeResourceId, type MissionRecord, type ModelAssetRecord,
+  type ModelAssetType, type NoFlyZoneRecord, type StorageAdapter,
 } from './storage.js';
 
 export interface S3StorageConfig {
-  /** S3-compatible endpoint URL (e.g. "https://s3.us-east-1.amazonaws.com" or "http://127.0.0.1:9000") */
   endpoint: string;
-  /** Target bucket name (must obey S3 bucket naming rules) */
   bucket: string;
-  /** AWS region (e.g. "us-east-1") */
   region: string;
-  /** Access key ID */
   accessKeyId: string;
-  /** Secret access key */
   secretAccessKey: string;
-  /** Optional session token for STS credentials */
   sessionToken?: string;
-  /** Use path-style URLs (`endpoint/bucket/key`), recommended for MinIO/local S3 (default: true) */
   forcePathStyle?: boolean;
-  /** Optional key prefix (default: "openwayline/"; leading slashes are stripped) */
   keyPrefix?: string;
-  /** Optional custom fetch implementation for unit testing */
   fetchImpl?: typeof fetch;
 }
 
@@ -51,398 +29,181 @@ export interface PresignedUrlOptions {
   extraQuery?: Record<string, string>;
 }
 
-const VALID_BUCKET_REGEX = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
-const VALID_REGION_REGEX = /^[a-z0-9-]+$/;
+const VALID_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const VALID_REGION_RE = /^[a-z0-9-]+$/;
 const MAX_LIST_PAGES = 1000;
-
-function assertValidBucket(bucket: string): string {
-  if (!VALID_BUCKET_REGEX.test(bucket) || bucket.includes('..')) {
-    throw new Error(
-      `Invalid S3 bucket name "${bucket}". Bucket names must be 3-63 lowercase letters, digits, dots, or hyphens without consecutive dots.`,
-    );
-  }
-  return bucket;
-}
-
-function assertValidRegion(region: string): string {
-  if (!VALID_REGION_REGEX.test(region)) {
-    throw new Error(`Invalid S3 region "${region}".`);
-  }
-  return region;
-}
+const XML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 
 function assertSafeObjectKey(rawKey: string): string {
-  if (/[\0\r\n\\]/.test(rawKey)) {
-    throw new Error(`Invalid S3 object key "${rawKey}": control characters and backslashes are forbidden.`);
-  }
+  if (/[\0\r\n\\]/.test(rawKey)) throw new Error(`Invalid S3 object key "${rawKey}": control characters and backslashes are forbidden.`);
   const trimmed = rawKey.replace(/^\/+/, '');
-  if (!trimmed) return '';
-  const segments = trimmed.split('/');
-  for (const segment of segments) {
-    if (segment === '..' || segment === '.') {
-      throw new Error(`Invalid S3 object key "${rawKey}": path traversal segments are forbidden.`);
-    }
+  if (trimmed && trimmed.split('/').some((seg) => seg === '..' || seg === '.')) {
+    throw new Error(`Invalid S3 object key "${rawKey}": path traversal segments are forbidden.`);
   }
   return trimmed;
 }
 
 function decodeXmlEntities(raw: string): string {
-  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (full, entity: string) => {
-    switch (entity) {
-      case 'amp':
-        return '&';
-      case 'lt':
-        return '<';
-      case 'gt':
-        return '>';
-      case 'quot':
-        return '"';
-      case 'apos':
-        return "'";
-      default: {
-        const codePoint = entity.startsWith('#x')
-          ? Number.parseInt(entity.slice(2), 16)
-          : Number.parseInt(entity.slice(1), 10);
-        return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : full;
-      }
-    }
+  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (full, e: string) => {
+    if (e in XML_ENTITIES) return XML_ENTITIES[e]!;
+    const cp = e.startsWith('#x') ? Number.parseInt(e.slice(2), 16) : Number.parseInt(e.slice(1), 10);
+    return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
   });
 }
 
-function sha256Hex(data: string | Uint8Array): string {
-  return createHash('sha256').update(data).digest('hex');
-}
-
-function hmacSha256(key: string | Buffer, data: string): Buffer {
-  return createHmac('sha256', key).update(data, 'utf8').digest();
-}
-
-function encodeRfc3986(value: string): string {
-  return encodeURIComponent(value).replace(
-    /[!'()*]/g,
-    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-}
+const sha256Hex = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
+const hmacSha256 = (key: string | Buffer, data: string): Buffer => createHmac('sha256', key).update(data, 'utf8').digest();
+const enc3986 = (v: string): string => encodeURIComponent(v).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+const encPath = (p: string): string => p.split('/').map(enc3986).join('/');
 
 function normalizeEndpointBasePath(pathname: string): string {
   const trimmed = pathname.replace(/^\/+|\/+$/g, '');
   if (!trimmed) return '';
-  const encodedSegments = trimmed.split('/').map((rawSegment) => {
+  return `/${trimmed.split('/').map((seg) => {
     let decoded: string;
-    try {
-      decoded = decodeURIComponent(rawSegment);
-    } catch {
-      throw new Error(`Invalid percent-encoding in S3 endpoint path: "${pathname}".`);
-    }
-    if (decoded === '..' || decoded === '.' || /[\0\r\n\\]/.test(decoded)) {
-      throw new Error(`Invalid S3 endpoint base path "${pathname}".`);
-    }
-    return encodeRfc3986(decoded);
-  });
-  return `/${encodedSegments.join('/')}`;
-}
-function encodeS3Path(pathStr: string): string {
-  return pathStr
-    .split('/')
-    .map((segment) => encodeRfc3986(segment))
-    .join('/');
-}
-
-function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
-  const iso = date.toISOString().replace(/[:-]|\.\d{3}/g, '');
-  return {
-    amzDate: iso,
-    dateStamp: iso.slice(0, 8),
-  };
-}
-
-function deriveSigningKey(secretAccessKey: string, dateStamp: string, region: string): Buffer {
-  const kDate = hmacSha256(`AWS4${secretAccessKey}`, dateStamp);
-  const kRegion = hmacSha256(kDate, region);
-  const kService = hmacSha256(kRegion, 's3');
-  return hmacSha256(kService, 'aws4_request');
+    try { decoded = decodeURIComponent(seg); } catch { throw new Error(`Invalid percent-encoding in S3 endpoint path: "${pathname}".`); }
+    if (decoded === '..' || decoded === '.' || /[\0\r\n\\]/.test(decoded)) throw new Error(`Invalid S3 endpoint base path "${pathname}".`);
+    return enc3986(decoded);
+  }).join('/')}`;
 }
 
 export class S3PresignedStorageAdapter implements StorageAdapter {
   readonly kind = 's3' as const;
-  private readonly config: Required<
-    Pick<
-      S3StorageConfig,
-      'endpoint' | 'bucket' | 'region' | 'accessKeyId' | 'secretAccessKey' | 'forcePathStyle' | 'keyPrefix'
-    >
-  > & { sessionToken?: string; fetchImpl: typeof fetch };
+  private readonly cfg: S3StorageConfig & {
+    endpointUrl: URL; basePath: string; forcePathStyle: boolean; keyPrefix: string; fetchImpl: typeof fetch;
+  };
 
   constructor(config: S3StorageConfig) {
-    const endpointUrl = new URL(config.endpoint);
+    const endpointUrl = new URL(config.endpoint.replace(/\/+$/, ''));
     if (endpointUrl.protocol !== 'http:' && endpointUrl.protocol !== 'https:') {
       throw new Error(`Unsupported S3 endpoint protocol "${endpointUrl.protocol}". Expected http: or https:.`);
     }
-    normalizeEndpointBasePath(endpointUrl.pathname);
-
-    const bucket = assertValidBucket(config.bucket);
-    const region = assertValidRegion(config.region);
-
+    if (!VALID_BUCKET_RE.test(config.bucket) || config.bucket.includes('..')) {
+      throw new Error(`Invalid S3 bucket name "${config.bucket}". Bucket names must be 3-63 lowercase letters, digits, dots, or hyphens without consecutive dots.`);
+    }
+    if (!VALID_REGION_RE.test(config.region)) throw new Error(`Invalid S3 region "${config.region}".`);
     const rawPrefix = assertSafeObjectKey(config.keyPrefix ?? 'openwayline/');
-    const normalizedPrefix =
-      rawPrefix === '' ? '' : rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
-
-    this.config = {
-      endpoint: config.endpoint.replace(/\/+$/, ''),
-      bucket,
-      region,
-      accessKeyId: config.accessKeyId,
-      secretAccessKey: config.secretAccessKey,
-      sessionToken: config.sessionToken,
+    this.cfg = {
+      ...config,
+      endpointUrl,
+      basePath: normalizeEndpointBasePath(endpointUrl.pathname),
       forcePathStyle: config.forcePathStyle ?? true,
-      keyPrefix: normalizedPrefix,
+      keyPrefix: rawPrefix && !rawPrefix.endsWith('/') ? `${rawPrefix}/` : rawPrefix,
       fetchImpl: config.fetchImpl ?? globalThis.fetch,
     };
   }
 
-  /**
-   * Generates a standards-compliant AWS Signature V4 presigned URL for direct
-   * client or server GET / PUT / DELETE access against any S3-compatible store.
-   */
   createPresignedUrl(options: PresignedUrlOptions): string {
-    const now = options.now ?? new Date();
-    const expiresInSec = Math.max(1, Math.min(604_800, Math.floor(options.expiresInSec ?? 900)));
-    const { amzDate, dateStamp } = formatAmzDate(now);
-    const credentialScope = `${dateStamp}/${this.config.region}/s3/aws4_request`;
+    const { endpointUrl, basePath, bucket, region, accessKeyId, secretAccessKey, sessionToken, forcePathStyle } = this.cfg;
+    const amzDate = (options.now ?? new Date()).toISOString().replace(/[:-]|\.\d{3}/g, '');
+    const dateStamp = amzDate.slice(0, 8);
+    const scope = `${dateStamp}/${region}/s3/aws4_request`;
+    const expires = Math.max(1, Math.min(604_800, Math.floor(options.expiresInSec ?? 900)));
 
-    const endpointUrl = new URL(this.config.endpoint);
-    const basePath = normalizeEndpointBasePath(endpointUrl.pathname);
     const cleanKey = assertSafeObjectKey(options.key);
+    const host = forcePathStyle ? endpointUrl.host : `${bucket}.${endpointUrl.host}`;
+    const canonicalUri = forcePathStyle
+      ? `${basePath}/${enc3986(bucket)}${cleanKey ? `/${encPath(cleanKey)}` : ''}`
+      : cleanKey ? `${basePath}/${encPath(cleanKey)}` : basePath || '/';
 
-    let host: string;
-    let canonicalUri: string;
-    if (this.config.forcePathStyle) {
-      host = endpointUrl.host;
-      canonicalUri = cleanKey
-        ? `${basePath}/${encodeRfc3986(this.config.bucket)}/${encodeS3Path(cleanKey)}`
-        : `${basePath}/${encodeRfc3986(this.config.bucket)}`;
-    } else {
-      host = `${this.config.bucket}.${endpointUrl.host}`;
-      canonicalUri = cleanKey
-        ? `${basePath}/${encodeS3Path(cleanKey)}`
-        : basePath || '/';
-    }
-
-    const queryEntries: Array<[string, string]> = [
+    const query: Array<[string, string]> = [
       ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
-      ['X-Amz-Credential', `${this.config.accessKeyId}/${credentialScope}`],
+      ['X-Amz-Credential', `${accessKeyId}/${scope}`],
       ['X-Amz-Date', amzDate],
-      ['X-Amz-Expires', String(expiresInSec)],
+      ['X-Amz-Expires', String(expires)],
       ['X-Amz-SignedHeaders', 'host'],
+      ...(sessionToken ? ([['X-Amz-Security-Token', sessionToken]] as Array<[string, string]>) : []),
+      ...(options.extraQuery ? Object.entries(options.extraQuery) : []),
     ];
 
-    if (this.config.sessionToken) {
-      queryEntries.push(['X-Amz-Security-Token', this.config.sessionToken]);
-    }
-    if (options.extraQuery) {
-      for (const [k, v] of Object.entries(options.extraQuery)) {
-        queryEntries.push([k, v]);
-      }
-    }
-
-    // AWS SigV4 requires sorting query parameters AFTER RFC 3986 percent-encoding
-    const encodedQueryEntries = queryEntries
-      .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
-      .sort(([ak, av], [bk, bv]) =>
-        ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0,
-      );
-
-    const canonicalQueryString = encodedQueryEntries
+    // AWS SigV4 sorts query parameters AFTER RFC 3986 percent-encoding (R1-S03)
+    const canonicalQuery = query
+      .map(([k, v]) => [enc3986(k), enc3986(v)] as const)
+      .sort(([ak, av], [bk, bv]) => (ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0))
       .map(([ek, ev]) => `${ek}=${ev}`)
       .join('&');
 
-    const canonicalHeaders = `host:${host}\n`;
-    const canonicalRequest = [
-      options.method,
-      canonicalUri,
-      canonicalQueryString,
-      canonicalHeaders,
-      'host',
-      'UNSIGNED-PAYLOAD',
-    ].join('\n');
+    const canonicalReq = [options.method, canonicalUri, canonicalQuery, `host:${host}\n`, 'host', 'UNSIGNED-PAYLOAD'].join('\n');
+    const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalReq)].join('\n');
+    const signingKey = [dateStamp, region, 's3', 'aws4_request'].reduce<string | Buffer>(hmacSha256, `AWS4${secretAccessKey}`);
+    const sig = hmacSha256(signingKey, stringToSign).toString('hex');
 
-    const stringToSign = [
-      'AWS4-HMAC-SHA256',
-      amzDate,
-      credentialScope,
-      sha256Hex(canonicalRequest),
-    ].join('\n');
-
-    const signingKey = deriveSigningKey(
-      this.config.secretAccessKey,
-      dateStamp,
-      this.config.region,
-    );
-    const signature = hmacSha256(signingKey, stringToSign).toString('hex');
-
-    return `${endpointUrl.protocol}//${host}${canonicalUri}?${canonicalQueryString}&X-Amz-Signature=${signature}`;
+    return `${endpointUrl.protocol}//${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${sig}`;
   }
 
-  createPresignedKmzUploadUrl(missionId: string, expiresInSec = 900): string {
-    assertSafeResourceId(missionId);
-    return this.createPresignedUrl({
-      method: 'PUT',
-      key: `${this.config.keyPrefix}missions/${missionId}.kmz`,
-      expiresInSec,
+  private presignKmz(method: 'GET' | 'PUT', missionId: string, expiresInSec: number): string {
+    return this.createPresignedUrl({ method, key: `${this.cfg.keyPrefix}missions/${assertSafeResourceId(missionId)}.kmz`, expiresInSec });
+  }
+  createPresignedKmzUploadUrl(missionId: string, expiresInSec = 900): string { return this.presignKmz('PUT', missionId, expiresInSec); }
+  createPresignedKmzDownloadUrl(missionId: string, expiresInSec = 900): string { return this.presignKmz('GET', missionId, expiresInSec); }
+
+  private keyFor(col: 'missions' | 'nfz' | 'models', id: string): string {
+    return `${this.cfg.keyPrefix}${col}/${assertSafeResourceId(id)}.json`;
+  }
+
+  private signedFetch(method: 'GET' | 'PUT' | 'DELETE', key: string, opts?: { extraQuery?: Record<string, string>; body?: string }): Promise<Response> {
+    const url = this.createPresignedUrl({ method, key, expiresInSec: 120, extraQuery: opts?.extraQuery });
+    return this.cfg.fetchImpl(url, {
+      method, ...(opts?.body !== undefined ? { headers: { 'content-type': 'application/json' }, body: opts.body } : {}),
     });
-  }
-
-  createPresignedKmzDownloadUrl(missionId: string, expiresInSec = 900): string {
-    assertSafeResourceId(missionId);
-    return this.createPresignedUrl({
-      method: 'GET',
-      key: `${this.config.keyPrefix}missions/${missionId}.kmz`,
-      expiresInSec,
-    });
-  }
-
-  private keyFor(collection: 'missions' | 'nfz' | 'models', id: string): string {
-    assertSafeResourceId(id);
-    return `${this.config.keyPrefix}${collection}/${id}.json`;
   }
 
   private async getJson<T>(key: string): Promise<T | null> {
-    const url = this.createPresignedUrl({ method: 'GET', key, expiresInSec: 120 });
-    const res = await this.config.fetchImpl(url, { method: 'GET' });
+    const res = await this.signedFetch('GET', key);
     if (res.status === 404) return null;
-    if (!res.ok) {
-      throw new Error(`S3 GET ${key} failed with status ${res.status}`);
-    }
+    if (!res.ok) throw new Error(`S3 GET ${key} failed with status ${res.status}`);
     return (await res.json()) as T;
   }
 
   private async putJson<T>(key: string, payload: T): Promise<T> {
-    const url = this.createPresignedUrl({ method: 'PUT', key, expiresInSec: 120 });
-    const res = await this.config.fetchImpl(url, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      throw new Error(`S3 PUT ${key} failed with status ${res.status}`);
-    }
+    const res = await this.signedFetch('PUT', key, { body: JSON.stringify(payload) });
+    if (!res.ok) throw new Error(`S3 PUT ${key} failed with status ${res.status}`);
     return payload;
   }
 
   private async deleteObject(key: string): Promise<boolean> {
-    const existing = await this.getJson<unknown>(key);
-    if (!existing) return false;
-    const url = this.createPresignedUrl({ method: 'DELETE', key, expiresInSec: 120 });
-    const res = await this.config.fetchImpl(url, { method: 'DELETE' });
+    if (!(await this.getJson<unknown>(key))) return false;
+    const res = await this.signedFetch('DELETE', key);
     if (res.status === 404) return false;
-    if (!res.ok) {
-      throw new Error(`S3 DELETE ${key} failed with status ${res.status}`);
-    }
+    if (!res.ok) throw new Error(`S3 DELETE ${key} failed with status ${res.status}`);
     return true;
   }
 
-  private async listCollection<T extends { updatedAt?: string }>(
-    collection: 'missions' | 'nfz' | 'models',
-  ): Promise<T[]> {
-    const prefix = `${this.config.keyPrefix}${collection}/`;
+  private async listCollection<T extends { updatedAt?: string }>(col: 'missions' | 'nfz' | 'models'): Promise<T[]> {
+    const prefix = `${this.cfg.keyPrefix}${col}/`;
     const keys: string[] = [];
-    let continuationToken: string | undefined;
+    let token: string | undefined;
 
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
-      const extraQuery: Record<string, string> = {
-        'list-type': '2',
-        prefix,
-      };
-      if (continuationToken) {
-        extraQuery['continuation-token'] = continuationToken;
-      }
-
-      const listUrl = this.createPresignedUrl({
-        method: 'GET',
-        key: '',
-        expiresInSec: 120,
-        extraQuery,
-      });
-      const res = await this.config.fetchImpl(listUrl, { method: 'GET' });
-      if (!res.ok) {
-        throw new Error(`S3 ListObjectsV2 (${prefix}) failed with status ${res.status}`);
-      }
+      const res = await this.signedFetch('GET', '', { extraQuery: { 'list-type': '2', prefix, ...(token ? { 'continuation-token': token } : {}) } });
+      if (!res.ok) throw new Error(`S3 ListObjectsV2 (${prefix}) failed with status ${res.status}`);
       const xml = await res.text();
-      const keyRegex = /<Key>([^<]+)<\/Key>/g;
-      let match = keyRegex.exec(xml);
-      while (match) {
-        const decodedKey = decodeXmlEntities(match[1]!);
-        if (decodedKey.endsWith('.json')) {
-          keys.push(decodedKey);
-        }
-        match = keyRegex.exec(xml);
+      for (const m of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) {
+        const decoded = decodeXmlEntities(m[1]!);
+        if (decoded.endsWith('.json')) keys.push(decoded);
       }
-
-      const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
-      const tokenMatch = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/);
-      if (isTruncated && tokenMatch?.[1]) {
-        continuationToken = decodeXmlEntities(tokenMatch[1]);
-      } else {
-        break;
-      }
+      const next = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/)?.[1];
+      if (/<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml) && next) token = decodeXmlEntities(next);
+      else break;
     }
 
-    const items: T[] = [];
     const results = await Promise.all(keys.map((k) => this.getJson<T>(k)));
-    for (const item of results) {
-      if (item !== null) {
-        items.push(item as T);
-      }
-    }
-    return items.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
+    return results.filter((x): x is Awaited<T> => x !== null).sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
   }
 
-  listMissions(): Promise<MissionRecord[]> {
-    return this.listCollection<MissionRecord>('missions');
-  }
-
-  getMission(id: string): Promise<MissionRecord | null> {
-    return this.getJson<MissionRecord>(this.keyFor('missions', id));
-  }
-
-  saveMission(mission: MissionRecord): Promise<MissionRecord> {
-    return this.putJson(this.keyFor('missions', mission.id), mission);
-  }
-
-  deleteMission(id: string): Promise<boolean> {
-    return this.deleteObject(this.keyFor('missions', id));
-  }
-
-  listNoFlyZones(): Promise<NoFlyZoneRecord[]> {
-    return this.listCollection<NoFlyZoneRecord>('nfz');
-  }
-
-  getNoFlyZone(id: string): Promise<NoFlyZoneRecord | null> {
-    return this.getJson<NoFlyZoneRecord>(this.keyFor('nfz', id));
-  }
-
-  saveNoFlyZone(nfz: NoFlyZoneRecord): Promise<NoFlyZoneRecord> {
-    return this.putJson(this.keyFor('nfz', nfz.id), nfz);
-  }
-
-  deleteNoFlyZone(id: string): Promise<boolean> {
-    return this.deleteObject(this.keyFor('nfz', id));
-  }
-
+  listMissions(): Promise<MissionRecord[]> { return this.listCollection('missions'); }
+  getMission(id: string): Promise<MissionRecord | null> { return this.getJson(this.keyFor('missions', id)); }
+  saveMission(m: MissionRecord): Promise<MissionRecord> { return this.putJson(this.keyFor('missions', m.id), m); }
+  deleteMission(id: string): Promise<boolean> { return this.deleteObject(this.keyFor('missions', id)); }
+  listNoFlyZones(): Promise<NoFlyZoneRecord[]> { return this.listCollection('nfz'); }
+  getNoFlyZone(id: string): Promise<NoFlyZoneRecord | null> { return this.getJson(this.keyFor('nfz', id)); }
+  saveNoFlyZone(nfz: NoFlyZoneRecord): Promise<NoFlyZoneRecord> { return this.putJson(this.keyFor('nfz', nfz.id), nfz); }
+  deleteNoFlyZone(id: string): Promise<boolean> { return this.deleteObject(this.keyFor('nfz', id)); }
   async listModels(assetType?: ModelAssetType): Promise<ModelAssetRecord[]> {
     const items = await this.listCollection<ModelAssetRecord>('models');
-    if (!assetType) return items;
-    return items.filter((item) => item.assetType === assetType);
+    return assetType ? items.filter((item) => item.assetType === assetType) : items;
   }
-
-  getModel(id: string): Promise<ModelAssetRecord | null> {
-    return this.getJson<ModelAssetRecord>(this.keyFor('models', id));
-  }
-
-  saveModel(model: ModelAssetRecord): Promise<ModelAssetRecord> {
-    return this.putJson(this.keyFor('models', model.id), model);
-  }
-
-  deleteModel(id: string): Promise<boolean> {
-    return this.deleteObject(this.keyFor('models', id));
-  }
+  getModel(id: string): Promise<ModelAssetRecord | null> { return this.getJson(this.keyFor('models', id)); }
+  saveModel(model: ModelAssetRecord): Promise<ModelAssetRecord> { return this.putJson(this.keyFor('models', model.id), model); }
+  deleteModel(id: string): Promise<boolean> { return this.deleteObject(this.keyFor('models', id)); }
 }

@@ -2,210 +2,93 @@ import type { Mission, NoFlyZone } from '@open-wayline/core';
 import { cloneMissionFast, cloneNfzListFast } from '../utils/missionClone';
 
 const DB_NAME = 'openwayline_db';
-const DB_VERSION = 1;
 const STORE_MISSIONS = 'missions';
 const STORE_NFZ = 'no_fly_zones';
-
 const LS_MISSIONS_KEY = 'openwayline:missions:fallback';
 const LS_NFZ_KEY = 'openwayline:nfz:fallback';
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
 function openDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') {
-    return Promise.resolve(null);
-  }
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (dbPromise) return dbPromise;
-
   dbPromise = new Promise((resolve) => {
     let settled = false;
-    const finish = (db: IDBDatabase | null) => {
-      if (settled) return;
-      settled = true;
-      resolve(db);
-    };
-
-    const timer = window.setTimeout(() => {
-      dbPromise = null;
-      finish(null);
-    }, 1500);
-
+    const finish = (db: IDBDatabase | null) => { if (!settled) { settled = true; resolve(db); } };
+    const fail = () => { window.clearTimeout(timer); dbPromise = null; finish(null); };
+    const timer = window.setTimeout(fail, 1500);
     try {
-      const request = indexedDB.open(DB_NAME, DB_VERSION);
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(STORE_MISSIONS)) {
-          db.createObjectStore(STORE_MISSIONS, { keyPath: 'id' });
-        }
-        if (!db.objectStoreNames.contains(STORE_NFZ)) {
-          db.createObjectStore(STORE_NFZ, { keyPath: 'id' });
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        for (const name of [STORE_MISSIONS, STORE_NFZ]) {
+          if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name, { keyPath: 'id' });
         }
       };
-      request.onsuccess = () => {
-        window.clearTimeout(timer);
-        finish(request.result);
-      };
-      request.onerror = () => {
-        window.clearTimeout(timer);
-        dbPromise = null;
-        finish(null);
-      };
-      request.onblocked = () => {
-        window.clearTimeout(timer);
-        dbPromise = null;
-        finish(null);
-      };
-    } catch {
-      window.clearTimeout(timer);
-      dbPromise = null;
-      finish(null);
-    }
+      req.onsuccess = () => { window.clearTimeout(timer); finish(req.result); };
+      req.onerror = req.onblocked = fail;
+    } catch { fail(); }
   });
-
   return dbPromise;
 }
 
-export async function loadAllMissionsFromDb(): Promise<Mission[]> {
+function lsRead<T>(key: string): T[] {
+  try { const raw = localStorage.getItem(key); return raw ? (JSON.parse(raw) as T[]) : []; }
+  catch { return []; }
+}
+
+function lsWrite(key: string, value: unknown): void {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore quota errors */ }
+}
+
+async function idbReadAll<T>(store: string, lsKey: string): Promise<T[]> {
   const db = await openDb();
-  if (!db) {
-    try {
-      const raw = localStorage.getItem(LS_MISSIONS_KEY);
-      return raw ? (JSON.parse(raw) as Mission[]) : [];
-    } catch {
-      return [];
-    }
-  }
+  if (!db) return lsRead<T>(lsKey);
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction(STORE_MISSIONS, 'readonly');
-      const req = tx.objectStore(STORE_MISSIONS).getAll();
-      req.onsuccess = () => {
-        const list = (req.result as Mission[]) ?? [];
-        list.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-        resolve(list);
-      };
+      const req = db.transaction(store, 'readonly').objectStore(store).getAll();
+      req.onsuccess = () => resolve((req.result as T[]) ?? []);
       req.onerror = () => resolve([]);
-    } catch {
-      resolve([]);
-    }
+    } catch { resolve([]); }
   });
+}
+
+async function idbWrite(store: string, mutate: (os: IDBObjectStore) => void, lsFallback?: () => void): Promise<void> {
+  const db = await openDb();
+  if (!db) return lsFallback?.();
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(store, 'readwrite');
+      mutate(tx.objectStore(store));
+      tx.oncomplete = tx.onerror = () => resolve();
+    } catch { resolve(); }
+  });
+}
+
+export async function loadAllMissionsFromDb(): Promise<Mission[]> {
+  return (await idbReadAll<Mission>(STORE_MISSIONS, LS_MISSIONS_KEY))
+    .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
 }
 
 export async function saveMissionToDb(mission: Mission): Promise<void> {
   const plain = cloneMissionFast(mission);
-  const db = await openDb();
-  if (!db) {
-    try {
-      const existing = await loadAllMissionsFromDb();
-      const filtered = existing.filter((m) => m.id !== plain.id);
-      filtered.unshift(plain);
-      localStorage.setItem(LS_MISSIONS_KEY, JSON.stringify(filtered));
-    } catch {
-      // ignore quota errors
-    }
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_MISSIONS, 'readwrite');
-      tx.objectStore(STORE_MISSIONS).put(plain);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
+  await idbWrite(STORE_MISSIONS, (os) => os.put(plain), () => {
+    lsWrite(LS_MISSIONS_KEY, [plain, ...lsRead<Mission>(LS_MISSIONS_KEY).filter((m) => m.id !== plain.id)]);
   });
 }
 
-export async function deleteMissionFromDb(id: string): Promise<void> {
-  const db = await openDb();
-  if (!db) {
-    try {
-      const existing = await loadAllMissionsFromDb();
-      const filtered = existing.filter((m) => m.id !== id);
-      localStorage.setItem(LS_MISSIONS_KEY, JSON.stringify(filtered));
-    } catch {
-      // ignore
-    }
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_MISSIONS, 'readwrite');
-      tx.objectStore(STORE_MISSIONS).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
+export const deleteMissionFromDb = (id: string): Promise<void> =>
+  idbWrite(STORE_MISSIONS, (os) => os.delete(id), () => {
+    lsWrite(LS_MISSIONS_KEY, lsRead<Mission>(LS_MISSIONS_KEY).filter((m) => m.id !== id));
   });
-}
 
 export async function clearAllMissionsFromDb(): Promise<void> {
-  const db = await openDb();
-  try {
-    localStorage.removeItem(LS_MISSIONS_KEY);
-  } catch {
-    // ignore
-  }
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_MISSIONS, 'readwrite');
-      tx.objectStore(STORE_MISSIONS).clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
+  try { localStorage.removeItem(LS_MISSIONS_KEY); } catch { /* ignore */ }
+  await idbWrite(STORE_MISSIONS, (os) => os.clear());
 }
 
-export async function loadNfzsFromDb(): Promise<NoFlyZone[]> {
-  const db = await openDb();
-  if (!db) {
-    try {
-      const raw = localStorage.getItem(LS_NFZ_KEY);
-      return raw ? (JSON.parse(raw) as NoFlyZone[]) : [];
-    } catch {
-      return [];
-    }
-  }
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NFZ, 'readonly');
-      const req = tx.objectStore(STORE_NFZ).getAll();
-      req.onsuccess = () => resolve((req.result as NoFlyZone[]) ?? []);
-      req.onerror = () => resolve([]);
-    } catch {
-      resolve([]);
-    }
-  });
-}
+export const loadNfzsFromDb = (): Promise<NoFlyZone[]> => idbReadAll<NoFlyZone>(STORE_NFZ, LS_NFZ_KEY);
 
 export async function saveNfzsToDb(nfzs: NoFlyZone[]): Promise<void> {
   const plain = cloneNfzListFast(nfzs);
-  const db = await openDb();
-  if (!db) {
-    try {
-      localStorage.setItem(LS_NFZ_KEY, JSON.stringify(plain));
-    } catch {
-      // ignore
-    }
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NFZ, 'readwrite');
-      const store = tx.objectStore(STORE_NFZ);
-      store.clear();
-      for (const z of plain) {
-        store.put(z);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
+  await idbWrite(STORE_NFZ, (os) => { os.clear(); for (const z of plain) os.put(z); }, () => lsWrite(LS_NFZ_KEY, plain));
 }

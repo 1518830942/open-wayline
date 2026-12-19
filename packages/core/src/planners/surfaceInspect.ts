@@ -1,108 +1,47 @@
 import {
-  enuToWgs84,
-  isValidWgs84Coord,
-  normalizeHeadingDeg,
-  polygonCentroid,
-  polygonSignedAreaEnu,
-  radToDeg,
-  wgs84ToEnu,
+  createEnuFrame, enuToWgs84, isValidWgs84Coord, normalizeHeadingDeg,
+  polygonCentroid, polygonSignedAreaEnu, radToDeg,
 } from '../geodesy.js';
-import type {
-  DroneProfile,
-  GeoPoint3D,
-  Mission,
-  SurfaceInspectParams,
-  WaylineSegment,
-  Waypoint,
-  WaypointAction,
-} from '../types.js';
+import type { DroneProfile, GeoPoint3D, Mission, SurfaceInspectParams, WaylineSegment, Waypoint, WaypointAction } from '../types.js';
 import {
-  MAX_PLANNED_WAYPOINTS,
-  filterValidGeoPoints,
-  sanitizePositiveSpeed,
-} from './limits.js';
-import type { PlannerOutput } from './waypoint.js';
+  MAX_PLANNED_WAYPOINTS, clamp, clampPitch, filterValidGeoPoints, finiteOr,
+  pushCappedWaypoint, pushSegmentIfNonEmpty, round2, sanitizePositiveSpeed, type PlannerOutput,
+} from './common.js';
 
 function createInspectionActions(
-  index: number,
-  headingDeg: number,
-  gimbalPitchDeg: number,
-  targetPoint: GeoPoint3D,
-  params: SurfaceInspectParams,
-  drone: DroneProfile,
+  index: number, headingDeg: number, gimbalPitchDeg: number, targetPoint: GeoPoint3D,
+  params: SurfaceInspectParams, drone: DroneProfile,
 ): WaypointAction[] {
   const actions: WaypointAction[] = [];
-
+  const fileSuffix = `inspect_${String(index + 1).padStart(3, '0')}`;
   if (params.zoomRatio && params.zoomRatio > 1) {
-    actions.push({
-      id: `act_si_zoom_${index}`,
-      type: 'zoom',
-      zoomRatio: params.zoomRatio,
-      focalLengthMm: Number((drone.camera.focalLengthMm * params.zoomRatio).toFixed(2)),
-    });
+    actions.push({ id: `act_si_zoom_${index}`, type: 'zoom', zoomRatio: params.zoomRatio, focalLengthMm: round2(drone.camera.focalLengthMm * params.zoomRatio) });
   }
-
   if (params.hoverTimeSec && params.hoverTimeSec > 0) {
-    actions.push({
-      id: `act_si_hover_${index}`,
-      type: 'hover',
-      hoverTimeSec: params.hoverTimeSec,
-    });
+    actions.push({ id: `act_si_hover_${index}`, type: 'hover', hoverTimeSec: params.hoverTimeSec });
   }
-
   if (params.useOrientedShoot) {
     actions.push({
-      id: `act_si_shoot_${index}`,
-      type: 'orientedShoot',
-      gimbalPitchDeg,
-      gimbalYawDeg: headingDeg,
-      aircraftHeadingDeg: headingDeg,
-      focalLengthMm: Number(
-        (drone.camera.focalLengthMm * Math.max(1, params.zoomRatio ?? 1)).toFixed(2),
-      ),
-      targetPoint,
-      imageWidthPx: drone.camera.imageWidthPx,
-      imageHeightPx: drone.camera.imageHeightPx,
-      orientedPhotoMode: 'normalPhoto',
-      fileSuffix: `inspect_${String(index + 1).padStart(3, '0')}`,
+      id: `act_si_shoot_${index}`, type: 'orientedShoot', gimbalPitchDeg, gimbalYawDeg: headingDeg,
+      aircraftHeadingDeg: headingDeg, focalLengthMm: round2(drone.camera.focalLengthMm * Math.max(1, params.zoomRatio ?? 1)),
+      targetPoint, imageWidthPx: drone.camera.imageWidthPx, imageHeightPx: drone.camera.imageHeightPx,
+      orientedPhotoMode: 'normalPhoto', fileSuffix,
     });
   } else {
-    // Hardware-universal inspection sequence accepted by all DJI Pilot 2 / Dock 2 / Dock 3 aircraft
-    actions.push({
-      id: `act_si_yaw_${index}`,
-      type: 'rotateYaw',
-      aircraftHeadingDeg: headingDeg,
-    });
-    actions.push({
-      id: `act_si_gimbal_${index}`,
-      type: 'gimbalRotate',
-      gimbalPitchDeg,
-    });
-    actions.push({
-      id: `act_si_photo_${index}`,
-      type: 'takePhoto',
-      payloadLensIndex: drone.camera.defaultImageFormat ?? 'wide',
-      fileSuffix: `inspect_${String(index + 1).padStart(3, '0')}`,
-    });
+    actions.push(
+      { id: `act_si_yaw_${index}`, type: 'rotateYaw', aircraftHeadingDeg: headingDeg },
+      { id: `act_si_gimbal_${index}`, type: 'gimbalRotate', gimbalPitchDeg },
+      { id: `act_si_photo_${index}`, type: 'takePhoto', payloadLensIndex: drone.camera.defaultImageFormat ?? 'wide', fileSuffix },
+    );
   }
-
   return actions;
 }
 
-export function planSurfaceInspectMission(
-  mission: Mission,
-  drone: DroneProfile,
-): PlannerOutput {
+export function planSurfaceInspectMission(mission: Mission, drone: DroneProfile): PlannerOutput {
   const warnings: string[] = [];
-  const params: SurfaceInspectParams | undefined = mission.surfaceInspectParams;
-  if (
-    !params ||
-    ((!params.volumes || params.volumes.length === 0) &&
-      (!params.samplePoints || params.samplePoints.length === 0))
-  ) {
-    warnings.push(
-      'Surface inspection mission requires at least one 3D building volume or sampled surface point.',
-    );
+  const params = mission.surfaceInspectParams;
+  if (!params || (!params.volumes?.length && !params.samplePoints?.length)) {
+    warnings.push('Surface inspection mission requires at least one 3D building volume or sampled surface point.');
     return { waypoints: [], segments: [], warnings };
   }
 
@@ -113,16 +52,26 @@ export function planSurfaceInspectMission(
   const hStep = Math.max(2, Number.isFinite(params.horizontalSpacingM) ? (params.horizontalSpacingM || 10) : 10);
   const vStep = Math.max(2, Number.isFinite(params.verticalSpacingM) ? (params.verticalSpacingM || 8) : 8);
   const speedMs = sanitizePositiveSpeed(
-    mission.config.globalSpeedMs,
-    5,
-    Math.min(5, drone.flight.maxHorizontalSpeedMs),
-    warnings,
-    'surface inspection speed',
+    mission.config.globalSpeedMs, 5, Math.min(5, drone.flight.maxHorizontalSpeedMs), warnings, 'surface inspection speed',
   );
 
-  const waypoints: Waypoint[] = [];
-  const segments: WaylineSegment[] = [];
+  const waypoints: Waypoint[] = [], segments: WaylineSegment[] = [];
   let truncated = false;
+
+  const pushInspectWp = (
+    id: string, lng: number, lat: number, alt: number, headingDeg: number,
+    gimbalPitchDeg: number, poiPoint: GeoPoint3D, passIndex: number, label: string,
+  ): boolean => {
+    const idx = waypoints.length;
+    const ok = pushCappedWaypoint(waypoints, {
+      id, lng, lat, alt: round2(alt), speedMs, headingDeg: round2(headingDeg),
+      headingMode: 'fixed', gimbalPitchDeg, poiPoint,
+      actions: createInspectionActions(idx, headingDeg, gimbalPitchDeg, poiPoint, params, drone),
+      passIndex, label,
+    });
+    if (!ok) truncated = true;
+    return ok;
+  };
 
   for (let vIdx = 0; vIdx < (params.volumes ?? []).length && !truncated; vIdx++) {
     const vol = params.volumes[vIdx];
@@ -130,127 +79,45 @@ export function planSurfaceInspectMission(
     if (!vol || footprint.length < 3) continue;
 
     const center = polygonCentroid(footprint);
-    const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
-    const rawEnu = footprint.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
+    const frame = createEnuFrame({ lng: center.lng, lat: center.lat, alt: 0 });
+    const rawEnu = footprint.map((p) => frame.toEnuXY(p.lng, p.lat));
     const ccwEnu = polygonSignedAreaEnu(rawEnu) >= 0 ? rawEnu : [...rawEnu].reverse();
-
-    const baseH = Math.max(2, Number.isFinite(vol.baseHeightM) ? vol.baseHeightM : 10);
-    const topH = Math.max(baseH + 2, Number.isFinite(vol.topHeightM) ? vol.topHeightM : baseH + 20);
-    const layers = Math.max(2, Math.min(500, Math.ceil((topH - baseH) / vStep) + 1));
-
-    const segStart = waypoints.length;
+    const baseH = Math.max(2, finiteOr(vol.baseHeightM, 10));
+    const topH = Math.max(baseH + 2, finiteOr(vol.topHeightM, baseH + 20));
+    const layers = clamp(Math.ceil((topH - baseH) / vStep) + 1, 2, 500);
+    const segStart = waypoints.length, wallPitch = clampPitch(-5, -5, drone);
+    const volLabel = vol.name || `Structure ${vIdx + 1}`;
 
     for (let lIdx = 0; lIdx < layers && !truncated; lIdx++) {
       const altM = baseH + (lIdx / (layers - 1)) * (topH - baseH);
-
       for (let eIdx = 0; eIdx < ccwEnu.length && !truncated; eIdx++) {
-        const a = ccwEnu[eIdx];
-        const b = ccwEnu[(eIdx + 1) % ccwEnu.length];
-        const dx = b.east - a.east;
-        const dy = b.north - a.north;
-        const edgeLen = Math.hypot(dx, dy);
+        const a = ccwEnu[eIdx], b = ccwEnu[(eIdx + 1) % ccwEnu.length];
+        const dx = b.east - a.east, dy = b.north - a.north, edgeLen = Math.hypot(dx, dy);
         if (edgeLen < 0.5) continue;
-
-        const nx = dy / edgeLen;
-        const ny = -dx / edgeLen;
+        const nx = dy / edgeLen, ny = -dx / edgeLen;
         const headingDeg = normalizeHeadingDeg(radToDeg(Math.atan2(-nx, -ny)));
-        const gimbalPitchDeg = Math.max(
-          drone.gimbal.minPitchDeg,
-          Math.min(drone.gimbal.maxPitchDeg, -5),
-        );
-
-        const cols = Math.max(1, Math.min(1000, Math.ceil(edgeLen / hStep)));
+        const cols = clamp(Math.ceil(edgeLen / hStep), 1, 1000);
         for (let c = 0; c < cols; c++) {
-          if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
-            truncated = true;
-            break;
-          }
-          const frac = (c + 0.5) / cols;
-          const surfEast = a.east + dx * frac;
-          const surfNorth = a.north + dy * frac;
-
-          const wpEast = surfEast + nx * standoffM;
-          const wpNorth = surfNorth + ny * standoffM;
-
-          const wpGeo = enuToWgs84({ east: wpEast, north: wpNorth, up: 0 }, origin);
-          const targetGeo = enuToWgs84({ east: surfEast, north: surfNorth, up: 0 }, origin);
-          const targetPoint: GeoPoint3D = {
-            lng: targetGeo.lng,
-            lat: targetGeo.lat,
-            alt: Number(altM.toFixed(2)),
-          };
-
-          const idx = waypoints.length;
-          waypoints.push({
-            id: `si_v${vIdx}_l${lIdx}_e${eIdx}_c${c}`,
-            index: idx,
-            lng: wpGeo.lng,
-            lat: wpGeo.lat,
-            alt: Number(altM.toFixed(2)),
-            speedMs,
-            useGlobalSpeed: false,
-            headingDeg: Number(headingDeg.toFixed(2)),
-            headingMode: 'fixed',
-            gimbalPitchDeg,
-            turnMode: 'toPointAndStopWithDiscontinuityCurvature',
-            useStraightLine: true,
-            poiPoint: targetPoint,
-            actions: createInspectionActions(
-              idx,
-              headingDeg,
-              gimbalPitchDeg,
-              targetPoint,
-              params,
-              drone,
-            ),
-            passIndex: vIdx,
-            label: `${vol.name || `Structure ${vIdx + 1}`} L${lIdx + 1} F${eIdx + 1}`,
-          });
+          const f = (c + 0.5) / cols, sE = a.east + dx * f, sN = a.north + dy * f;
+          const wpGeo = frame.toWgs84XY(sE + nx * standoffM, sN + ny * standoffM);
+          const tGeo = frame.toWgs84XY(sE, sN);
+          if (!pushInspectWp(
+            `si_v${vIdx}_l${lIdx}_e${eIdx}_c${c}`, wpGeo.lng, wpGeo.lat, altM, headingDeg, wallPitch,
+            { lng: tGeo.lng, lat: tGeo.lat, alt: round2(altM) }, vIdx, `${volLabel} L${lIdx + 1} F${eIdx + 1}`,
+          )) break;
         }
       }
     }
-
-    if (vol.inspectRoof && waypoints.length < MAX_PLANNED_WAYPOINTS) {
-      const roofAlt = topH + standoffM;
-      const targetGeo: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: topH };
-      const idx = waypoints.length;
-      waypoints.push({
-        id: `si_v${vIdx}_roof`,
-        index: idx,
-        lng: center.lng,
-        lat: center.lat,
-        alt: Number(roofAlt.toFixed(2)),
-        speedMs,
-        useGlobalSpeed: false,
-        headingDeg: 0,
-        headingMode: 'fixed',
-        gimbalPitchDeg: -90,
-        turnMode: 'toPointAndStopWithDiscontinuityCurvature',
-        useStraightLine: true,
-        poiPoint: targetGeo,
-        actions: createInspectionActions(idx, 0, -90, targetGeo, params, drone),
-        passIndex: vIdx,
-        label: `${vol.name || `Structure ${vIdx + 1}`} Roof`,
-      });
+    if (vol.inspectRoof && !truncated) {
+      pushInspectWp(`si_v${vIdx}_roof`, center.lng, center.lat, topH + standoffM, 0, -90,
+        { lng: center.lng, lat: center.lat, alt: topH }, vIdx, `${volLabel} Roof`);
     }
-
-    if (waypoints.length > segStart) {
-      segments.push({
-        startIndex: segStart,
-        endIndex: waypoints.length - 1,
-        label: vol.name || `Inspect Volume ${vIdx + 1}`,
-        passIndex: vIdx,
-      });
-    }
+    pushSegmentIfNonEmpty(segments, segStart, waypoints.length, vol.name || `Inspect Volume ${vIdx + 1}`, vIdx);
   }
 
-  if (params.samplePoints && params.samplePoints.length > 0 && !truncated) {
-    const segStart = waypoints.length;
+  if (params.samplePoints?.length && !truncated) {
+    const segStart = waypoints.length, passIdx = segments.length;
     for (let i = 0; i < params.samplePoints.length; i++) {
-      if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
-        truncated = true;
-        break;
-      }
       const sp = params.samplePoints[i];
       if (!sp?.position || !isValidWgs84Coord(sp.position.lng, sp.position.lat) || !Number.isFinite(sp.position.alt)) {
         warnings.push(`Ignored invalid surface sample point #${i + 1}.`);
@@ -260,70 +127,15 @@ export function planSurfaceInspectMission(
       const nx = nLen > 1e-6 ? sp.normal.east / nLen : 0;
       const ny = nLen > 1e-6 ? sp.normal.north / nLen : 0;
       const nz = nLen > 1e-6 ? sp.normal.up / nLen : 1;
-
-      const wpGeo = enuToWgs84(
-        {
-          east: nx * standoffM,
-          north: ny * standoffM,
-          up: nz * standoffM,
-        },
-        sp.position,
-      );
-
-      const lookE = -nx;
-      const lookN = -ny;
-      const lookU = -nz;
-      const horizLen = Math.hypot(lookE, lookN);
-      const headingDeg =
-        horizLen > 1e-4 ? normalizeHeadingDeg(radToDeg(Math.atan2(lookE, lookN))) : 0;
-      const rawPitch = radToDeg(Math.atan2(lookU, horizLen));
-      const gimbalPitchDeg = Number(
-        Math.max(drone.gimbal.minPitchDeg, Math.min(drone.gimbal.maxPitchDeg, rawPitch)).toFixed(2),
-      );
-
-      const idx = waypoints.length;
-      waypoints.push({
-        id: `si_pt_${i}`,
-        index: idx,
-        lng: wpGeo.lng,
-        lat: wpGeo.lat,
-        alt: Number(Math.max(2, wpGeo.alt).toFixed(2)),
-        speedMs,
-        useGlobalSpeed: false,
-        headingDeg: Number(headingDeg.toFixed(2)),
-        headingMode: 'fixed',
-        gimbalPitchDeg,
-        turnMode: 'toPointAndStopWithDiscontinuityCurvature',
-        useStraightLine: true,
-        poiPoint: sp.position,
-        actions: createInspectionActions(
-          idx,
-          headingDeg,
-          gimbalPitchDeg,
-          sp.position,
-          params,
-          drone,
-        ),
-        passIndex: segments.length,
-        label: sp.label || `Surface Point ${i + 1}`,
-      });
+      const wpGeo = enuToWgs84({ east: nx * standoffM, north: ny * standoffM, up: nz * standoffM }, sp.position);
+      const horizLen = Math.hypot(-nx, -ny);
+      const headingDeg = horizLen > 1e-4 ? normalizeHeadingDeg(radToDeg(Math.atan2(-nx, -ny))) : 0;
+      const pitch = round2(clampPitch(radToDeg(Math.atan2(-nz, horizLen)), 0, drone));
+      if (!pushInspectWp(`si_pt_${i}`, wpGeo.lng, wpGeo.lat, Math.max(2, wpGeo.alt), headingDeg, pitch, sp.position, passIdx, sp.label || `Surface Point ${i + 1}`)) break;
     }
-
-    if (waypoints.length > segStart) {
-      segments.push({
-        startIndex: segStart,
-        endIndex: waypoints.length - 1,
-        label: 'Sampled Surface Inspection',
-        passIndex: segments.length,
-      });
-    }
+    pushSegmentIfNonEmpty(segments, segStart, waypoints.length, 'Sampled Surface Inspection', passIdx);
   }
 
-  if (truncated) {
-    warnings.push(
-      `Surface inspection mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated.`,
-    );
-  }
-
+  if (truncated) warnings.push(`Surface inspection mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated.`);
   return { waypoints, segments, warnings };
 }

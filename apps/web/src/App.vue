@@ -8,110 +8,46 @@ import BottomDrawer from './components/BottomDrawer.vue';
 import KmzInspectorModal from './components/KmzInspectorModal.vue';
 import ToastOverlay from './components/ToastOverlay.vue';
 import {
-  cancelActiveGizmoDrag,
-  deleteSelectedWaypoint,
-  exitFpvIfActive,
-  flushPendingAutoSave,
-  initStudio,
-  interactionTool,
-  kmzModalOpen,
-  leftDrawerOpen,
-  redoMission,
-  rightDrawerOpen,
-  setTool,
-  syncDrawersToViewport,
-  undoMission,
-  workerClient,
+  cancelActiveGizmoDrag, deleteSelectedWaypoint, exitFpvIfActive, flushPendingAutoSave,
+  initStudio, interactionTool, kmzModalOpen, leftDrawerOpen, redoMission,
+  rightDrawerOpen, setTool, syncDrawersToViewport, undoMission, workerClient,
 } from './store/studioStore';
 import { destroySdkBridge, initSdkBridge } from './bridge/sdkBridge';
 
-function closeMobileDrawers(): void {
-  leftDrawerOpen.value = false;
-  rightDrawerOpen.value = false;
+const NATIVE_UNDO_INPUTS = new Set(['text', 'url', 'search', 'email']);
+
+const closeMobileDrawers = () => { leftDrawerOpen.value = rightDrawerOpen.value = false; };
+const handlePageHide = () => { void flushPendingAutoSave(); };
+
+function isFormControl(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable);
 }
 
-function isFormControlElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable
-  );
-}
-
-/**
- * Only free-text inputs (`text`, `url`, `search`, `textarea`, `contenteditable`)
- * use native browser text Undo; range sliders, number inputs, selects, and switches
- * route `Cmd/Ctrl+Z` directly to `undoMission()` / `redoMission()`.
- */
 function usesNativeTextUndo(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.tagName === 'TEXTAREA' || target.isContentEditable) return true;
-  if (target.tagName === 'INPUT') {
-    const type = ((target as HTMLInputElement).type || 'text').toLowerCase();
-    return type === 'text' || type === 'url' || type === 'search' || type === 'email';
-  }
-  return false;
+  return target.tagName === 'INPUT' && NATIVE_UNDO_INPUTS.has(((target as HTMLInputElement).type || 'text').toLowerCase());
 }
 
-function handlePageHide(): void {
-  void flushPendingAutoSave();
+function handleEscape(): boolean {
+  if (cancelActiveGizmoDrag(true)) return true;
+  if (kmzModalOpen.value) { kmzModalOpen.value = false; return true; }
+  if (interactionTool.value !== 'select') { setTool('select'); return true; }
+  return exitFpvIfActive();
 }
 
 function handleGlobalKeyDown(ev: KeyboardEvent): void {
-  // Escape always works to cancel active 3D ENU gizmo drag, close modal, cancel draw/pick tool, or exit FPV
-  if (ev.key === 'Escape') {
-    if (cancelActiveGizmoDrag(true)) {
-      ev.preventDefault();
-      return;
-    }
-    if (kmzModalOpen.value) {
-      kmzModalOpen.value = false;
-      ev.preventDefault();
-      return;
-    }
-    if (interactionTool.value !== 'select') {
-      setTool('select');
-      ev.preventDefault();
-      return;
-    }
-    if (exitFpvIfActive()) {
-      ev.preventDefault();
-      return;
-    }
-    return;
-  }
-
-  const mod = ev.metaKey || ev.ctrlKey;
-  if (mod && ev.key.toLowerCase() === 'z') {
+  if (ev.key === 'Escape') { if (handleEscape()) ev.preventDefault(); return; }
+  const key = ev.key.toLowerCase();
+  if ((ev.metaKey || ev.ctrlKey) && (key === 'z' || key === 'y')) {
     if (usesNativeTextUndo(ev.target)) return;
     ev.preventDefault();
-    if (ev.shiftKey) {
-      redoMission();
-    } else {
-      undoMission();
-    }
+    if (key === 'y' || ev.shiftKey) redoMission();
+    else undoMission();
     return;
   }
-
-  if (mod && ev.key.toLowerCase() === 'y') {
-    if (usesNativeTextUndo(ev.target)) return;
+  if (!isFormControl(ev.target) && (ev.key === 'Delete' || ev.key === 'Backspace') && !kmzModalOpen.value && deleteSelectedWaypoint()) {
     ev.preventDefault();
-    redoMission();
-    return;
-  }
-
-  // Never intercept Delete/Backspace inside any form control (including number inputs)
-  if (isFormControlElement(ev.target)) {
-    return;
-  }
-
-  if ((ev.key === 'Delete' || ev.key === 'Backspace') && !kmzModalOpen.value) {
-    if (deleteSelectedWaypoint()) {
-      ev.preventDefault();
-    }
   }
 }
 
@@ -137,24 +73,15 @@ onUnmounted(() => {
 <template>
   <div class="studio-shell">
     <TopHeader />
-
     <div class="studio-body">
-      <div
-        class="drawer-backdrop"
-        :class="{ visible: leftDrawerOpen || rightDrawerOpen }"
-        @click="closeMobileDrawers"
-      />
-
+      <div class="drawer-backdrop" :class="{ visible: leftDrawerOpen || rightDrawerOpen }" @click="closeMobileDrawers" />
       <LeftSidebar />
-
       <main class="studio-center">
         <CesiumViewport />
         <BottomDrawer />
       </main>
-
       <RightInspector />
     </div>
-
     <KmzInspectorModal />
     <ToastOverlay />
   </div>

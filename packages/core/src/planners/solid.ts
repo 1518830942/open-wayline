@@ -1,336 +1,125 @@
 import { computeCameraFootprintSize } from '../fov.js';
 import {
-  bearingDeg,
-  bufferPolygonEnu,
-  createEnuFrame,
-  isValidWgs84Coord,
-  normalizeHeadingDeg,
-  polygonCentroid,
-  polygonSignedAreaEnu,
-  radToDeg,
-  type Point2D,
+  bufferPolygonEnu, createEnuFrame, isValidWgs84Coord, normalizeHeadingDeg,
+  polygonCentroid, polygonSignedAreaEnu, radToDeg, type Point2D,
 } from '../geodesy.js';
-import type {
-  DroneProfile,
-  GeoPoint2D,
-  GeoPoint3D,
-  Mission,
-  SolidOrbitParams,
-  WaylineSegment,
-  Waypoint,
-} from '../types.js';
+import type { DroneProfile, Mission, WaylineSegment, Waypoint } from '../types.js';
 import { generatePolygonSweepEnu } from './area.js';
 import {
-  MAX_PLANNED_WAYPOINTS,
-  filterValidGeoPoints,
-  sanitizePositiveSpeed,
-} from './limits.js';
-import type { PlannerOutput } from './waypoint.js';
+  MAX_PLANNED_WAYPOINTS, clamp, clampOverlap, clampPitch, computeOverlapSpacing,
+  emitEnuLegWaypoints, filterValidGeoPoints, finiteOr, posFinite,
+  pushCappedWaypoint, pushSegmentIfNonEmpty, round2, sanitizePositiveSpeed, type PlannerOutput,
+} from './common.js';
 
-export function planSolidOrbitMission(
-  mission: Mission,
-  drone: DroneProfile,
-): PlannerOutput {
+export function planSolidOrbitMission(mission: Mission, drone: DroneProfile): PlannerOutput {
   const warnings: string[] = [];
-  const params: SolidOrbitParams | undefined = mission.solidParams;
+  const params = mission.solidParams;
   if (!params) {
     warnings.push('Solid orbit mission requires solidParams.');
     return { waypoints: [], segments: [], warnings };
   }
 
-  const shape =
-    mission.type === 'mappingCylinder'
-      ? 'cylinder'
-      : mission.type === 'mappingPrism'
-        ? 'prism'
-        : params.shape;
-
+  const shape = mission.type === 'mappingCylinder' ? 'cylinder' : mission.type === 'mappingPrism' ? 'prism' : params.shape;
   const validFootprint = filterValidGeoPoints(params.footprint, 'solid prism footprint', warnings);
-  const hasValidCenter = params.center && isValidWgs84Coord(params.center.lng, params.center.lat);
-  if (!hasValidCenter && validFootprint.length < 3) {
+  const hasCenter = params.center && isValidWgs84Coord(params.center.lng, params.center.lat);
+  if (!hasCenter && validFootprint.length < 3) {
     warnings.push('Solid orbit mission requires a valid center coordinate or 3+ vertex footprint.');
     return { waypoints: [], segments: [], warnings };
   }
 
-  const standoffM = Math.max(3, Number.isFinite(params.standoffDistanceM) ? params.standoffDistanceM : 15);
-  const bottomH = Number.isFinite(params.bottomHeightM) ? params.bottomHeightM : 15;
-  const topH = Math.max(bottomH + 2, Number.isFinite(params.topHeightM) ? params.topHeightM : bottomH + 30);
+  const standoffM = Math.max(3, finiteOr(params.standoffDistanceM, 15));
+  const bottomH = finiteOr(params.bottomHeightM, 15);
+  const topH = Math.max(bottomH + 2, finiteOr(params.topHeightM, bottomH + 30));
   const heightSpan = topH - bottomH;
-
-  const frontOverlap = Math.min(95, Math.max(10, Number.isFinite(params.frontOverlapPct) ? params.frontOverlapPct : 75));
-  const sideOverlap = Math.min(95, Math.max(10, Number.isFinite(params.sideOverlapPct) ? params.sideOverlapPct : 70));
-
-  const footprint = computeCameraFootprintSize(standoffM, drone.camera);
-  const horizStepM = Math.max(2, footprint.widthM * (1 - frontOverlap / 100));
-  const layerStepM = Math.max(
-    2,
-    params.layerIntervalM && Number.isFinite(params.layerIntervalM) && params.layerIntervalM > 0
-      ? params.layerIntervalM
-      : footprint.heightM * (1 - sideOverlap / 100),
-  );
-
-  const numLayers = Math.max(2, Math.min(500, Math.ceil(heightSpan / layerStepM) + 1));
+  const frontOv = clampOverlap(params.frontOverlapPct, 75), sideOv = clampOverlap(params.sideOverlapPct, 70);
+  const fp = computeCameraFootprintSize(standoffM, drone.camera);
+  const horizStepM = Math.max(2, fp.widthM * (1 - frontOv / 100));
+  const layerStepM = Math.max(2, posFinite(params.layerIntervalM, fp.heightM * (1 - sideOv / 100)));
+  const numLayers = clamp(Math.ceil(heightSpan / layerStepM) + 1, 2, 500);
   const speedMs = sanitizePositiveSpeed(
-    mission.config.globalSpeedMs,
-    drone.flight.defaultSpeedMs,
-    Math.min(6, drone.flight.maxHorizontalSpeedMs),
-    warnings,
-    'solid orbit speed',
+    mission.config.globalSpeedMs, drone.flight.defaultSpeedMs, Math.min(6, drone.flight.maxHorizontalSpeedMs), warnings, 'solid orbit speed',
   );
-  const rawPitch = Number.isFinite(params.gimbalPitchDeg) ? params.gimbalPitchDeg : -15;
-  const gimbalPitchDeg = Math.max(
-    drone.gimbal.minPitchDeg,
-    Math.min(drone.gimbal.maxPitchDeg, rawPitch),
-  );
+  const gimbalPitchDeg = clampPitch(params.gimbalPitchDeg, -15, drone);
 
-  const center =
-    shape === 'prism' && validFootprint.length >= 3
-      ? polygonCentroid(validFootprint)
-      : (hasValidCenter ? params.center : polygonCentroid(validFootprint));
-  const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
-  const frame = createEnuFrame(origin);
+  const center = shape === 'prism' && validFootprint.length >= 3
+    ? polygonCentroid(validFootprint)
+    : hasCenter ? params.center : polygonCentroid(validFootprint);
+  const frame = createEnuFrame({ lng: center.lng, lat: center.lat, alt: 0 });
 
-  interface RingStation {
-    pt: Point2D;
-    headingDeg: number;
-  }
-
-  const ringStations: RingStation[] = [];
+  const ringPts: Point2D[] = [];
   let roofPolygonEnu: Point2D[] = [];
 
   if (shape === 'cylinder' || validFootprint.length < 3) {
-    const baseRadius = Math.max(2, Number.isFinite(params.radiusM) ? params.radiusM : 20);
-    const orbitRadius = baseRadius + standoffM;
-    const circumference = 2 * Math.PI * orbitRadius;
-    const minSides = Math.max(8, Number.isFinite(params.sides) ? (params.sides ?? 12) : 12);
-    const stationCount = Math.max(minSides, Math.min(1000, Math.ceil(circumference / horizStepM)));
-
-    for (let i = 0; i < stationCount; i++) {
-      const angle = (params.clockwise ? 1 : -1) * ((2 * Math.PI * i) / stationCount);
-      const east = orbitRadius * Math.sin(angle);
-      const north = orbitRadius * Math.cos(angle);
-      const headingDeg = normalizeHeadingDeg(radToDeg(Math.atan2(-east, -north)));
-      ringStations.push({ pt: { east, north }, headingDeg });
+    const baseR = Math.max(2, finiteOr(params.radiusM, 20)), orbitR = baseR + standoffM;
+    const minSides = clamp(finiteOr(params.sides, 12), 8, 1000);
+    const count = clamp(Math.ceil((2 * Math.PI * orbitR) / horizStepM), minSides, 1000);
+    for (let i = 0; i < count; i++) {
+      const a = (params.clockwise ? 1 : -1) * ((2 * Math.PI * i) / count);
+      ringPts.push({ east: orbitR * Math.sin(a), north: orbitR * Math.cos(a) });
     }
-
-    const capSides = 16;
-    for (let i = 0; i < capSides; i++) {
-      const a = (2 * Math.PI * i) / capSides;
-      roofPolygonEnu.push({
-        east: baseRadius * Math.sin(a),
-        north: baseRadius * Math.cos(a),
-      });
+    for (let i = 0; i < 16; i++) {
+      const a = (2 * Math.PI * i) / 16;
+      roofPolygonEnu.push({ east: baseR * Math.sin(a), north: baseR * Math.cos(a) });
     }
   } else {
-    const baseEnu = validFootprint.map((p) => frame.toEnuXY(p.lng, p.lat));
-    roofPolygonEnu = baseEnu;
-    const buffered = bufferPolygonEnu(baseEnu, standoffM);
-    // Normalize buffered ring to canonical CCW before applying params.clockwise (C-11)
-    const ccwBuffered =
-      polygonSignedAreaEnu(buffered) >= 0 ? buffered : [...buffered].reverse();
-    const ordered = params.clockwise ? [...ccwBuffered].reverse() : ccwBuffered;
-
+    roofPolygonEnu = validFootprint.map((p) => frame.toEnuXY(p.lng, p.lat));
+    const buffered = bufferPolygonEnu(roofPolygonEnu, standoffM);
+    const ccw = polygonSignedAreaEnu(buffered) >= 0 ? buffered : [...buffered].reverse();
+    const ordered = params.clockwise ? [...ccw].reverse() : ccw;
     for (let i = 0; i < ordered.length; i++) {
-      const a = ordered[i];
-      const b = ordered[(i + 1) % ordered.length];
-      const edgeLen = Math.hypot(b.east - a.east, b.north - a.north);
-      const steps = Math.max(1, Math.min(500, Math.ceil(edgeLen / horizStepM)));
+      const a = ordered[i], b = ordered[(i + 1) % ordered.length];
+      const steps = clamp(Math.ceil(Math.hypot(b.east - a.east, b.north - a.north) / horizStepM), 1, 500);
       for (let s = 0; s < steps; s++) {
-        const frac = s / steps;
-        const pt: Point2D = {
-          east: a.east + (b.east - a.east) * frac,
-          north: a.north + (b.north - a.north) * frac,
-        };
-        const headingDeg = normalizeHeadingDeg(radToDeg(Math.atan2(-pt.east, -pt.north)));
-        ringStations.push({ pt, headingDeg });
+        const f = s / steps;
+        ringPts.push({ east: a.east + (b.east - a.east) * f, north: a.north + (b.north - a.north) * f });
       }
     }
   }
 
-  const waypoints: Waypoint[] = [];
-  const segments: WaylineSegment[] = [];
+  const stationGeos = ringPts.map((pt) => frame.toWgs84XY(pt.east, pt.north));
+  const stationHeadings = ringPts.map((pt) => round2(normalizeHeadingDeg(radToDeg(Math.atan2(-pt.east, -pt.north)))));
+  const ringPrefix = shape === 'cylinder' ? 'Cylinder Ring ' : 'Prism Ring ';
+  const waypoints: Waypoint[] = [], segments: WaylineSegment[] = [];
   let truncated = false;
 
-  const stationGeos = ringStations.map((st) =>
-    frame.toWgs84XY(st.pt.east, st.pt.north),
-  );
-  const stationHeadings = ringStations.map((st) =>
-    Number(st.headingDeg.toFixed(2)),
-  );
-  const ringLabelPrefix = shape === 'cylinder' ? 'Cylinder Ring ' : 'Prism Ring ';
-
   for (let lIdx = 0; lIdx < numLayers && !truncated; lIdx++) {
-    const altM = bottomH + (lIdx / (numLayers - 1)) * heightSpan;
-    const roundedAlt = Number(altM.toFixed(2));
-    const ringLabel = `${ringLabelPrefix}${lIdx + 1}`;
+    const altM = bottomH + (lIdx / (numLayers - 1)) * heightSpan, roundedAlt = round2(altM);
     const segStart = waypoints.length;
-
-    for (let sIdx = 0; sIdx < ringStations.length; sIdx++) {
-      if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
-        truncated = true;
-        break;
-      }
-      const geo = stationGeos[sIdx];
-      const idx = waypoints.length;
-
+    const layerLabel = `${ringPrefix}${lIdx + 1}`;
+    for (let sIdx = 0; sIdx < stationGeos.length; sIdx++) {
+      if (waypoints.length >= MAX_PLANNED_WAYPOINTS) { truncated = true; break; }
+      const idx = waypoints.length, sg = stationGeos[sIdx];
       waypoints.push({
-        id: `solid_l${lIdx}_s${sIdx}`,
-        index: idx,
-        lng: geo.lng,
-        lat: geo.lat,
-        alt: roundedAlt,
-        speedMs,
-        useGlobalSpeed: false,
-        headingDeg: stationHeadings[sIdx],
-        headingMode: 'smoothTransition',
-        gimbalPitchDeg,
-        turnMode: 'toPointAndStopWithDiscontinuityCurvature',
-        useStraightLine: true,
+        id: `solid_l${lIdx}_s${sIdx}`, index: idx, lng: sg.lng, lat: sg.lat, alt: roundedAlt,
+        speedMs, useGlobalSpeed: false, headingDeg: stationHeadings[sIdx], headingMode: 'smoothTransition',
+        gimbalPitchDeg, turnMode: 'toPointAndStopWithDiscontinuityCurvature', useStraightLine: true,
         poiPoint: { lng: center.lng, lat: center.lat, alt: roundedAlt },
-        actions: [{ id: `act_solid_${idx}`, type: 'takePhoto' }],
-        passIndex: lIdx,
-        label: ringLabel,
+        actions: [{ id: `act_solid_${idx}`, type: 'takePhoto' }], passIndex: lIdx, label: layerLabel,
       });
     }
-
-    if (waypoints.length > segStart) {
-      segments.push({
-        startIndex: segStart,
-        endIndex: waypoints.length - 1,
-        label: `Orbit Layer ${lIdx + 1} (${altM.toFixed(0)}m)`,
-        passIndex: lIdx,
-      });
-    }
+    pushSegmentIfNonEmpty(segments, segStart, waypoints.length, `Orbit Layer ${lIdx + 1} (${altM.toFixed(0)}m)`, lIdx);
   }
 
   if (params.includeTopCap && roofPolygonEnu.length >= 3 && !truncated) {
-    const capOffset = Math.max(5, Number.isFinite(params.topCapAltitudeOffsetM) ? params.topCapAltitudeOffsetM : 15);
-    const capAlt = topH + capOffset;
-    const capFootprint = computeCameraFootprintSize(capOffset, drone.camera);
-    const capSpacing = Math.max(2, capFootprint.widthM * (1 - sideOverlap / 100));
-    const capPhotoStep = Math.max(2, capFootprint.heightM * (1 - frontOverlap / 100));
-
-    const remaining = MAX_PLANNED_WAYPOINTS - waypoints.length;
+    const capOffset = Math.max(5, finiteOr(params.topCapAltitudeOffsetM, 15));
+    const { trackSpacingM, photoSpacingM } = computeOverlapSpacing(capOffset, frontOv, sideOv, drone.camera, 75, 70, 2, 2);
     const { legs, truncated: capTrunc } = generatePolygonSweepEnu(
-      roofPolygonEnu,
-      0,
-      capSpacing,
-      capPhotoStep,
-      remaining,
-      false,
+      roofPolygonEnu, 0, trackSpacingM, photoSpacingM, MAX_PLANNED_WAYPOINTS - waypoints.length, false,
     );
     if (capTrunc) truncated = true;
-    const capStart = waypoints.length;
-    const roundedCapAlt = Number(capAlt.toFixed(2));
-    const scratchCap0: GeoPoint2D = { lng: 0, lat: 0 };
-    const scratchCap1: GeoPoint2D = { lng: 0, lat: 0 };
-
+    const capStart = waypoints.length, roundedCapAlt = round2(topH + capOffset);
     for (let lIdx = 0; lIdx < legs.length; lIdx++) {
-      const leg = legs[lIdx];
-      if (leg.length === 2) {
-        if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
-          truncated = true;
-          break;
-        }
-        frame.toWgs84XYInto(leg[0].east, leg[0].north, scratchCap0);
-        frame.toWgs84XYInto(leg[1].east, leg[1].north, scratchCap1);
-        const capHeading = Number(
-          normalizeHeadingDeg(bearingDeg(scratchCap0, scratchCap1)).toFixed(2),
-        );
-        const idx0 = waypoints.length;
-        waypoints.push({
-          id: `solid_cap_${lIdx}_0`,
-          index: idx0,
-          lng: scratchCap0.lng,
-          lat: scratchCap0.lat,
-          alt: roundedCapAlt,
-          speedMs,
-          useGlobalSpeed: false,
-          headingDeg: capHeading,
-          headingMode: 'followWayline',
-          gimbalPitchDeg: -90,
-          turnMode: 'toPointAndStopWithDiscontinuityCurvature',
-          useStraightLine: true,
-          actions: [{ id: `act_cap_${idx0}`, type: 'takePhoto' }],
-          passIndex: numLayers,
-          label: 'Roof Top-Cap Nadir',
-        });
-        if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
-          truncated = true;
-        } else {
-          const idx1 = waypoints.length;
-          waypoints.push({
-            id: `solid_cap_${lIdx}_1`,
-            index: idx1,
-            lng: scratchCap1.lng,
-            lat: scratchCap1.lat,
-            alt: roundedCapAlt,
-            speedMs,
-            useGlobalSpeed: false,
-            headingDeg: capHeading,
-            headingMode: 'followWayline',
-            gimbalPitchDeg: -90,
-            turnMode: 'toPointAndStopWithDiscontinuityCurvature',
-            useStraightLine: true,
-            actions: [{ id: `act_cap_${idx1}`, type: 'takePhoto' }],
-            passIndex: numLayers,
-            label: 'Roof Top-Cap Nadir',
-          });
-        }
-      } else {
-        const legGeos = leg.map((pt) => frame.toWgs84XY(pt.east, pt.north));
-        for (let ptIdx = 0; ptIdx < legGeos.length; ptIdx++) {
-          if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
-            truncated = true;
-            break;
-          }
-          const geo = legGeos[ptIdx];
-          const nextGeo = legGeos[ptIdx + 1];
-          const prevGeo = legGeos[ptIdx - 1];
-          let headingDeg = 0;
-          if (nextGeo) {
-            headingDeg = bearingDeg(geo, nextGeo);
-          } else if (prevGeo) {
-            headingDeg = bearingDeg(prevGeo, geo);
-          }
-
-          const idx = waypoints.length;
-          waypoints.push({
-            id: `solid_cap_${lIdx}_${ptIdx}`,
-            index: idx,
-            lng: geo.lng,
-            lat: geo.lat,
-            alt: roundedCapAlt,
-            speedMs,
-            useGlobalSpeed: false,
-            headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),
-            headingMode: 'followWayline',
-            gimbalPitchDeg: -90,
-            turnMode: 'toPointAndStopWithDiscontinuityCurvature',
-            useStraightLine: true,
-            actions: [{ id: `act_cap_${idx}`, type: 'takePhoto' }],
-            passIndex: numLayers,
-            label: 'Roof Top-Cap Nadir',
-          });
-        }
-      }
+      if (emitEnuLegWaypoints({
+        frame, leg: legs[lIdx], waypoints, alt: roundedCapAlt, speedMs, useGlobalSpeed: false,
+        gimbalPitchDeg: -90, turnMode: 'toPointAndStopWithDiscontinuityCurvature',
+        passIndex: numLayers, label: 'Roof Top-Cap Nadir',
+        makeId: (ptIdx) => `solid_cap_${lIdx}_${ptIdx}`,
+        makeActions: (_ptIdx, wpIdx) => [{ id: `act_cap_${wpIdx}`, type: 'takePhoto' }],
+      })) { truncated = true; break; }
     }
-
-    if (waypoints.length > capStart) {
-      segments.push({
-        startIndex: capStart,
-        endIndex: waypoints.length - 1,
-        label: 'Roof Top-Cap Nadir',
-        passIndex: numLayers,
-      });
-    }
+    pushSegmentIfNonEmpty(segments, capStart, waypoints.length, 'Roof Top-Cap Nadir', numLayers);
   }
 
-  if (truncated) {
-    warnings.push(
-      `Solid orbit mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated.`,
-    );
-  }
-
+  if (truncated) warnings.push(`Solid orbit mission exceeded the ${MAX_PLANNED_WAYPOINTS}-waypoint limit and was truncated.`);
   return { waypoints, segments, warnings };
 }

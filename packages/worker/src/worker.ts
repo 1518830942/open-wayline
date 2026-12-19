@@ -1,9 +1,6 @@
 import { executeWorkerTask } from './executor.js';
-import type { WorkerRequest, WorkerResponse } from './protocol.js';
-import {
-  packCompileKmzResultToSoA,
-  packCompiledWaylineToSoA,
-} from './soaCodec.js';
+import type { WorkerRequest, WorkerResponse, WorkerResultMap } from './protocol.js';
+import { packCompileKmzResultToSoA, packCompiledWaylineToSoA } from './soaCodec.js';
 
 export { executeWorkerTask };
 
@@ -14,52 +11,24 @@ const workerScope = globalThis as unknown as {
   document?: unknown;
 };
 
-if (
-  typeof workerScope.postMessage === 'function' &&
-  typeof workerScope.document === 'undefined'
-) {
+if (typeof workerScope.postMessage === 'function' && typeof workerScope.document === 'undefined') {
   workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     const req = event.data;
     if (!req || typeof req.id !== 'number') return;
     try {
-      const { result, transferables } = await executeWorkerTask(
-        req.method,
-        req.payload,
-      );
+      const { result, transferables } = await executeWorkerTask(req.method, req.payload);
+      let wireResult: unknown = result;
+      let wireTransfer = transferables;
       if (req.method === 'plan') {
-        const packed = packCompiledWaylineToSoA(
-          result as Awaited<ReturnType<typeof executeWorkerTask<'plan'>>>['result'],
-        );
-        workerScope.postMessage!(
-          {
-            id: req.id,
-            ok: true,
-            result: packed.envelope,
-          },
-          [packed.slabBuffer],
-        );
-        return;
+        const packed = packCompiledWaylineToSoA(result as WorkerResultMap['plan']);
+        wireResult = packed.envelope;
+        wireTransfer = [packed.slabBuffer];
+      } else if (req.method === 'compileKmz') {
+        const packed = packCompileKmzResultToSoA(result as WorkerResultMap['compileKmz']);
+        wireResult = packed.envelope;
+        wireTransfer = packed.transferables;
       }
-      if (req.method === 'compileKmz') {
-        const packedKmz = packCompileKmzResultToSoA(
-          result as Awaited<ReturnType<typeof executeWorkerTask<'compileKmz'>>>['result'],
-        );
-        workerScope.postMessage!(
-          {
-            id: req.id,
-            ok: true,
-            result: packedKmz.envelope,
-          },
-          packedKmz.transferables,
-        );
-        return;
-      }
-      const response: WorkerResponse = {
-        id: req.id,
-        ok: true,
-        result,
-      };
-      workerScope.postMessage!(response, transferables);
+      workerScope.postMessage!({ id: req.id, ok: true, result: wireResult } as WorkerResponse, wireTransfer);
     } catch (err) {
       const response: WorkerResponse = {
         id: req.id,

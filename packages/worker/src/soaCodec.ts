@@ -1,1066 +1,407 @@
 import type {
-  CompileKmzResult,
-  CompiledWayline,
-  DjiComplianceReport,
-  DroneProfile,
-  ElevationSample,
-  FlightStats,
-  MissionType,
-  SafetyReport,
-  SegmentActionTrigger,
-  WaylineSegment,
-  Waypoint,
-  WaypointAction,
-  WaypointActionType,
-  WaypointHeadingMode,
-  WaypointTurnMode,
-  WpmlTemplateType,
+  CompileKmzResult, CompiledWayline, ElevationSample, FlightStats,
+  SegmentActionTrigger, WaylineSegment, Waypoint, WaypointAction,
+  WaypointActionType, WaypointHeadingMode, WaypointTurnMode,
 } from '@open-wayline/core';
 
-export const PACKED_ELEVATION_PROFILE_SYMBOL = Symbol.for(
-  'openwayline.packedElevationProfileF64',
-);
-
-const HEADING_MODES: readonly (WaypointHeadingMode | undefined)[] = [
-  undefined,
-  'followWayline',
-  'manually',
-  'fixed',
-  'smoothTransition',
-  'towardPOI',
-];
-
-const HEADING_MODE_TO_CODE: Record<WaypointHeadingMode, number> = {
-  followWayline: 1,
-  manually: 2,
-  fixed: 3,
-  smoothTransition: 4,
-  towardPOI: 5,
-};
-
-const TURN_MODES: readonly (WaypointTurnMode | undefined)[] = [
-  undefined,
-  'toPointAndStopWithDiscontinuityCurvature',
-  'toPointAndStopWithContinuityCurvature',
-  'toPointAndPassWithContinuityCurvature',
-  'coordinateTurn',
-];
-
-const TURN_MODE_TO_CODE: Record<WaypointTurnMode, number> = {
-  toPointAndStopWithDiscontinuityCurvature: 1,
-  toPointAndStopWithContinuityCurvature: 2,
-  toPointAndPassWithContinuityCurvature: 3,
-  coordinateTurn: 4,
-};
-
-const ACTION_TYPES: readonly (WaypointActionType | undefined)[] = [
-  undefined,
-  'takePhoto',
-  'startRecord',
-  'stopRecord',
-  'focus',
-  'zoom',
-  'customDirName',
-  'gimbalRotate',
-  'gimbalEvenlyRotate',
-  'rotateYaw',
-  'hover',
-  'accurateShoot',
-  'orientedShoot',
-  'panoShot',
-  'recordPointCloud',
-];
-
-const ACTION_TYPE_TO_CODE: Record<WaypointActionType, number> = {
-  takePhoto: 1,
-  startRecord: 2,
-  stopRecord: 3,
-  focus: 4,
-  zoom: 5,
-  customDirName: 6,
-  gimbalRotate: 7,
-  gimbalEvenlyRotate: 8,
-  rotateYaw: 9,
-  hover: 10,
-  accurateShoot: 11,
-  orientedShoot: 12,
-  panoShot: 13,
-  recordPointCloud: 14,
-};
-
-type PanoMode = NonNullable<WaypointAction['panoMode']>;
-const PANO_MODES: readonly (PanoMode | undefined)[] = [
-  undefined,
-  'panoShot_360',
-  'panoShot_180',
-  'panoShot_wide',
-];
-const PANO_MODE_TO_CODE: Record<PanoMode, number> = {
-  panoShot_360: 1,
-  panoShot_180: 2,
-  panoShot_wide: 3,
-};
-
-type OrientedPhotoMode = NonNullable<WaypointAction['orientedPhotoMode']>;
-const ORIENTED_MODES: readonly (OrientedPhotoMode | undefined)[] = [
-  undefined,
-  'normalPhoto',
-  'lowLightSmartShooting',
-];
-const ORIENTED_MODE_TO_CODE: Record<OrientedPhotoMode, number> = {
-  normalPhoto: 1,
-  lowLightSmartShooting: 2,
-};
-
-// Waypoint bitmask flags (fits inside 22 bits of int32)
-const WP_HAS_ELLIPSOID_ALT = 1 << 0;
-const WP_HAS_EGM96_ALT = 1 << 1;
-const WP_HAS_GROUND_ALT = 1 << 2;
-const WP_HAS_SPEED_MS = 1 << 3;
-const WP_HAS_USE_GLOBAL_SPEED = 1 << 4;
-const WP_VAL_USE_GLOBAL_SPEED = 1 << 5;
-const WP_HAS_HEADING_DEG = 1 << 6;
-// bits 7..9: headingMode code (0..5)
-const WP_HEADING_MODE_SHIFT = 7;
-const WP_HAS_GIMBAL_PITCH = 1 << 10;
-const WP_HAS_GIMBAL_YAW = 1 << 11;
-// bits 12..14: turnMode code (0..4)
-const WP_TURN_MODE_SHIFT = 12;
-const WP_HAS_TURN_DAMPING = 1 << 15;
-const WP_HAS_USE_STRAIGHT = 1 << 16;
-const WP_VAL_USE_STRAIGHT = 1 << 17;
-const WP_HAS_PASS_INDEX = 1 << 18;
-const WP_HAS_POI = 1 << 19;
-const WP_HAS_LABEL = 1 << 20;
-
-const WP_ENUM_BITS_MASK = (7 << WP_HEADING_MODE_SHIFT) | (7 << WP_TURN_MODE_SHIFT);
-const WP_COMMON_SURVEY_MASK =
-  WP_HAS_ELLIPSOID_ALT |
-  WP_HAS_EGM96_ALT |
-  WP_HAS_GROUND_ALT |
-  WP_HAS_SPEED_MS |
-  WP_HAS_HEADING_DEG |
-  WP_HAS_GIMBAL_PITCH |
-  WP_HAS_PASS_INDEX;
-
-// Action bitmask flags
-const ACT_TYPE_MASK = 31;
-const ACT_HAS_PITCH = 1 << 5;
-const ACT_HAS_YAW = 1 << 6;
-const ACT_HAS_ROLL = 1 << 7;
-const ACT_HAS_HEADING = 1 << 8;
-const ACT_HAS_FOCAL = 1 << 9;
-const ACT_HAS_ZOOM = 1 << 10;
-const ACT_HAS_HOVER = 1 << 11;
-const ACT_HAS_USE_FOCAL = 1 << 12;
-const ACT_VAL_USE_FOCAL = 1 << 13;
-const ACT_PANO_SHIFT = 14; // 2 bits (14..15)
-const ACT_ORIENTED_SHIFT = 16; // 2 bits (16..17)
-const ACT_HAS_EXTRA = 1 << 18;
-
-// Trigger flags
-const TRIG_TYPE_TIMING = 1 << 0; // 0 = multipleDistance, 1 = multipleTiming
-const TRIG_HAS_PASS_INDEX = 1 << 1;
-
-const WP_NUM_STRIDE = 11;
-const WP_INT_STRIDE = 4;
-const ACT_NUM_STRIDE = 7;
-const TRIG_INT_STRIDE = 4; // [startIndex, endIndex, passIndex, trigFlags]
+export const PACKED_ELEVATION_PROFILE_SYMBOL = Symbol.for('openwayline.packedElevationProfileF64');
 export const ELEV_SAMPLE_STRIDE = 8;
 
-export interface SequentialIdPattern {
-  prefix: string;
-  start: number;
+function makeEnum<T extends string>(items: readonly T[]) {
+  const toCode = Object.create(null) as Record<T, number>;
+  for (let i = 0; i < items.length; i += 1) toCode[items[i]!] = i + 1;
+  return { list: [undefined, ...items] as readonly (T | undefined)[], toCode };
 }
 
+const HEADING_ENUM = makeEnum<WaypointHeadingMode>(['followWayline', 'manually', 'fixed', 'smoothTransition', 'towardPOI']);
+const TURN_ENUM = makeEnum<WaypointTurnMode>([
+  'toPointAndStopWithDiscontinuityCurvature', 'toPointAndStopWithContinuityCurvature',
+  'toPointAndPassWithContinuityCurvature', 'coordinateTurn',
+]);
+const ACTION_ENUM = makeEnum<WaypointActionType>([
+  'takePhoto', 'startRecord', 'stopRecord', 'focus', 'zoom', 'customDirName',
+  'gimbalRotate', 'gimbalEvenlyRotate', 'rotateYaw', 'hover',
+  'accurateShoot', 'orientedShoot', 'panoShot', 'recordPointCloud',
+]);
+const PANO_ENUM = makeEnum<NonNullable<WaypointAction['panoMode']>>(['panoShot_360', 'panoShot_180', 'panoShot_wide']);
+const ORIENTED_ENUM = makeEnum<NonNullable<WaypointAction['orientedPhotoMode']>>(['normalPhoto', 'lowLightSmartShooting']);
+
+// Declarative optional field tables mapped 1:1 to contiguous bitmask bits and Float64 slots
+const WP_OPT_NUMS = [
+  'ellipsoidAlt', 'egm96Alt', 'groundAlt', 'speedMs',
+  'headingDeg', 'gimbalPitchDeg', 'gimbalYawDeg', 'turnDampingDistM',
+] as const;
+const ACT_OPT_NUMS = [
+  'gimbalPitchDeg', 'gimbalYawDeg', 'gimbalRollDeg',
+  'aircraftHeadingDeg', 'focalLengthMm', 'zoomRatio', 'hoverTimeSec',
+] as const;
+const ACT_EXTRA_KEYS = [
+  'fileSuffix', 'directoryName', 'payloadLensIndex', 'useGlobalPayloadLensIndex',
+  'imageWidthPx', 'imageHeightPx', 'afPos', 'focusX', 'focusY',
+] as const;
+
+// Bitmask layout: WP 0..7=WP_OPT_NUMS, 8..10=headingMode, 11..13=turnMode, 14..20=bools/meta
+const WP = {
+  hmShift: 8, tmShift: 11, enumBits: (7 << 8) | (7 << 11),
+  hasGlobalSpeed: 1 << 14, valGlobalSpeed: 1 << 15, hasStraight: 1 << 16, valStraight: 1 << 17,
+  hasPassIdx: 1 << 18, hasPoi: 1 << 19, hasLabel: 1 << 20, surveyMask: 0x3f | (1 << 18),
+} as const;
+// Action bits: 0..4=type, 5..11=ACT_OPT_NUMS, 12..13=useFocalFactor, 14..17=enums, 18=extra
+const ACT = {
+  typeMask: 31, numShift: 5, hasUseFocal: 1 << 12, valUseFocal: 1 << 13,
+  panoShift: 14, orientedShift: 16, hasExtra: 1 << 18,
+} as const;
+const TRIG_TYPE_TIMING = 1 << 0;
+const TRIG_HAS_PASS_INDEX = 1 << 1;
+const STRIDE = { wpN: 11, wpI: 4, actN: 7, trigI: 4 } as const;
+
+export interface SequentialIdPattern { prefix: string; start: number; }
 export interface PackedWaylineSegmentMeta {
-  startIndex: number;
-  endIndex: number;
-  label?: string;
-  passIndex?: number;
-  /** -1 when segment.actionTriggers is undefined; >= 0 count of packed triggers for this segment */
-  triggerCount: number;
+  startIndex: number; endIndex: number; label?: string; passIndex?: number; triggerCount: number;
 }
-
-export interface PackedFlightStatsMeta {
-  totalDistanceM: number;
-  horizontalDistanceM: number;
-  verticalDistanceM: number;
-  estimatedDurationSec: number;
-  waypointCount: number;
-  photoCount: number;
-  estimatedGsdCm: number;
-  areaSqm: number;
-  minAltitudeM: number;
-  maxAltitudeM: number;
-  minAglM: number;
-  estimatedBatteryPct: number;
-  recommendedBatteries: number;
-  batterySplitWaypointIndices: number[];
-  elevationSampleCount: number;
-}
-
-export interface PackedCompiledWaylineEnvelope {
+export interface PackedFlightStatsMeta extends Omit<FlightStats, 'elevationProfile'> { elevationSampleCount: number; }
+export interface PackedCompiledWaylineEnvelope
+  extends Pick<CompiledWayline, 'missionId' | 'missionType' | 'wpmlTemplateType' | 'drone' | 'safety' | 'warnings'> {
   __owSoA: 1;
   slabBuffer: ArrayBuffer;
   waypointCount: number;
-  /** Lightweight length descriptor (`{ length: waypointCount }`) for zero-array wire telemetry compatibility */
   waypoints: { length: number };
   totalActionCount: number;
-  topTriggerCount: number; // -1 when compiled.actionTriggers is undefined
+  topTriggerCount: number;
   totalPackedTriggers: number;
-  missionId: string;
-  missionType: MissionType;
-  wpmlTemplateType: WpmlTemplateType;
-  drone: DroneProfile;
   segmentsMeta: PackedWaylineSegmentMeta[];
   statsMeta: PackedFlightStatsMeta;
-  safety: SafetyReport;
-  warnings: string[];
-  wpIdSeq: SequentialIdPattern | null;
-  wpIds: string[] | null;
-  actIdSeq: SequentialIdPattern | null;
-  actIds: string[] | null;
-  poiCoords: number[] | null;
-  wpLabels: string[] | null;
+  wpIdSeq: SequentialIdPattern | null; wpIds: string[] | null;
+  actIdSeq: SequentialIdPattern | null; actIds: string[] | null;
+  poiCoords: number[] | null; wpLabels: string[] | null;
   actExtras: Array<Partial<WaypointAction>> | null;
 }
-
-export interface PackedCompileKmzEnvelope {
+export interface PackedCompileKmzEnvelope
+  extends Pick<CompileKmzResult, 'kmzBytes' | 'templateKml' | 'waylinesWpml' | 'djiCompliance'> {
   __owKmzSoA: 1;
-  kmzBytes: Uint8Array;
-  templateKml: string;
-  waylinesWpml: string;
   compiled: PackedCompiledWaylineEnvelope;
-  djiCompliance: DjiComplianceReport;
+}
+
+const packOptBool = (val: boolean | undefined, hasBit: number, valBit: number): number =>
+  val !== undefined ? hasBit | (val ? valBit : 0) : 0;
+
+const decodeSeqId = (seq: SequentialIdPattern | null, ids: string[] | null, idx: number): string =>
+  seq ? seq.prefix + (seq.start + idx) : ids![idx]!;
+
+function packOptNums(src: unknown, keys: readonly string[], dst: Float64Array, base: number, shift: number): number {
+  const rec = src as Record<string, number | undefined>;
+  let bits = 0;
+  for (let k = 0; k < keys.length; k += 1) {
+    const val = rec[keys[k]!];
+    if (val !== undefined) { bits |= 1 << (shift + k); dst[base + k] = val; }
+  }
+  return bits;
+}
+
+function unpackOptNums(dst: unknown, keys: readonly string[], src: Float64Array, base: number, flags: number, shift: number): void {
+  const rec = dst as Record<string, number>;
+  for (let k = 0; k < keys.length; k += 1) {
+    if (flags & (1 << (shift + k))) rec[keys[k]!] = src[base + k]!;
+  }
+}
+
+/** Allocates or binds TypedArray views over one 8-byte-aligned ArrayBuffer slab (Float64s first). */
+function bindSlab(wpCount: number, totalActions: number, totalTriggers: number, elevCount: number, existing?: ArrayBuffer) {
+  const wpN = wpCount * STRIDE.wpN, actN = totalActions * STRIDE.actN, elevN = elevCount * ELEV_SAMPLE_STRIDE;
+  const wpI = wpCount * STRIDE.wpI, trigI = totalTriggers * STRIDE.trigI;
+  const slabBuffer = existing ?? new ArrayBuffer((wpN + actN + totalTriggers + elevN) * 8 + (wpI + totalActions + trigI) * 4);
+  let off = 0;
+  const f64 = (n: number) => { const v = new Float64Array(slabBuffer, off, n); off += n * 8; return v; };
+  const i32 = (n: number) => { const v = new Int32Array(slabBuffer, off, n); off += n * 4; return v; };
+  return {
+    slabBuffer,
+    wpNums: f64(wpN), actNums: f64(actN), trigParams: f64(totalTriggers), elevNums: f64(elevN),
+    wpInts: i32(wpI), actFlags: i32(totalActions), trigInts: i32(trigI),
+  };
 }
 
 function tryParseTrailingIntId(id: string): SequentialIdPattern | null {
-  const len = id.length;
-  if (len === 0) return null;
-  let digitStart = len;
-  while (digitStart > 0) {
-    const ch = id.charCodeAt(digitStart - 1);
-    if (ch < 48 || ch > 57) break;
-    digitStart -= 1;
-  }
-  if (digitStart === len) return null;
-  const digitLen = len - digitStart;
-  if (digitLen > 1 && id.charCodeAt(digitStart) === 48) return null;
-  if (digitLen > 9) return null;
-  const start = Number(id.slice(digitStart));
-  if (!Number.isSafeInteger(start)) return null;
+  let d = id.length;
+  while (d > 0 && id.charCodeAt(d - 1) >= 48 && id.charCodeAt(d - 1) <= 57) d -= 1;
+  const dLen = id.length - d;
+  if (dLen === 0 || dLen > 9 || (dLen > 1 && id.charCodeAt(d) === 48)) return null;
+  const start = Number(id.slice(d));
+  return Number.isSafeInteger(start) ? { prefix: id.slice(0, d), start } : null;
+}
+
+function createSeqIdPacker(total: number) {
+  let seq: SequentialIdPattern | null = null;
+  let ids: string[] | null = null;
   return {
-    prefix: id.slice(0, digitStart),
-    start,
+    push(idx: number, id: string): void {
+      if (idx === 0) {
+        seq = tryParseTrailingIntId(id);
+        if (!seq) { ids = new Array<string>(total); ids[0] = id; }
+      } else if (seq) {
+        if (id !== seq.prefix + (seq.start + idx)) {
+          ids = new Array<string>(total);
+          for (let k = 0; k < idx; k += 1) ids[k] = seq.prefix + (seq.start + k);
+          seq = null;
+          ids[idx] = id;
+        }
+      } else if (ids) {
+        ids[idx] = id;
+      }
+    },
+    finish: () => ({ seq, ids }),
   };
 }
 
 function extractActionExtra(act: WaypointAction): Partial<WaypointAction> | null {
-  let extra: Partial<WaypointAction> | null = null;
-  if (act.fileSuffix !== undefined) {
-    extra = extra ?? {};
-    extra.fileSuffix = act.fileSuffix;
+  let extra: Record<string, unknown> | null = null;
+  for (let k = 0; k < ACT_EXTRA_KEYS.length; k += 1) {
+    const key = ACT_EXTRA_KEYS[k]!;
+    if (act[key] !== undefined) (extra ??= {})[key] = act[key];
   }
-  if (act.directoryName !== undefined) {
-    extra = extra ?? {};
-    extra.directoryName = act.directoryName;
-  }
-  if (act.payloadLensIndex !== undefined) {
-    extra = extra ?? {};
-    extra.payloadLensIndex = act.payloadLensIndex;
-  }
-  if (act.useGlobalPayloadLensIndex !== undefined) {
-    extra = extra ?? {};
-    extra.useGlobalPayloadLensIndex = act.useGlobalPayloadLensIndex;
-  }
-  if (act.targetPoint !== undefined) {
-    extra = extra ?? {};
-    extra.targetPoint = {
-      lng: act.targetPoint.lng,
-      lat: act.targetPoint.lat,
-      alt: act.targetPoint.alt,
-    };
-  }
-  if (act.imageWidthPx !== undefined) {
-    extra = extra ?? {};
-    extra.imageWidthPx = act.imageWidthPx;
-  }
-  if (act.imageHeightPx !== undefined) {
-    extra = extra ?? {};
-    extra.imageHeightPx = act.imageHeightPx;
-  }
-  if (act.afPos !== undefined) {
-    extra = extra ?? {};
-    extra.afPos = act.afPos;
-  }
-  if (act.focusX !== undefined) {
-    extra = extra ?? {};
-    extra.focusX = act.focusX;
-  }
-  if (act.focusY !== undefined) {
-    extra = extra ?? {};
-    extra.focusY = act.focusY;
-  }
-  return extra;
+  if (act.targetPoint !== undefined) (extra ??= {}).targetPoint = { ...act.targetPoint };
+  return extra as Partial<WaypointAction> | null;
 }
 
-/**
- * Packs a `CompiledWayline` (waypoints, actions, segment actionTriggers, and elevationProfile)
- * into a single contiguous 8-byte-aligned `ArrayBuffer` slab (`Transferable` zero-copy across
- * Worker `postMessage`) + tiny O(1)-sized metadata envelope.
- */
 export function packCompiledWaylineToSoA(compiled: CompiledWayline): {
   envelope: PackedCompiledWaylineEnvelope;
   slabBuffer: ArrayBuffer;
 } {
-  const waypoints = compiled.waypoints;
+  const { waypoints, segments, actionTriggers: topTriggers, missionId, missionType, wpmlTemplateType, drone, safety, warnings } = compiled;
   const wpCount = waypoints.length;
   const elevProfile = compiled.stats.elevationProfile;
   const elevCount = elevProfile.length;
 
   let wpActionCount = 0;
-  for (let i = 0; i < wpCount; i += 1) {
-    wpActionCount += waypoints[i]!.actions.length;
-  }
+  for (let i = 0; i < wpCount; i += 1) wpActionCount += waypoints[i]!.actions.length;
 
-  const topTriggers = compiled.actionTriggers;
   const topTriggerCount = topTriggers !== undefined ? topTriggers.length : -1;
-  let totalPackedTriggers = topTriggers !== undefined ? topTriggers.length : 0;
-
-  const segments = compiled.segments;
-  const segLen = segments.length;
-  const segmentsMeta = new Array<PackedWaylineSegmentMeta>(segLen);
-  for (let s = 0; s < segLen; s += 1) {
-    const seg = segments[s]!;
-    const st = seg.actionTriggers;
-    const tCount = st !== undefined ? st.length : -1;
-    if (tCount > 0) {
-      totalPackedTriggers += tCount;
-    }
-    const meta: PackedWaylineSegmentMeta = {
-      startIndex: seg.startIndex,
-      endIndex: seg.endIndex,
-      triggerCount: tCount,
-    };
+  let totalTriggers = topTriggers?.length ?? 0;
+  const segmentsMeta = segments.map((seg) => {
+    const triggerCount = seg.actionTriggers !== undefined ? seg.actionTriggers.length : -1;
+    if (triggerCount > 0) totalTriggers += triggerCount;
+    const meta: PackedWaylineSegmentMeta = { startIndex: seg.startIndex, endIndex: seg.endIndex, triggerCount };
     if (seg.label !== undefined) meta.label = seg.label;
     if (seg.passIndex !== undefined) meta.passIndex = seg.passIndex;
-    segmentsMeta[s] = meta;
-  }
+    return meta;
+  });
 
-  const totalActions = wpActionCount + totalPackedTriggers;
+  const totalActions = wpActionCount + totalTriggers;
+  const { slabBuffer, wpNums, actNums, trigParams, elevNums, wpInts, actFlags, trigInts } =
+    bindSlab(wpCount, totalActions, totalTriggers, elevCount);
 
-  // Single contiguous ArrayBuffer slab (all Float64Arrays first for guaranteed 8-byte alignment)
-  const wpNumsByteLen = wpCount * WP_NUM_STRIDE * 8;
-  const actNumsByteLen = totalActions * ACT_NUM_STRIDE * 8;
-  const trigParamsByteLen = totalPackedTriggers * 8;
-  const elevNumsByteLen = elevCount * ELEV_SAMPLE_STRIDE * 8;
-  const wpIntsByteLen = wpCount * WP_INT_STRIDE * 4;
-  const actFlagsByteLen = totalActions * 4;
-  const trigIntsByteLen = totalPackedTriggers * TRIG_INT_STRIDE * 4;
+  const wpIdPacker = createSeqIdPacker(wpCount);
+  const actIdPacker = createSeqIdPacker(totalActions);
+  let poiCoords: number[] | null = null, wpLabels: string[] | null = null;
+  let actExtras: Array<Partial<WaypointAction>> | null = null, actCursor = 0;
 
-  const totalByteLen =
-    wpNumsByteLen +
-    actNumsByteLen +
-    trigParamsByteLen +
-    elevNumsByteLen +
-    wpIntsByteLen +
-    actFlagsByteLen +
-    trigIntsByteLen;
-  const slabBuffer = new ArrayBuffer(totalByteLen);
-
-  let byteCursor = 0;
-  const wpNums = new Float64Array(slabBuffer, byteCursor, wpCount * WP_NUM_STRIDE);
-  byteCursor += wpNumsByteLen;
-
-  const actNums = new Float64Array(slabBuffer, byteCursor, totalActions * ACT_NUM_STRIDE);
-  byteCursor += actNumsByteLen;
-
-  const trigParams = new Float64Array(slabBuffer, byteCursor, totalPackedTriggers);
-  byteCursor += trigParamsByteLen;
-
-  const elevNums = new Float64Array(slabBuffer, byteCursor, elevCount * ELEV_SAMPLE_STRIDE);
-  byteCursor += elevNumsByteLen;
-
-  const wpInts = new Int32Array(slabBuffer, byteCursor, wpCount * WP_INT_STRIDE);
-  byteCursor += wpIntsByteLen;
-
-  const actFlags = new Int32Array(slabBuffer, byteCursor, totalActions);
-  byteCursor += actFlagsByteLen;
-
-  const trigInts = new Int32Array(
-    slabBuffer,
-    byteCursor,
-    totalPackedTriggers * TRIG_INT_STRIDE,
-  );
-
-  let wpIdSeq: SequentialIdPattern | null =
-    wpCount > 0 ? tryParseTrailingIntId(waypoints[0]!.id) : null;
-  let wpIds: string[] | null = wpCount > 0 && !wpIdSeq ? new Array<string>(wpCount) : null;
-
-  let actIdSeq: SequentialIdPattern | null = null;
-  let actSeqCheckedFirst = false;
-  let actIds: string[] | null = null;
-
-  let poiCoords: number[] | null = null;
-  let wpLabels: string[] | null = null;
-  let actExtras: Array<Partial<WaypointAction>> | null = null;
-
-  let actCursor = 0;
-
-  const appendPackedAction = (act: WaypointAction): void => {
+  const packAction = (act: WaypointAction): void => {
     const aIdx = actCursor++;
-    const aBase = aIdx * ACT_NUM_STRIDE;
-
-    if (!actSeqCheckedFirst) {
-      actSeqCheckedFirst = true;
-      actIdSeq = tryParseTrailingIntId(act.id);
-      if (!actIdSeq) {
-        actIds = new Array<string>(totalActions);
-        actIds[0] = act.id;
-      }
-    } else if (actIdSeq) {
-      if (act.id !== actIdSeq.prefix + (actIdSeq.start + aIdx)) {
-        actIds = new Array<string>(totalActions);
-        for (let k = 0; k < aIdx; k += 1) {
-          actIds[k] = actIdSeq.prefix + (actIdSeq.start + k);
-        }
-        actIdSeq = null;
-        actIds[aIdx] = act.id;
-      }
-    } else if (actIds) {
-      actIds[aIdx] = act.id;
-    }
-
-    let af = ACTION_TYPE_TO_CODE[act.type] ?? 1;
-    if (act.gimbalPitchDeg !== undefined) {
-      af |= ACT_HAS_PITCH;
-      actNums[aBase] = act.gimbalPitchDeg;
-    }
-    if (act.gimbalYawDeg !== undefined) {
-      af |= ACT_HAS_YAW;
-      actNums[aBase + 1] = act.gimbalYawDeg;
-    }
-    if (act.gimbalRollDeg !== undefined) {
-      af |= ACT_HAS_ROLL;
-      actNums[aBase + 2] = act.gimbalRollDeg;
-    }
-    if (act.aircraftHeadingDeg !== undefined) {
-      af |= ACT_HAS_HEADING;
-      actNums[aBase + 3] = act.aircraftHeadingDeg;
-    }
-    if (act.focalLengthMm !== undefined) {
-      af |= ACT_HAS_FOCAL;
-      actNums[aBase + 4] = act.focalLengthMm;
-    }
-    if (act.zoomRatio !== undefined) {
-      af |= ACT_HAS_ZOOM;
-      actNums[aBase + 5] = act.zoomRatio;
-    }
-    if (act.hoverTimeSec !== undefined) {
-      af |= ACT_HAS_HOVER;
-      actNums[aBase + 6] = act.hoverTimeSec;
-    }
-    if (act.useFocalFactor !== undefined) {
-      af |= ACT_HAS_USE_FOCAL;
-      if (act.useFocalFactor) af |= ACT_VAL_USE_FOCAL;
-    }
-    if (act.panoMode !== undefined) {
-      af |= (PANO_MODE_TO_CODE[act.panoMode] ?? 0) << ACT_PANO_SHIFT;
-    }
-    if (act.orientedPhotoMode !== undefined) {
-      af |= (ORIENTED_MODE_TO_CODE[act.orientedPhotoMode] ?? 0) << ACT_ORIENTED_SHIFT;
-    }
+    actIdPacker.push(aIdx, act.id);
+    let af = (ACTION_ENUM.toCode[act.type] ?? 1)
+      | packOptNums(act, ACT_OPT_NUMS, actNums, aIdx * STRIDE.actN, ACT.numShift)
+      | packOptBool(act.useFocalFactor, ACT.hasUseFocal, ACT.valUseFocal);
+    if (act.panoMode !== undefined) af |= (PANO_ENUM.toCode[act.panoMode] ?? 0) << ACT.panoShift;
+    if (act.orientedPhotoMode !== undefined) af |= (ORIENTED_ENUM.toCode[act.orientedPhotoMode] ?? 0) << ACT.orientedShift;
     const extra = extractActionExtra(act);
-    if (extra) {
-      af |= ACT_HAS_EXTRA;
-      if (!actExtras) actExtras = [];
-      actExtras.push(extra);
-    }
+    if (extra) { af |= ACT.hasExtra; (actExtras ??= []).push(extra); }
     actFlags[aIdx] = af;
   };
 
   for (let i = 0; i < wpCount; i += 1) {
     const wp = waypoints[i]!;
-    const nBase = i * WP_NUM_STRIDE;
-    const iBase = i * WP_INT_STRIDE;
+    const nBase = i * STRIDE.wpN, iBase = i * STRIDE.wpI;
+    wpIdPacker.push(i, wp.id);
+    wpNums[nBase] = wp.lng; wpNums[nBase + 1] = wp.lat; wpNums[nBase + 2] = wp.alt;
 
-    if (wpIdSeq) {
-      if (i > 0 && wp.id !== wpIdSeq.prefix + (wpIdSeq.start + i)) {
-        wpIds = new Array<string>(wpCount);
-        for (let k = 0; k < i; k += 1) {
-          wpIds[k] = wpIdSeq.prefix + (wpIdSeq.start + k);
-        }
-        wpIdSeq = null;
-        wpIds[i] = wp.id;
-      }
-    } else if (wpIds) {
-      wpIds[i] = wp.id;
-    }
+    let flags = packOptNums(wp, WP_OPT_NUMS, wpNums, nBase + 3, 0)
+      | packOptBool(wp.useGlobalSpeed, WP.hasGlobalSpeed, WP.valGlobalSpeed)
+      | packOptBool(wp.useStraightLine, WP.hasStraight, WP.valStraight);
+    if (wp.headingMode !== undefined) flags |= (HEADING_ENUM.toCode[wp.headingMode] ?? 0) << WP.hmShift;
+    if (wp.turnMode !== undefined) flags |= (TURN_ENUM.toCode[wp.turnMode] ?? 0) << WP.tmShift;
+    if (wp.passIndex !== undefined) flags |= WP.hasPassIdx;
+    if (wp.poiPoint !== undefined) { flags |= WP.hasPoi; (poiCoords ??= []).push(wp.poiPoint.lng, wp.poiPoint.lat, wp.poiPoint.alt); }
+    if (wp.label !== undefined) { flags |= WP.hasLabel; (wpLabels ??= []).push(wp.label); }
 
-    wpNums[nBase] = wp.lng;
-    wpNums[nBase + 1] = wp.lat;
-    wpNums[nBase + 2] = wp.alt;
-
-    let flags = 0;
-
-    if (wp.ellipsoidAlt !== undefined) {
-      flags |= WP_HAS_ELLIPSOID_ALT;
-      wpNums[nBase + 3] = wp.ellipsoidAlt;
-    }
-    if (wp.egm96Alt !== undefined) {
-      flags |= WP_HAS_EGM96_ALT;
-      wpNums[nBase + 4] = wp.egm96Alt;
-    }
-    if (wp.groundAlt !== undefined) {
-      flags |= WP_HAS_GROUND_ALT;
-      wpNums[nBase + 5] = wp.groundAlt;
-    }
-    if (wp.speedMs !== undefined) {
-      flags |= WP_HAS_SPEED_MS;
-      wpNums[nBase + 6] = wp.speedMs;
-    }
-    if (wp.useGlobalSpeed !== undefined) {
-      flags |= WP_HAS_USE_GLOBAL_SPEED;
-      if (wp.useGlobalSpeed) flags |= WP_VAL_USE_GLOBAL_SPEED;
-    }
-    if (wp.headingDeg !== undefined) {
-      flags |= WP_HAS_HEADING_DEG;
-      wpNums[nBase + 7] = wp.headingDeg;
-    }
-    if (wp.headingMode !== undefined) {
-      const hmCode = HEADING_MODE_TO_CODE[wp.headingMode] ?? 0;
-      flags |= hmCode << WP_HEADING_MODE_SHIFT;
-    }
-    if (wp.gimbalPitchDeg !== undefined) {
-      flags |= WP_HAS_GIMBAL_PITCH;
-      wpNums[nBase + 8] = wp.gimbalPitchDeg;
-    }
-    if (wp.gimbalYawDeg !== undefined) {
-      flags |= WP_HAS_GIMBAL_YAW;
-      wpNums[nBase + 9] = wp.gimbalYawDeg;
-    }
-    if (wp.turnMode !== undefined) {
-      const tmCode = TURN_MODE_TO_CODE[wp.turnMode] ?? 0;
-      flags |= tmCode << WP_TURN_MODE_SHIFT;
-    }
-    if (wp.turnDampingDistM !== undefined) {
-      flags |= WP_HAS_TURN_DAMPING;
-      wpNums[nBase + 10] = wp.turnDampingDistM;
-    }
-    if (wp.useStraightLine !== undefined) {
-      flags |= WP_HAS_USE_STRAIGHT;
-      if (wp.useStraightLine) flags |= WP_VAL_USE_STRAIGHT;
-    }
-    if (wp.passIndex !== undefined) {
-      flags |= WP_HAS_PASS_INDEX;
-    }
-    if (wp.poiPoint !== undefined) {
-      flags |= WP_HAS_POI;
-      if (!poiCoords) poiCoords = [];
-      poiCoords.push(wp.poiPoint.lng, wp.poiPoint.lat, wp.poiPoint.alt);
-    }
-    if (wp.label !== undefined) {
-      flags |= WP_HAS_LABEL;
-      if (!wpLabels) wpLabels = [];
-      wpLabels.push(wp.label);
-    }
-
-    const actions = wp.actions;
-    const actLen = actions.length;
-    for (let j = 0; j < actLen; j += 1) {
-      appendPackedAction(actions[j]!);
-    }
-
-    wpInts[iBase] = wp.index;
-    wpInts[iBase + 1] = wp.passIndex ?? 0;
-    wpInts[iBase + 2] = flags;
-    wpInts[iBase + 3] = actCursor;
+    for (let j = 0; j < wp.actions.length; j += 1) packAction(wp.actions[j]!);
+    wpInts[iBase] = wp.index; wpInts[iBase + 1] = wp.passIndex ?? 0; wpInts[iBase + 2] = flags; wpInts[iBase + 3] = actCursor;
   }
 
-  // Pack top-level actionTriggers + segment actionTriggers into the same slab
   let trigCursor = 0;
-  const appendPackedTriggers = (list: readonly SegmentActionTrigger[]): void => {
+  const packTriggers = (list?: readonly SegmentActionTrigger[]): void => {
+    if (!list?.length) return;
     for (let t = 0; t < list.length; t += 1) {
-      const tr = list[t]!;
-      const tIdx = trigCursor++;
-      const tBase = tIdx * TRIG_INT_STRIDE;
-      let tf = tr.triggerType === 'multipleTiming' ? TRIG_TYPE_TIMING : 0;
-      if (tr.passIndex !== undefined) {
-        tf |= TRIG_HAS_PASS_INDEX;
-      }
-      trigInts[tBase] = tr.startIndex;
-      trigInts[tBase + 1] = tr.endIndex;
-      trigInts[tBase + 2] = tr.passIndex ?? 0;
-      trigInts[tBase + 3] = tf;
+      const tr = list[t]!, tIdx = trigCursor++, b = tIdx * STRIDE.trigI;
+      trigInts[b] = tr.startIndex; trigInts[b + 1] = tr.endIndex; trigInts[b + 2] = tr.passIndex ?? 0;
+      trigInts[b + 3] = (tr.triggerType === 'multipleTiming' ? TRIG_TYPE_TIMING : 0) | (tr.passIndex !== undefined ? TRIG_HAS_PASS_INDEX : 0);
       trigParams[tIdx] = tr.triggerParam;
-      appendPackedAction(tr.action);
+      packAction(tr.action);
     }
   };
-
-  if (topTriggers && topTriggers.length > 0) {
-    appendPackedTriggers(topTriggers);
-  }
-  for (let s = 0; s < segLen; s += 1) {
-    const st = segments[s]!.actionTriggers;
-    if (st && st.length > 0) {
-      appendPackedTriggers(st);
-    }
-  }
+  packTriggers(topTriggers);
+  for (let s = 0; s < segments.length; s += 1) packTriggers(segments[s]!.actionTriggers);
 
   for (let e = 0; e < elevCount; e += 1) {
-    const s = elevProfile[e]!;
-    const eBase = e * ELEV_SAMPLE_STRIDE;
-    elevNums[eBase] = s.distanceM;
-    elevNums[eBase + 1] = s.lng;
-    elevNums[eBase + 2] = s.lat;
-    elevNums[eBase + 3] = s.flightAltM;
-    elevNums[eBase + 4] = s.flightEllipsoidAltM;
-    elevNums[eBase + 5] = s.groundAltM;
-    elevNums[eBase + 6] = s.aglM;
-    elevNums[eBase + 7] = s.waypointIndex !== undefined ? s.waypointIndex : Number.NaN;
+    const s = elevProfile[e]!, b = e * ELEV_SAMPLE_STRIDE;
+    elevNums[b] = s.distanceM; elevNums[b + 1] = s.lng; elevNums[b + 2] = s.lat;
+    elevNums[b + 3] = s.flightAltM; elevNums[b + 4] = s.flightEllipsoidAltM;
+    elevNums[b + 5] = s.groundAltM; elevNums[b + 6] = s.aglM; elevNums[b + 7] = s.waypointIndex ?? Number.NaN;
   }
 
-  const st = compiled.stats;
-  const statsMeta: PackedFlightStatsMeta = {
-    totalDistanceM: st.totalDistanceM,
-    horizontalDistanceM: st.horizontalDistanceM,
-    verticalDistanceM: st.verticalDistanceM,
-    estimatedDurationSec: st.estimatedDurationSec,
-    waypointCount: st.waypointCount,
-    photoCount: st.photoCount,
-    estimatedGsdCm: st.estimatedGsdCm,
-    areaSqm: st.areaSqm,
-    minAltitudeM: st.minAltitudeM,
-    maxAltitudeM: st.maxAltitudeM,
-    minAglM: st.minAglM,
-    estimatedBatteryPct: st.estimatedBatteryPct,
-    recommendedBatteries: st.recommendedBatteries,
-    batterySplitWaypointIndices: st.batterySplitWaypointIndices,
-    elevationSampleCount: elevCount,
-  };
-
-  const envelope: PackedCompiledWaylineEnvelope = {
-    __owSoA: 1,
+  const { elevationProfile: _elev, ...restStats } = compiled.stats;
+  const { seq: wpIdSeq, ids: wpIds } = wpIdPacker.finish();
+  const { seq: actIdSeq, ids: actIds } = actIdPacker.finish();
+  return {
     slabBuffer,
-    waypointCount: wpCount,
-    waypoints: { length: wpCount },
-    totalActionCount: totalActions,
-    topTriggerCount,
-    totalPackedTriggers,
-    missionId: compiled.missionId,
-    missionType: compiled.missionType,
-    wpmlTemplateType: compiled.wpmlTemplateType,
-    drone: compiled.drone,
-    segmentsMeta,
-    statsMeta,
-    safety: compiled.safety,
-    warnings: compiled.warnings,
-    wpIdSeq,
-    wpIds,
-    actIdSeq,
-    actIds,
-    poiCoords,
-    wpLabels,
-    actExtras,
+    envelope: {
+      __owSoA: 1, slabBuffer, waypointCount: wpCount, waypoints: { length: wpCount },
+      totalActionCount: totalActions, topTriggerCount, totalPackedTriggers: totalTriggers,
+      missionId, missionType, wpmlTemplateType, drone, segmentsMeta,
+      statsMeta: { ...restStats, elevationSampleCount: elevCount },
+      safety, warnings, wpIdSeq, wpIds, actIdSeq, actIds, poiCoords, wpLabels, actExtras,
+    },
   };
-
-  return { envelope, slabBuffer };
 }
 
 export function decodePackedElevationProfile(elevNums: Float64Array): ElevationSample[] {
-  const sampleCount = elevNums.length / ELEV_SAMPLE_STRIDE;
-  const out = new Array<ElevationSample>(sampleCount);
-  for (let e = 0; e < sampleCount; e += 1) {
-    const eBase = e * ELEV_SAMPLE_STRIDE;
-    const wpIdx = elevNums[eBase + 7]!;
-    if (!Number.isNaN(wpIdx)) {
-      out[e] = {
-        distanceM: elevNums[eBase]!,
-        lng: elevNums[eBase + 1]!,
-        lat: elevNums[eBase + 2]!,
-        flightAltM: elevNums[eBase + 3]!,
-        flightEllipsoidAltM: elevNums[eBase + 4]!,
-        groundAltM: elevNums[eBase + 5]!,
-        aglM: elevNums[eBase + 6]!,
-        waypointIndex: wpIdx,
-      };
-    } else {
-      out[e] = {
-        distanceM: elevNums[eBase]!,
-        lng: elevNums[eBase + 1]!,
-        lat: elevNums[eBase + 2]!,
-        flightAltM: elevNums[eBase + 3]!,
-        flightEllipsoidAltM: elevNums[eBase + 4]!,
-        groundAltM: elevNums[eBase + 5]!,
-        aglM: elevNums[eBase + 6]!,
-      };
-    }
+  const count = elevNums.length / ELEV_SAMPLE_STRIDE;
+  const out = new Array<ElevationSample>(count);
+  for (let e = 0; e < count; e += 1) {
+    const b = e * ELEV_SAMPLE_STRIDE, wpIdx = elevNums[b + 7]!;
+    const sample: ElevationSample = {
+      distanceM: elevNums[b]!, lng: elevNums[b + 1]!, lat: elevNums[b + 2]!,
+      flightAltM: elevNums[b + 3]!, flightEllipsoidAltM: elevNums[b + 4]!,
+      groundAltM: elevNums[b + 5]!, aglM: elevNums[b + 6]!,
+    };
+    if (!Number.isNaN(wpIdx)) sample.waypointIndex = wpIdx;
+    out[e] = sample;
   }
   return out;
 }
 
-/**
- * Unpacks a `PackedCompiledWaylineEnvelope` back into a 100% lossless `CompiledWayline`.
- */
-export function unpackCompiledWaylineFromSoA(
-  env: PackedCompiledWaylineEnvelope,
-): CompiledWayline {
-  const slabBuffer = env.slabBuffer;
-  const wpCount = env.waypointCount;
-  const totalActions = env.totalActionCount;
-  const totalPackedTriggers = env.totalPackedTriggers;
-  const elevCount = env.statsMeta.elevationSampleCount;
+export function unpackCompiledWaylineFromSoA(env: PackedCompiledWaylineEnvelope): CompiledWayline {
+  const {
+    waypointCount: wpCount, totalActionCount: totalActions, totalPackedTriggers: totalTriggers,
+    missionId, missionType, wpmlTemplateType, drone, safety, warnings,
+    wpIdSeq, wpIds, actIdSeq, actIds, poiCoords, wpLabels, actExtras,
+  } = env;
+  const { wpNums, actNums, trigParams, elevNums, wpInts, actFlags, trigInts } =
+    bindSlab(wpCount, totalActions, totalTriggers, env.statsMeta.elevationSampleCount, env.slabBuffer);
 
-  const wpNumsByteLen = wpCount * WP_NUM_STRIDE * 8;
-  const actNumsByteLen = totalActions * ACT_NUM_STRIDE * 8;
-  const trigParamsByteLen = totalPackedTriggers * 8;
-  const elevNumsByteLen = elevCount * ELEV_SAMPLE_STRIDE * 8;
-  const wpIntsByteLen = wpCount * WP_INT_STRIDE * 4;
-  const actFlagsByteLen = totalActions * 4;
+  let poiCursor = 0, labelCursor = 0, actExtraCursor = 0, prevActEnd = 0;
 
-  let byteCursor = 0;
-  const wpNums = new Float64Array(slabBuffer, byteCursor, wpCount * WP_NUM_STRIDE);
-  byteCursor += wpNumsByteLen;
-
-  const actNums = new Float64Array(slabBuffer, byteCursor, totalActions * ACT_NUM_STRIDE);
-  byteCursor += actNumsByteLen;
-
-  const trigParams = new Float64Array(slabBuffer, byteCursor, totalPackedTriggers);
-  byteCursor += trigParamsByteLen;
-
-  const elevNums = new Float64Array(slabBuffer, byteCursor, elevCount * ELEV_SAMPLE_STRIDE);
-  byteCursor += elevNumsByteLen;
-
-  const wpInts = new Int32Array(slabBuffer, byteCursor, wpCount * WP_INT_STRIDE);
-  byteCursor += wpIntsByteLen;
-
-  const actFlags = new Int32Array(slabBuffer, byteCursor, totalActions);
-  byteCursor += actFlagsByteLen;
-
-  const trigInts = new Int32Array(
-    slabBuffer,
-    byteCursor,
-    totalPackedTriggers * TRIG_INT_STRIDE,
-  );
-
-  const wpIdSeq = env.wpIdSeq;
-  const wpIdPrefix = wpIdSeq ? wpIdSeq.prefix : '';
-  const wpIdStart = wpIdSeq ? wpIdSeq.start : 0;
-  const wpIds = env.wpIds;
-
-  const actIdSeq = env.actIdSeq;
-  const actIdPrefix = actIdSeq ? actIdSeq.prefix : '';
-  const actIdStart = actIdSeq ? actIdSeq.start : 0;
-  const actIds = env.actIds;
-
-  const poiCoords = env.poiCoords;
-  const wpLabels = env.wpLabels;
-  const actExtras = env.actExtras;
-
-  let poiCursor = 0;
-  let labelCursor = 0;
-  let actExtraCursor = 0;
-  let prevActEnd = 0;
-
-  const decodeActionAt = (aIdx: number): WaypointAction => {
-    const aBase = aIdx * ACT_NUM_STRIDE;
+  const decodeAction = (aIdx: number): WaypointAction => {
     const af = actFlags[aIdx]!;
-    const actId = actIdSeq ? actIdPrefix + (actIdStart + aIdx) : actIds![aIdx]!;
-    const actType = ACTION_TYPES[af & ACT_TYPE_MASK]!;
-
-    const act: WaypointAction = {
-      id: actId,
-      type: actType,
-    };
-    if (af & ACT_HAS_PITCH) act.gimbalPitchDeg = actNums[aBase]!;
-    if (af & ACT_HAS_YAW) act.gimbalYawDeg = actNums[aBase + 1]!;
-    if (af & ACT_HAS_ROLL) act.gimbalRollDeg = actNums[aBase + 2]!;
-    if (af & ACT_HAS_HEADING) act.aircraftHeadingDeg = actNums[aBase + 3]!;
-    if (af & ACT_HAS_FOCAL) act.focalLengthMm = actNums[aBase + 4]!;
-    if (af & ACT_HAS_ZOOM) act.zoomRatio = actNums[aBase + 5]!;
-    if (af & ACT_HAS_HOVER) act.hoverTimeSec = actNums[aBase + 6]!;
-    if (af & ACT_HAS_USE_FOCAL) act.useFocalFactor = Boolean(af & ACT_VAL_USE_FOCAL);
-    const panoCode = (af >> ACT_PANO_SHIFT) & 3;
-    if (panoCode !== 0) act.panoMode = PANO_MODES[panoCode];
-    const orientedCode = (af >> ACT_ORIENTED_SHIFT) & 3;
-    if (orientedCode !== 0) act.orientedPhotoMode = ORIENTED_MODES[orientedCode];
-    if (af & ACT_HAS_EXTRA) {
+    const act: WaypointAction = { id: decodeSeqId(actIdSeq, actIds, aIdx), type: ACTION_ENUM.list[af & ACT.typeMask]! };
+    unpackOptNums(act, ACT_OPT_NUMS, actNums, aIdx * STRIDE.actN, af, ACT.numShift);
+    if (af & ACT.hasUseFocal) act.useFocalFactor = Boolean(af & ACT.valUseFocal);
+    const panoCode = (af >> ACT.panoShift) & 3;
+    if (panoCode) act.panoMode = PANO_ENUM.list[panoCode];
+    const orientedCode = (af >> ACT.orientedShift) & 3;
+    if (orientedCode) act.orientedPhotoMode = ORIENTED_ENUM.list[orientedCode];
+    if (af & ACT.hasExtra) {
       const ext = actExtras![actExtraCursor++]!;
-      if (ext.targetPoint) {
-        Object.assign(act, ext, {
-          targetPoint: {
-            lng: ext.targetPoint.lng,
-            lat: ext.targetPoint.lat,
-            alt: ext.targetPoint.alt,
-          },
-        });
-      } else {
-        Object.assign(act, ext);
-      }
+      Object.assign(act, ext);
+      if (ext.targetPoint) act.targetPoint = { ...ext.targetPoint };
     }
     return act;
   };
 
   const waypoints = new Array<Waypoint>(wpCount);
-
   for (let i = 0; i < wpCount; i += 1) {
-    const nBase = i * WP_NUM_STRIDE;
-    const iBase = i * WP_INT_STRIDE;
-    const flags = wpInts[iBase + 2]!;
-    const actEnd = wpInts[iBase + 3]!;
-    const actCount = actEnd - prevActEnd;
-
-    let actions: WaypointAction[];
-    if (actCount === 0) {
-      actions = [];
-    } else {
-      actions = new Array<WaypointAction>(actCount);
-      for (let j = 0; j < actCount; j += 1) {
-        actions[j] = decodeActionAt(prevActEnd + j);
-      }
-    }
+    const nBase = i * STRIDE.wpN, iBase = i * STRIDE.wpI;
+    const flags = wpInts[iBase + 2]!, actEnd = wpInts[iBase + 3]!;
+    const actions = new Array<WaypointAction>(actEnd - prevActEnd);
+    for (let j = 0; j < actions.length; j += 1) actions[j] = decodeAction(prevActEnd + j);
     prevActEnd = actEnd;
 
-    const id = wpIdSeq ? wpIdPrefix + (wpIdStart + i) : wpIds![i]!;
-    const hmCode = (flags >> WP_HEADING_MODE_SHIFT) & 7;
-    const tmCode = (flags >> WP_TURN_MODE_SHIFT) & 7;
+    const id = decodeSeqId(wpIdSeq, wpIds, i);
+    const hmCode = (flags >> WP.hmShift) & 7, tmCode = (flags >> WP.tmShift) & 7;
 
     // Monomorphic V8 hidden-class fast path for standard planned survey/corridor/orbit waypoints
-    if (
-      (flags & ~WP_ENUM_BITS_MASK) === WP_COMMON_SURVEY_MASK &&
-      hmCode !== 0 &&
-      tmCode !== 0
-    ) {
+    if ((flags & ~WP.enumBits) === WP.surveyMask && hmCode && tmCode) {
       waypoints[i] = {
-        id,
-        index: wpInts[iBase]!,
-        lng: wpNums[nBase]!,
-        lat: wpNums[nBase + 1]!,
-        alt: wpNums[nBase + 2]!,
-        ellipsoidAlt: wpNums[nBase + 3]!,
-        egm96Alt: wpNums[nBase + 4]!,
-        groundAlt: wpNums[nBase + 5]!,
-        speedMs: wpNums[nBase + 6]!,
-        headingDeg: wpNums[nBase + 7]!,
-        headingMode: HEADING_MODES[hmCode]!,
-        gimbalPitchDeg: wpNums[nBase + 8]!,
-        turnMode: TURN_MODES[tmCode]!,
-        actions,
-        passIndex: wpInts[iBase + 1]!,
+        id, index: wpInts[iBase]!, lng: wpNums[nBase]!, lat: wpNums[nBase + 1]!, alt: wpNums[nBase + 2]!,
+        ellipsoidAlt: wpNums[nBase + 3]!, egm96Alt: wpNums[nBase + 4]!, groundAlt: wpNums[nBase + 5]!,
+        speedMs: wpNums[nBase + 6]!, headingDeg: wpNums[nBase + 7]!, headingMode: HEADING_ENUM.list[hmCode]!,
+        gimbalPitchDeg: wpNums[nBase + 8]!, turnMode: TURN_ENUM.list[tmCode]!, actions, passIndex: wpInts[iBase + 1]!,
       };
       continue;
     }
 
     const wp: Waypoint = {
-      id,
-      index: wpInts[iBase]!,
-      lng: wpNums[nBase]!,
-      lat: wpNums[nBase + 1]!,
-      alt: wpNums[nBase + 2]!,
-      actions,
+      id, index: wpInts[iBase]!, lng: wpNums[nBase]!, lat: wpNums[nBase + 1]!, alt: wpNums[nBase + 2]!, actions,
     };
-    if (flags & WP_HAS_ELLIPSOID_ALT) wp.ellipsoidAlt = wpNums[nBase + 3]!;
-    if (flags & WP_HAS_EGM96_ALT) wp.egm96Alt = wpNums[nBase + 4]!;
-    if (flags & WP_HAS_GROUND_ALT) wp.groundAlt = wpNums[nBase + 5]!;
-    if (flags & WP_HAS_SPEED_MS) wp.speedMs = wpNums[nBase + 6]!;
-    if (flags & WP_HAS_USE_GLOBAL_SPEED) {
-      wp.useGlobalSpeed = Boolean(flags & WP_VAL_USE_GLOBAL_SPEED);
-    }
-    if (flags & WP_HAS_HEADING_DEG) wp.headingDeg = wpNums[nBase + 7]!;
-    if (hmCode !== 0) wp.headingMode = HEADING_MODES[hmCode];
-    if (flags & WP_HAS_GIMBAL_PITCH) wp.gimbalPitchDeg = wpNums[nBase + 8]!;
-    if (flags & WP_HAS_GIMBAL_YAW) wp.gimbalYawDeg = wpNums[nBase + 9]!;
-    if (tmCode !== 0) wp.turnMode = TURN_MODES[tmCode];
-    if (flags & WP_HAS_TURN_DAMPING) wp.turnDampingDistM = wpNums[nBase + 10]!;
-    if (flags & WP_HAS_USE_STRAIGHT) {
-      wp.useStraightLine = Boolean(flags & WP_VAL_USE_STRAIGHT);
-    }
-    if (flags & WP_HAS_POI) {
-      wp.poiPoint = {
-        lng: poiCoords![poiCursor++]!,
-        lat: poiCoords![poiCursor++]!,
-        alt: poiCoords![poiCursor++]!,
-      };
-    }
-    if (flags & WP_HAS_PASS_INDEX) wp.passIndex = wpInts[iBase + 1]!;
-    if (flags & WP_HAS_LABEL) wp.label = wpLabels![labelCursor++]!;
-
+    unpackOptNums(wp, WP_OPT_NUMS, wpNums, nBase + 3, flags, 0);
+    if (flags & WP.hasGlobalSpeed) wp.useGlobalSpeed = Boolean(flags & WP.valGlobalSpeed);
+    if (hmCode) wp.headingMode = HEADING_ENUM.list[hmCode];
+    if (tmCode) wp.turnMode = TURN_ENUM.list[tmCode];
+    if (flags & WP.hasStraight) wp.useStraightLine = Boolean(flags & WP.valStraight);
+    if (flags & WP.hasPoi) wp.poiPoint = { lng: poiCoords![poiCursor++]!, lat: poiCoords![poiCursor++]!, alt: poiCoords![poiCursor++]! };
+    if (flags & WP.hasPassIdx) wp.passIndex = wpInts[iBase + 1]!;
+    if (flags & WP.hasLabel) wp.label = wpLabels![labelCursor++]!;
     waypoints[i] = wp;
   }
 
-  let trigActionSlot = prevActEnd;
-  let trigDecodeCursor = 0;
+  let trigActionSlot = prevActEnd, trigDecodeCursor = 0;
+  const decodeTriggers = (count: number): SegmentActionTrigger[] =>
+    Array.from({ length: count }, () => {
+      const tIdx = trigDecodeCursor++, b = tIdx * STRIDE.trigI, tf = trigInts[b + 3]!;
+      const tr: SegmentActionTrigger = {
+        startIndex: trigInts[b]!, endIndex: trigInts[b + 1]!,
+        triggerType: tf & TRIG_TYPE_TIMING ? 'multipleTiming' : 'multipleDistance',
+        triggerParam: trigParams[tIdx]!, action: decodeAction(trigActionSlot++),
+      };
+      if (tf & TRIG_HAS_PASS_INDEX) tr.passIndex = trigInts[b + 2]!;
+      return tr;
+    });
 
-  const decodeTriggerSlice = (count: number): SegmentActionTrigger[] => {
-    const out = new Array<SegmentActionTrigger>(count);
-    for (let k = 0; k < count; k += 1) {
-      const tIdx = trigDecodeCursor++;
-      const tBase = tIdx * TRIG_INT_STRIDE;
-      const tf = trigInts[tBase + 3]!;
-      const action = decodeActionAt(trigActionSlot++);
-      if (tf & TRIG_HAS_PASS_INDEX) {
-        out[k] = {
-          startIndex: trigInts[tBase]!,
-          endIndex: trigInts[tBase + 1]!,
-          triggerType: tf & TRIG_TYPE_TIMING ? 'multipleTiming' : 'multipleDistance',
-          triggerParam: trigParams[tIdx]!,
-          action,
-          passIndex: trigInts[tBase + 2]!,
-        };
-      } else {
-        out[k] = {
-          startIndex: trigInts[tBase]!,
-          endIndex: trigInts[tBase + 1]!,
-          triggerType: tf & TRIG_TYPE_TIMING ? 'multipleTiming' : 'multipleDistance',
-          triggerParam: trigParams[tIdx]!,
-          action,
-        };
-      }
-    }
-    return out;
-  };
-
-  let topActionTriggers: SegmentActionTrigger[] | undefined;
-  if (env.topTriggerCount >= 0) {
-    topActionTriggers =
-      env.topTriggerCount === 0 ? [] : decodeTriggerSlice(env.topTriggerCount);
-  }
-
-  const segMetas = env.segmentsMeta;
-  const segments = new Array<WaylineSegment>(segMetas.length);
-  for (let s = 0; s < segMetas.length; s += 1) {
-    const sm = segMetas[s]!;
-    const seg: WaylineSegment = {
-      startIndex: sm.startIndex,
-      endIndex: sm.endIndex,
-    };
+  const topActionTriggers = env.topTriggerCount >= 0 ? decodeTriggers(env.topTriggerCount) : undefined;
+  const segments = env.segmentsMeta.map((sm) => {
+    const seg: WaylineSegment = { startIndex: sm.startIndex, endIndex: sm.endIndex };
     if (sm.label !== undefined) seg.label = sm.label;
     if (sm.passIndex !== undefined) seg.passIndex = sm.passIndex;
-    if (sm.triggerCount >= 0) {
-      seg.actionTriggers =
-        sm.triggerCount === 0 ? [] : decodeTriggerSlice(sm.triggerCount);
-    }
-    segments[s] = seg;
-  }
-
-  const sm = env.statsMeta;
-  const stats = {
-    totalDistanceM: sm.totalDistanceM,
-    horizontalDistanceM: sm.horizontalDistanceM,
-    verticalDistanceM: sm.verticalDistanceM,
-    estimatedDurationSec: sm.estimatedDurationSec,
-    waypointCount: sm.waypointCount,
-    photoCount: sm.photoCount,
-    estimatedGsdCm: sm.estimatedGsdCm,
-    areaSqm: sm.areaSqm,
-    minAltitudeM: sm.minAltitudeM,
-    maxAltitudeM: sm.maxAltitudeM,
-    minAglM: sm.minAglM,
-    estimatedBatteryPct: sm.estimatedBatteryPct,
-    recommendedBatteries: sm.recommendedBatteries,
-    batterySplitWaypointIndices: sm.batterySplitWaypointIndices,
-  } as FlightStats;
-
-  Object.defineProperty(stats, PACKED_ELEVATION_PROFILE_SYMBOL, {
-    value: elevNums,
-    enumerable: false,
-    configurable: true,
+    if (sm.triggerCount >= 0) seg.actionTriggers = decodeTriggers(sm.triggerCount);
+    return seg;
   });
 
+  const { elevationSampleCount: _cnt, ...restStats } = env.statsMeta;
+  const stats = { ...restStats } as FlightStats;
+  Object.defineProperty(stats, PACKED_ELEVATION_PROFILE_SYMBOL, { value: elevNums, enumerable: false, configurable: true });
+  const setElev = (value: ElevationSample[]) =>
+    Object.defineProperty(stats, 'elevationProfile', { value, writable: true, enumerable: true, configurable: true });
   Object.defineProperty(stats, 'elevationProfile', {
-    enumerable: true,
-    configurable: true,
-    get(): ElevationSample[] {
-      const decoded = decodePackedElevationProfile(elevNums);
-      Object.defineProperty(stats, 'elevationProfile', {
-        value: decoded,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-      return decoded;
-    },
-    set(next: ElevationSample[]) {
-      Object.defineProperty(stats, 'elevationProfile', {
-        value: next,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    },
+    enumerable: true, configurable: true,
+    get() { const d = decodePackedElevationProfile(elevNums); setElev(d); return d; },
+    set: setElev,
   });
 
-  const result: CompiledWayline = {
-    missionId: env.missionId,
-    missionType: env.missionType,
-    wpmlTemplateType: env.wpmlTemplateType,
-    drone: env.drone,
-    waypoints,
-    segments,
+  return {
+    missionId, missionType, wpmlTemplateType, drone, waypoints, segments,
     ...(topActionTriggers !== undefined ? { actionTriggers: topActionTriggers } : {}),
-    stats,
-    safety: env.safety,
-    warnings: env.warnings,
+    stats, safety, warnings,
   };
-
-  return result;
 }
 
 export function packCompileKmzResultToSoA(res: CompileKmzResult): {
-  envelope: PackedCompileKmzEnvelope;
-  transferables: Transferable[];
+  envelope: PackedCompileKmzEnvelope; transferables: Transferable[];
 } {
-  const bytes = res.kmzBytes;
-  const dedicated =
-    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-      ? bytes
-      : new Uint8Array(bytes);
+  const b = res.kmzBytes;
+  const kmzBytes = b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : new Uint8Array(b);
   const { envelope: compiled, slabBuffer } = packCompiledWaylineToSoA(res.compiled);
+  const { templateKml, waylinesWpml, djiCompliance } = res;
   return {
-    envelope: {
-      __owKmzSoA: 1,
-      kmzBytes: dedicated,
-      templateKml: res.templateKml,
-      waylinesWpml: res.waylinesWpml,
-      compiled,
-      djiCompliance: res.djiCompliance,
-    },
-    transferables: [dedicated.buffer, slabBuffer],
+    envelope: { __owKmzSoA: 1, kmzBytes, templateKml, waylinesWpml, compiled, djiCompliance },
+    transferables: [kmzBytes.buffer, slabBuffer],
   };
 }
 
-export function unpackCompileKmzResultFromSoA(
-  env: PackedCompileKmzEnvelope,
-): CompileKmzResult {
+export function unpackCompileKmzResultFromSoA(env: PackedCompileKmzEnvelope): CompileKmzResult {
   const compiled = unpackCompiledWaylineFromSoA(env.compiled);
-  return {
-    kmzBytes: env.kmzBytes,
-    templateKml: env.templateKml,
-    waylinesWpml: env.waylinesWpml,
-    compiled,
-    stats: compiled.stats,
-    safety: compiled.safety,
-    djiCompliance: env.djiCompliance,
-  };
+  const { kmzBytes, templateKml, waylinesWpml, djiCompliance } = env;
+  return { kmzBytes, templateKml, waylinesWpml, compiled, stats: compiled.stats, safety: compiled.safety, djiCompliance };
 }
 
-export function isPackedCompiledWaylineEnvelope(
-  val: unknown,
-): val is PackedCompiledWaylineEnvelope {
-  return (
-    Boolean(val) &&
-    typeof val === 'object' &&
-    (val as { __owSoA?: unknown }).__owSoA === 1
-  );
-}
-
-export function isPackedCompileKmzEnvelope(
-  val: unknown,
-): val is PackedCompileKmzEnvelope {
-  return (
-    Boolean(val) &&
-    typeof val === 'object' &&
-    (val as { __owKmzSoA?: unknown }).__owKmzSoA === 1
-  );
-}
+const hasSoAMarker = (val: unknown, key: string): boolean =>
+  Boolean(val) && typeof val === 'object' && (val as Record<string, unknown>)[key] === 1;
+export const isPackedCompiledWaylineEnvelope = (val: unknown): val is PackedCompiledWaylineEnvelope => hasSoAMarker(val, '__owSoA');
+export const isPackedCompileKmzEnvelope = (val: unknown): val is PackedCompileKmzEnvelope => hasSoAMarker(val, '__owKmzSoA');

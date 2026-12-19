@@ -2,207 +2,110 @@ import * as Cesium from 'cesium';
 import type { CameraFrustum, GeoPoint3D } from '@open-wayline/core';
 import type { EditorTheme } from '@open-wayline/sdk/protocol';
 
-function toCar(p: GeoPoint3D): Cesium.Cartesian3 {
-  return Cesium.Cartesian3.fromDegrees(p.lng, p.lat, p.alt);
+interface FrustumMaterials {
+  ray: Cesium.Material; far: Cesium.Material; near: Cesium.Material; center: Cesium.Material;
+  footprint: Cesium.Material; faceProp: Cesium.ColorMaterialProperty; footprintFillProp: Cesium.ColorMaterialProperty;
 }
 
-/**
- * Clean-room Optical Camera FOV Frustum 3D Renderer for CesiumJS.
- * Uses persistent low-level `PolylineCollection` wireframe primitives + persistent
- * reusable polygon entities (zero `entities.removeAll()`) and short-circuits unchanged
- * frustum references.
- */
+const toCar = (p: GeoPoint3D): Cesium.Cartesian3 => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, p.alt);
+
+function buildMats(rayHex: string, faceHex: string, fpHex: string, faceA: number, fpA: number): FrustumMaterials {
+  const ray = Cesium.Color.fromCssColorString(rayHex);
+  const fp = Cesium.Color.fromCssColorString(fpHex);
+  return {
+    ray: Cesium.Material.fromType('Color', { color: ray.withAlpha(0.9) }),
+    far: Cesium.Material.fromType('Color', { color: ray }),
+    near: Cesium.Material.fromType('Color', { color: ray.withAlpha(0.75) }),
+    center: Cesium.Material.fromType('PolylineDash', { color: fp.withAlpha(0.95), dashLength: 10 }),
+    footprint: Cesium.Material.fromType('Color', { color: fp }),
+    faceProp: new Cesium.ColorMaterialProperty(Cesium.Color.fromCssColorString(faceHex).withAlpha(faceA)),
+    footprintFillProp: new Cesium.ColorMaterialProperty(fp.withAlpha(fpA)),
+  };
+}
+
+function setLine(line: Cesium.Polyline, positions: Cesium.Cartesian3[], material: Cesium.Material, width?: number): void {
+  line.positions = positions;
+  line.material = material;
+  if (width !== undefined) line.width = width;
+  line.show = true;
+}
+
+function setPoly(entity: Cesium.Entity, positions: Cesium.Cartesian3[], material: Cesium.ColorMaterialProperty): void {
+  if (entity.polygon) {
+    entity.polygon.hierarchy = new Cesium.ConstantProperty(new Cesium.PolygonHierarchy(positions));
+    entity.polygon.material = material;
+  }
+  entity.show = true;
+}
+
+/** Persistent-primitive Optical Camera FOV Frustum 3D Renderer (zero `entities.removeAll()`). */
 export class FovFrustumRenderer {
-  private readonly viewer: Cesium.Viewer;
   private readonly dataSource: Cesium.CustomDataSource;
   private readonly polylines: Cesium.PolylineCollection;
-
-  private readonly rayLines: Cesium.Polyline[] = [];
-  private readonly farRectLine: Cesium.Polyline;
-  private readonly nearRectLine: Cesium.Polyline;
-  private readonly centerRayLine: Cesium.Polyline;
-  private readonly footprintOutlineLine: Cesium.Polyline;
+  private readonly allLines: Cesium.Polyline[] = [];
   private readonly faceEntities: Cesium.Entity[] = [];
   private readonly footprintEntity: Cesium.Entity;
-
-  private readonly matsDark: {
-    ray: Cesium.Material;
-    far: Cesium.Material;
-    near: Cesium.Material;
-    center: Cesium.Material;
-    footprint: Cesium.Material;
-    faceProp: Cesium.ColorMaterialProperty;
-    footprintFillProp: Cesium.ColorMaterialProperty;
-  };
-  private readonly matsLight: {
-    ray: Cesium.Material;
-    far: Cesium.Material;
-    near: Cesium.Material;
-    center: Cesium.Material;
-    footprint: Cesium.Material;
-    faceProp: Cesium.ColorMaterialProperty;
-    footprintFillProp: Cesium.ColorMaterialProperty;
-  };
-
-  private theme: EditorTheme = 'dark';
+  private readonly mats: Record<EditorTheme, FrustumMaterials>;
   private visible = true;
   private lastFrustum: CameraFrustum | null = null;
-  private lastRenderedFrustum: CameraFrustum | null | undefined = undefined;
+  private lastRenderedFrustum: CameraFrustum | null | undefined;
   private lastRenderedTheme: EditorTheme | null = null;
 
-  constructor(viewer: Cesium.Viewer, initialTheme: EditorTheme = 'dark') {
-    this.viewer = viewer;
-    this.theme = initialTheme;
-
+  constructor(private readonly viewer: Cesium.Viewer, private theme: EditorTheme = 'dark') {
     this.dataSource = new Cesium.CustomDataSource('openwayline-fov-frustum');
     void viewer.dataSources.add(this.dataSource);
     this.polylines = viewer.scene.primitives.add(new Cesium.PolylineCollection());
-
-    const darkRay = Cesium.Color.fromCssColorString('#38bdf8');
-    const darkFp = Cesium.Color.fromCssColorString('#f59e0b');
-    this.matsDark = {
-      ray: Cesium.Material.fromType('Color', { color: darkRay.withAlpha(0.9) }),
-      far: Cesium.Material.fromType('Color', { color: darkRay }),
-      near: Cesium.Material.fromType('Color', { color: darkRay.withAlpha(0.75) }),
-      center: Cesium.Material.fromType('PolylineDash', {
-        color: darkFp.withAlpha(0.95),
-        dashLength: 10,
-      }),
-      footprint: Cesium.Material.fromType('Color', { color: darkFp }),
-      faceProp: new Cesium.ColorMaterialProperty(darkRay.withAlpha(0.11)),
-      footprintFillProp: new Cesium.ColorMaterialProperty(darkFp.withAlpha(0.22)),
+    this.mats = {
+      dark: buildMats('#38bdf8', '#38bdf8', '#f59e0b', 0.11, 0.22),
+      light: buildMats('#0369a1', '#0284c7', '#c2410c', 0.14, 0.24),
     };
 
-    const lightRay = Cesium.Color.fromCssColorString('#0369a1');
-    const lightFace = Cesium.Color.fromCssColorString('#0284c7');
-    const lightFp = Cesium.Color.fromCssColorString('#c2410c');
-    this.matsLight = {
-      ray: Cesium.Material.fromType('Color', { color: lightRay.withAlpha(0.9) }),
-      far: Cesium.Material.fromType('Color', { color: lightRay }),
-      near: Cesium.Material.fromType('Color', { color: lightRay.withAlpha(0.75) }),
-      center: Cesium.Material.fromType('PolylineDash', {
-        color: lightFp.withAlpha(0.95),
-        dashLength: 10,
-      }),
-      footprint: Cesium.Material.fromType('Color', { color: lightFp }),
-      faceProp: new Cesium.ColorMaterialProperty(lightFace.withAlpha(0.14)),
-      footprintFillProp: new Cesium.ColorMaterialProperty(lightFp.withAlpha(0.24)),
-    };
-
-    const p0 = Cesium.Cartesian3.fromDegrees(0, 0, 0);
-    const p1 = Cesium.Cartesian3.fromDegrees(0.0001, 0, 1);
-    const p2 = Cesium.Cartesian3.fromDegrees(0, 0.0001, 1);
-    const defaultTri = new Cesium.PolygonHierarchy([p0, p1, p2]);
+    const [p0, p1, p2] = [Cesium.Cartesian3.fromDegrees(0, 0, 0), Cesium.Cartesian3.fromDegrees(0.0001, 0, 1), Cesium.Cartesian3.fromDegrees(0, 0.0001, 1)];
+    const tri = new Cesium.PolygonHierarchy([p0, p1, p2]);
+    const addLine = (positions: Cesium.Cartesian3[], width: number, material: Cesium.Material) =>
+      this.allLines.push(this.polylines.add({ show: false, positions, width, material }));
+    const addPoly = (id: string, material: Cesium.ColorMaterialProperty) =>
+      this.dataSource.entities.add({ id, show: false, polygon: { hierarchy: tri, perPositionHeight: true, material } });
 
     for (let i = 0; i < 4; i += 1) {
-      this.rayLines.push(
-        this.polylines.add({
-          show: false,
-          positions: [p0, p1],
-          width: 1.6,
-          material: this.matsDark.ray,
-        }),
-      );
-      this.faceEntities.push(
-        this.dataSource.entities.add({
-          id: `fov-face-${i}`,
-          show: false,
-          polygon: {
-            hierarchy: defaultTri,
-            perPositionHeight: true,
-            material: this.matsDark.faceProp,
-          },
-        }),
-      );
+      addLine([p0, p1], 1.6, this.mats.dark.ray);
+      this.faceEntities.push(addPoly(`fov-face-${i}`, this.mats.dark.faceProp));
     }
-
-    this.farRectLine = this.polylines.add({
-      show: false,
-      positions: [p0, p1, p2, p0],
-      width: 2.0,
-      material: this.matsDark.far,
-    });
-    this.nearRectLine = this.polylines.add({
-      show: false,
-      positions: [p0, p1, p2, p0],
-      width: 1.4,
-      material: this.matsDark.near,
-    });
-    this.centerRayLine = this.polylines.add({
-      show: false,
-      positions: [p0, p1],
-      width: 1.8,
-      material: this.matsDark.center,
-    });
-    this.footprintOutlineLine = this.polylines.add({
-      show: false,
-      positions: [p0, p1, p2, p0],
-      width: 2.0,
-      material: this.matsDark.footprint,
-    });
-    this.footprintEntity = this.dataSource.entities.add({
-      id: 'fov-ground-footprint',
-      show: false,
-      polygon: {
-        hierarchy: defaultTri,
-        perPositionHeight: true,
-        material: this.matsDark.footprintFillProp,
-      },
-    });
+    addLine([p0, p1, p2, p0], 2.0, this.mats.dark.far);
+    addLine([p0, p1, p2, p0], 1.4, this.mats.dark.near);
+    addLine([p0, p1], 1.8, this.mats.dark.center);
+    addLine([p0, p1, p2, p0], 2.0, this.mats.dark.footprint);
+    this.footprintEntity = addPoly('fov-ground-footprint', this.mats.dark.footprintFillProp);
   }
 
-  private requestRender(): void {
-    if (!this.viewer.isDestroyed()) {
-      this.viewer.scene.requestRender();
-    }
-  }
-
+  private requestRender(): void { if (!this.viewer.isDestroyed()) this.viewer.scene.requestRender(); }
   private hideGeometry(): void {
-    for (let i = 0; i < 4; i += 1) {
-      this.rayLines[i]!.show = false;
-      this.faceEntities[i]!.show = false;
-    }
-    this.farRectLine.show = false;
-    this.nearRectLine.show = false;
-    this.centerRayLine.show = false;
-    this.footprintOutlineLine.show = false;
+    for (const l of this.allLines) l.show = false;
+    for (const e of this.faceEntities) e.show = false;
     this.footprintEntity.show = false;
   }
 
   setTheme(theme: EditorTheme): void {
     if (this.theme === theme) return;
     this.theme = theme;
-    if (this.lastFrustum) {
-      this.render(this.lastFrustum);
-    } else {
-      this.requestRender();
-    }
+    this.lastFrustum ? this.render(this.lastFrustum) : this.requestRender();
   }
 
   setVisible(visible: boolean): void {
     if (this.visible === visible) return;
-    this.visible = visible;
-    this.dataSource.show = visible;
-    this.polylines.show = visible;
+    this.visible = this.dataSource.show = this.polylines.show = visible;
     this.requestRender();
   }
 
   render(frustum: CameraFrustum | null): void {
     this.lastFrustum = frustum;
-    if (frustum === this.lastRenderedFrustum && this.theme === this.lastRenderedTheme) {
-      return;
-    }
+    if (frustum === this.lastRenderedFrustum && this.theme === this.lastRenderedTheme) return;
     this.lastRenderedFrustum = frustum;
     this.lastRenderedTheme = this.theme;
-
-    if (!frustum) {
-      this.hideGeometry();
-      this.requestRender();
-      return;
-    }
+    if (!frustum) { this.hideGeometry(); return this.requestRender(); }
 
     const isLight = this.theme === 'light';
-    const mats = isLight ? this.matsLight : this.matsDark;
+    const m = this.mats[this.theme];
     const origin = toCar(frustum.origin);
     const far = frustum.farCorners.map(toCar);
     const near = frustum.nearCorners.map(toCar);
@@ -210,63 +113,24 @@ export class FovFrustumRenderer {
     this.dataSource.entities.suspendEvents();
     try {
       for (let i = 0; i < 4; i += 1) {
-        const ray = this.rayLines[i]!;
-        ray.positions = [origin, far[i]!];
-        ray.width = isLight ? 2.0 : 1.6;
-        ray.material = mats.ray;
-        ray.show = true;
-
-        const nextIdx = (i + 1) % 4;
-        const face = this.faceEntities[i]!;
-        if (face.polygon) {
-          face.polygon.hierarchy = new Cesium.ConstantProperty(
-            new Cesium.PolygonHierarchy([origin, far[i]!, far[nextIdx]!]),
-          );
-          face.polygon.material = mats.faceProp;
-        }
-        face.show = true;
+        setLine(this.allLines[i]!, [origin, far[i]!], m.ray, isLight ? 2.0 : 1.6);
+        setPoly(this.faceEntities[i]!, [origin, far[i]!, far[(i + 1) % 4]!], m.faceProp);
       }
-
-      this.farRectLine.positions = [far[0]!, far[1]!, far[2]!, far[3]!, far[0]!];
-      this.farRectLine.width = isLight ? 2.4 : 2.0;
-      this.farRectLine.material = mats.far;
-      this.farRectLine.show = true;
-
-      this.nearRectLine.positions = [near[0]!, near[1]!, near[2]!, near[3]!, near[0]!];
-      this.nearRectLine.material = mats.near;
-      this.nearRectLine.show = true;
-
-      if (frustum.centerRayGroundHit) {
-        this.centerRayLine.positions = [origin, toCar(frustum.centerRayGroundHit)];
-        this.centerRayLine.material = mats.center;
-        this.centerRayLine.show = true;
-      } else {
-        this.centerRayLine.show = false;
-      }
-
+      setLine(this.allLines[4]!, [...far, far[0]!], m.far, isLight ? 2.4 : 2.0);
+      setLine(this.allLines[5]!, [...near, near[0]!], m.near);
+      frustum.centerRayGroundHit
+        ? setLine(this.allLines[6]!, [origin, toCar(frustum.centerRayGroundHit)], m.center)
+        : (this.allLines[6]!.show = false);
       if (frustum.groundFootprint.length >= 3) {
-        const fpCar = frustum.groundFootprint.map((p) =>
-          Cesium.Cartesian3.fromDegrees(p.lng, p.lat, Math.max(0.8, p.alt + 0.8)),
-        );
-        if (this.footprintEntity.polygon) {
-          this.footprintEntity.polygon.hierarchy = new Cesium.ConstantProperty(
-            new Cesium.PolygonHierarchy(fpCar),
-          );
-          this.footprintEntity.polygon.material = mats.footprintFillProp;
-        }
-        this.footprintEntity.show = true;
-
-        this.footprintOutlineLine.positions = [...fpCar, fpCar[0]!];
-        this.footprintOutlineLine.material = mats.footprint;
-        this.footprintOutlineLine.show = true;
+        const fpCar = frustum.groundFootprint.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, Math.max(0.8, p.alt + 0.8)));
+        setPoly(this.footprintEntity, fpCar, m.footprintFillProp);
+        setLine(this.allLines[7]!, [...fpCar, fpCar[0]!], m.footprint);
       } else {
-        this.footprintEntity.show = false;
-        this.footprintOutlineLine.show = false;
+        this.footprintEntity.show = this.allLines[7]!.show = false;
       }
     } finally {
       this.dataSource.entities.resumeEvents();
     }
-
     this.requestRender();
   }
 

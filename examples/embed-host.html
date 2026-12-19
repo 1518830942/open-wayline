@@ -11,289 +11,75 @@
     />
     <style>
       :root {
-        --bg: #0b111b;
-        --panel: #131c2b;
-        --panel-border: #25334a;
-        --text: #e6edf7;
-        --muted: #8ea1bd;
-        --accent: #38bdf8;
-        --accent-strong: #0ea5e9;
-        --success: #22c55e;
-        --warn: #f59e0b;
-        --danger: #ef4444;
+        --bg: #0b111b; --panel: #131c2b; --panel-border: #25334a; --text: #e6edf7; --muted: #8ea1bd;
+        --accent: #38bdf8; --accent-strong: #0ea5e9; --success: #22c55e; --warn: #f59e0b; --danger: #ef4444;
       }
-
-      * {
-        box-sizing: border-box;
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+        font: 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
       }
-
-      html,
-      body {
-        margin: 0;
-        padding: 0;
-        height: 100%;
-        background: var(--bg);
-        color: var(--text);
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif;
-        font-size: 13px;
-      }
-
-      .app-shell {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr);
-        grid-template-rows: auto minmax(0, 1fr);
-        height: 100vh;
-        width: 100%;
-        max-width: 100vw;
-        overflow: hidden;
-      }
-
-      header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 8px 12px;
-        min-height: 52px;
-        min-width: 0;
-        padding: 6px 16px;
-        background: var(--panel);
+      .app-shell, .workspace, .stage { display: grid; min-width: 0; min-height: 0; }
+      .app-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: 100vh; width: 100%; max-width: 100vw; overflow: hidden; }
+      .workspace { grid-template-columns: 320px minmax(0, 1fr); }
+      .stage { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 168px; }
+      header, .log-header {
+        display: flex; align-items: center; justify-content: space-between; min-width: 0;
         border-bottom: 1px solid var(--panel-border);
       }
-
-      .brand {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        min-width: 0;
-        font-weight: 600;
-        font-size: 14px;
-        letter-spacing: 0.2px;
-      }
-
+      header { flex-wrap: wrap; gap: 8px 12px; min-height: 52px; padding: 6px 16px; background: var(--panel); }
+      .brand, .header-badges { display: flex; align-items: center; gap: 10px; min-width: 0; }
+      .brand { font-weight: 600; font-size: 14px; letter-spacing: 0.2px; }
+      .brand-sub { color: var(--muted); font-weight: 400; }
       .badge {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 4px 10px;
-        border-radius: 999px;
-        font-size: 12px;
-        font-weight: 500;
-        background: #1e293b;
-        border: 1px solid var(--panel-border);
-        color: var(--muted);
+        display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+        font-size: 12px; font-weight: 500; background: #1e293b; border: 1px solid var(--panel-border); color: var(--muted);
       }
-
-      .badge[data-state='ready'] {
-        color: #86efac;
-        border-color: rgba(34, 197, 94, 0.45);
-        background: rgba(34, 197, 94, 0.12);
-      }
-
-      .badge[data-state='error'] {
-        color: #fca5a5;
-        border-color: rgba(239, 68, 68, 0.45);
-        background: rgba(239, 68, 68, 0.12);
-      }
-
-      .dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        background: currentColor;
-      }
-
-      .workspace {
-        display: grid;
-        grid-template-columns: 320px minmax(0, 1fr);
-        min-width: 0;
-        min-height: 0;
-      }
-
+      .badge[data-state='ready'] { color: #86efac; border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.12); }
+      .badge[data-state='error'] { color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.12); }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
       aside {
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-        min-width: 0;
-        padding: 12px;
-        background: var(--panel);
-        border-right: 1px solid var(--panel-border);
-        overflow-y: auto;
+        display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 12px;
+        background: var(--panel); border-right: 1px solid var(--panel-border); overflow-y: auto;
       }
-
-      .card {
-        border: 1px solid var(--panel-border);
-        border-radius: 8px;
-        padding: 10px;
-        background: rgba(11, 17, 27, 0.55);
+      .card { border: 1px solid var(--panel-border); border-radius: 8px; padding: 10px; background: rgba(11, 17, 27, 0.55); }
+      .card h3 { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+      .row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+      .row:last-child { margin-bottom: 0; }
+      input[type='text'], select {
+        width: 100%; padding: 6px 8px; border-radius: 6px; font-size: 12px;
+        border: 1px solid var(--panel-border); background: #0d1522; color: var(--text);
       }
-
-      .card h3 {
-        margin: 0 0 8px 0;
-        font-size: 11px;
-        text-transform: uppercase;
-        letter-spacing: 0.7px;
-        color: var(--muted);
+      button, label.btn {
+        display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+        padding: 6px 10px; border-radius: 6px; border: 1px solid var(--panel-border);
+        background: #1b283d; color: var(--text); font-size: 12px; font-weight: 500;
+        cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease;
       }
-
-      .row {
-        display: flex;
-        gap: 6px;
-        flex-wrap: wrap;
-        margin-bottom: 6px;
-      }
-
-      .row:last-child {
-        margin-bottom: 0;
-      }
-
-      input[type='text'],
-      select {
-        width: 100%;
-        padding: 6px 8px;
-        border-radius: 6px;
-        border: 1px solid var(--panel-border);
-        background: #0d1522;
-        color: var(--text);
-        font-size: 12px;
-      }
-
-      button,
-      label.btn {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 5px;
-        padding: 6px 10px;
-        border-radius: 6px;
-        border: 1px solid var(--panel-border);
-        background: #1b283d;
-        color: var(--text);
-        font-size: 12px;
-        font-weight: 500;
-        cursor: pointer;
-        transition: background 0.15s ease, border-color 0.15s ease;
-      }
-
-      button:hover,
-      label.btn:hover {
-        background: #243550;
-        border-color: var(--accent);
-      }
-
-      button.primary {
-        background: var(--accent-strong);
-        border-color: var(--accent);
-        color: #04131d;
-        font-weight: 600;
-      }
-
-      button.primary:hover {
-        background: var(--accent);
-      }
-
-      button.danger {
-        border-color: rgba(239, 68, 68, 0.45);
-        color: #fca5a5;
-      }
-
-      button.active {
-        border-color: var(--accent);
-        background: rgba(56, 189, 248, 0.18);
-        color: #bae6fd;
-      }
-
-      .stage {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr);
-        grid-template-rows: minmax(0, 1fr) 168px;
-        min-width: 0;
-        min-height: 0;
-      }
-
-      #editor-container {
-        position: relative;
-        width: 100%;
-        height: 100%;
-        min-width: 0;
-        min-height: 0;
-        overflow: hidden;
-        background: #060a10;
-      }
-
+      button:hover, label.btn:hover { background: #243550; border-color: var(--accent); }
+      button.primary { background: var(--accent-strong); border-color: var(--accent); color: #04131d; font-weight: 600; }
+      button.primary:hover { background: var(--accent); }
+      button.danger { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+      button.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.18); color: #bae6fd; }
+      #editor-container { position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; background: #060a10; }
       .placeholder {
-        position: absolute;
-        inset: 0;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        color: var(--muted);
-        text-align: center;
-        padding: 24px;
+        position: absolute; inset: 0; display: flex; flex-direction: column;
+        align-items: center; justify-content: center; color: var(--muted); text-align: center; padding: 24px;
       }
-
-      .log-panel {
-        border-top: 1px solid var(--panel-border);
-        background: #090e17;
-        display: flex;
-        flex-direction: column;
-        min-width: 0;
-        min-height: 0;
-        overflow: hidden;
-      }
-
-      .log-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        min-width: 0;
-        padding: 6px 12px;
-        border-bottom: 1px solid var(--panel-border);
-        font-size: 11px;
-        color: var(--muted);
-        text-transform: uppercase;
-        letter-spacing: 0.6px;
-      }
-
+      .log-panel { border-top: 1px solid var(--panel-border); background: #090e17; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+      .log-header { gap: 8px; padding: 6px 12px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
       #event-log {
-        flex: 1;
-        min-width: 0;
-        max-width: 100%;
-        margin: 0;
-        padding: 8px 12px;
-        overflow-y: auto;
-        overflow-x: hidden;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 11.5px;
-        line-height: 1.45;
-        color: #cbd5e1;
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-        word-break: break-word;
+        flex: 1; min-width: 0; max-width: 100%; margin: 0; padding: 8px 12px;
+        overflow-y: auto; overflow-x: hidden; color: #cbd5e1; white-space: pre-wrap;
+        overflow-wrap: anywhere; word-break: break-word;
+        font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       }
-
-      .summary-box {
-        font-size: 12px;
-        color: var(--muted);
-        margin-top: 4px;
-        overflow-wrap: anywhere;
-        word-break: break-word;
-      }
-
+      .summary-box { font-size: 12px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; word-break: break-word; }
+      .btn-sm { padding: 2px 8px; font-size: 11px; }
       @media (max-width: 840px) {
-        .workspace {
-          grid-template-columns: minmax(0, 1fr);
-          grid-template-rows: 260px minmax(0, 1fr);
-        }
-        aside {
-          border-right: 0;
-          border-bottom: 1px solid var(--panel-border);
-        }
-        .brand-sub {
-          display: none;
-        }
+        .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: 260px minmax(0, 1fr); }
+        aside { border-right: 0; border-bottom: 1px solid var(--panel-border); }
+        .brand-sub { display: none; }
       }
     </style>
   </head>
@@ -302,9 +88,9 @@
       <header>
         <div class="brand">
           <span>OpenWayline Host Portal Example</span>
-          <span class="brand-sub" style="color: var(--muted); font-weight: 400">(@open-wayline/sdk UMD Bridge)</span>
+          <span class="brand-sub">(@open-wayline/sdk UMD Bridge)</span>
         </div>
-        <div style="display: flex; align-items: center; gap: 10px">
+        <div class="header-badges">
           <span id="validation-badge" class="badge" data-testid="validation-badge">Safety: --</span>
           <span id="sdk-status" class="badge" data-state="idle" data-testid="bridge-status">
             <span class="dot"></span>
@@ -314,104 +100,17 @@
       </header>
 
       <div class="workspace">
-        <aside>
-          <div class="card">
-            <h3>1. Editor Connection</h3>
-            <div class="row">
-              <input
-                id="editor-url"
-                type="text"
-                value="http://localhost:5173/"
-                aria-label="OpenWayline Editor URL"
-              />
-            </div>
-            <div class="row">
-              <button id="btn-mount" class="primary" data-testid="btn-mount">Mount Editor</button>
-              <button id="btn-destroy" class="danger" data-testid="btn-destroy">Destroy</button>
-            </div>
-          </div>
-
-          <div class="card">
-            <h3>2. Mission &amp; KMZ</h3>
-            <div class="row">
-              <button id="btn-load-demo" data-testid="btn-load-demo">Load Demo Mission</button>
-              <button id="btn-load-area" data-testid="btn-load-area">Load Area 2D</button>
-            </div>
-            <div class="row">
-              <button id="btn-export-kmz" class="primary" data-testid="btn-export-kmz">
-                Export .kmz
-              </button>
-              <button id="btn-export-strict-kmz" data-testid="btn-export-strict-kmz">
-                Export Strict DJI .kmz
-              </button>
-            </div>
-            <div class="row">
-              <label class="btn" for="input-import-kmz">
-                Import .kmz
-                <input
-                  id="input-import-kmz"
-                  type="file"
-                  accept=".kmz,application/vnd.google-earth.kmz"
-                  style="display: none"
-                />
-              </label>
-            </div>
-            <div id="export-summary" class="summary-box" data-testid="export-summary">
-              No KMZ exported yet.
-            </div>
-          </div>
-
-          <div class="card">
-            <h3>3. Theme, Locale &amp; Basemap</h3>
-            <div class="row">
-              <button id="btn-theme-dark" class="active" data-testid="btn-theme-dark">Dark</button>
-              <button id="btn-theme-light" data-testid="btn-theme-light">Light</button>
-              <button id="btn-locale-zh" data-testid="btn-locale-zh">中文</button>
-              <button id="btn-locale-en" class="active" data-testid="btn-locale-en">EN</button>
-            </div>
-            <div class="row">
-              <select id="select-basemap" aria-label="Basemap Provider">
-                <option value="offline-grid" selected>Offline Procedural Grid</option>
-                <option value="carto-dark">Carto Dark Matter</option>
-                <option value="carto-light">Carto Positron Light</option>
-                <option value="osm">OpenStreetMap</option>
-                <option value="esri-imagery">Esri World Imagery</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="card">
-            <h3>4. No-Fly Zones &amp; 3D Tiles</h3>
-            <div class="row">
-              <button id="btn-push-nfz" data-testid="btn-push-nfz">Push Demo NFZ</button>
-              <button id="btn-clear-nfz" data-testid="btn-clear-nfz">Clear NFZs</button>
-            </div>
-            <div class="row">
-              <input
-                id="tiles-url"
-                type="text"
-                placeholder="https://example.com/scene/tileset.json"
-                aria-label="3D Tiles URL"
-              />
-            </div>
-            <div class="row">
-              <button id="btn-load-tiles" data-testid="btn-load-tiles">Load 3D Tiles</button>
-            </div>
-          </div>
-        </aside>
-
+        <aside id="host-controls"></aside>
         <section class="stage">
           <div id="editor-container" data-testid="editor-container">
             <div id="empty-placeholder" class="placeholder">
-              Click <strong>Mount Editor</strong> to embed OpenWayline via origin-verified iframe
-              postMessage bridge.
+              Click <strong>Mount Editor</strong> to embed OpenWayline via origin-verified iframe postMessage bridge.
             </div>
           </div>
-
           <div class="log-panel">
             <div class="log-header">
               <span>Bridge Event &amp; RPC Log</span>
-              <button id="btn-clear-log" style="padding: 2px 8px; font-size: 11px">Clear</button>
+              <button id="btn-clear-log" class="btn-sm">Clear</button>
             </div>
             <pre id="event-log" data-testid="event-log"></pre>
           </div>
@@ -424,248 +123,143 @@
     <script>
       (function () {
         const $ = (id) => document.getElementById(id);
-        const statusBadge = $('sdk-status');
-        const statusText = $('sdk-status-text');
-        const validationBadge = $('validation-badge');
-        const exportSummary = $('export-summary');
-        const eventLog = $('event-log');
-        const editorUrlInput = $('editor-url');
-        const tilesUrlInput = $('tiles-url');
-        const container = $('editor-container');
-        const placeholder = $('empty-placeholder');
+        const el = (tag, props = {}, ...children) => {
+          const node = document.createElement(tag);
+          for (const [k, v] of Object.entries(props)) {
+            if (k === 'dataset') Object.assign(node.dataset, v);
+            else if (k === 'attrs') for (const [ak, av] of Object.entries(v)) node.setAttribute(ak, av);
+            else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+            else if (v !== undefined) node[k] = v;
+          }
+          for (const child of children) if (child != null) node.append(child);
+          return node;
+        };
 
         const params = new URLSearchParams(window.location.search);
-        if (params.get('editorUrl')) {
-          editorUrlInput.value = params.get('editorUrl');
-        }
-
         let editor = null;
         let lastExport = null;
-        let currentTheme = params.get('theme') === 'light' ? 'light' : 'dark';
-        let currentLocale = params.get('locale') === 'zh' ? 'zh' : 'en';
-
-        window.__openWaylineHost = {
-          getEditor: () => editor,
-          getLastExport: () => lastExport,
+        const state = {
+          theme: params.get('theme') === 'light' ? 'light' : 'dark',
+          locale: params.get('locale') === 'zh' ? 'zh' : 'en',
         };
+        window.__openWaylineHost = { getEditor: () => editor, getLastExport: () => lastExport };
+
+        const BASE_CONFIG = {
+          heightMode: 'relativeToStartPoint', takeoffSecurityHeightM: 25,
+          flyToWaylineMode: 'safely', finishAction: 'goHome',
+          exitOnRcLost: 'executeLostAction', executeRcLostAction: 'goBack',
+          globalHeadingMode: 'followWayline', gimbalPitchMode: 'usePointSetting',
+          globalTurnMode: 'toPointAndStopWithDiscontinuityCurvature',
+        };
+        const toRing = (coords) => coords.map(([lng, lat]) => ({ lng, lat }));
+        const makeMission = (meta, cfg, extra) => {
+          const now = new Date().toISOString();
+          return { ...meta, droneId: 'm4e', createdAt: now, updatedAt: now, config: { ...BASE_CONFIG, ...cfg }, ...extra };
+        };
+
+        const createDemoWaypointMission = () => makeMission(
+          {
+            id: 'host-demo-waypoint-01', name: 'Host Embedded Campus Inspection',
+            description: 'Loaded from external host platform via @open-wayline/sdk', type: 'waypoint',
+          },
+          { takeoffPoint: { lng: 113.9428, lat: 22.5322, alt: 0 }, globalAltitudeM: 72, globalSpeedMs: 8, transitionalSpeedMs: 10 },
+          {
+            waypoints: [
+              [113.9429, 22.5324, 72, 8, -45], [113.9441, 22.5324, 85, 7, -55],
+              [113.9442, 22.5334, 85, 7, -65], [113.9429, 22.5333, 72, 8, -45],
+            ].map(([lng, lat, alt, speedMs, gimbalPitchDeg], index) => ({
+              id: `wp-${index + 1}`, index, lng, lat, alt, speedMs, gimbalPitchDeg,
+              actions: [{ id: `act-${index + 1}`, type: 'takePhoto' }],
+            })),
+          },
+        );
+
+        const createDemoAreaMission = () => makeMission(
+          { id: 'host-demo-area-01', name: 'Host Embedded Ortho 2D Survey', type: 'mapping2d' },
+          { takeoffPoint: { lng: 113.9426, lat: 22.532, alt: 0 }, globalAltitudeM: 90, globalSpeedMs: 10, transitionalSpeedMs: 12 },
+          {
+            waypoints: [],
+            areaParams: {
+              polygon: toRing([[113.9425, 22.5321], [113.9446, 22.5321], [113.9446, 22.5337], [113.9425, 22.5337]]),
+              altitudeM: 90, frontOverlapPct: 80, sideOverlapPct: 70, flightAngleDeg: 0,
+              marginM: 10, gimbalPitchDeg: -90, elevationOptimize: false, shootMode: 'distance',
+            },
+          },
+        );
+
+        const DEMO_NFZS = [{
+          id: 'host-demo-nfz-1', name: 'Campus Helipad Zone', severity: 'prohibited', minAltM: 0, maxAltM: 300,
+          polygon: toRing([[113.9433, 22.5322], [113.9438, 22.5322], [113.9438, 22.5327], [113.9433, 22.5327]]),
+        }];
 
         function log(tag, detail) {
           const time = new Date().toISOString().slice(11, 23);
-          const line =
-            detail !== undefined
-              ? `[${time}] [${tag}] ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`
-              : `[${time}] [${tag}]`;
-          eventLog.textContent = `${line}\n${eventLog.textContent}`;
+          const body = detail === undefined ? '' : ` ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`;
+          $('event-log').textContent = `[${time}] [${tag}]${body}\n${$('event-log').textContent}`;
         }
 
-        function setStatus(state, text) {
-          statusBadge.setAttribute('data-state', state);
-          statusText.textContent = text;
+        function setStatus(kind, text) {
+          $('sdk-status').setAttribute('data-state', kind);
+          $('sdk-status-text').textContent = text;
         }
 
-        function createDemoWaypointMission() {
-          const now = new Date().toISOString();
-          return {
-            id: 'host-demo-waypoint-01',
-            name: 'Host Embedded Campus Inspection',
-            description: 'Loaded from external host platform via @open-wayline/sdk',
-            type: 'waypoint',
-            droneId: 'm4e',
-            createdAt: now,
-            updatedAt: now,
-            config: {
-              takeoffPoint: { lng: 113.9428, lat: 22.5322, alt: 0 },
-              heightMode: 'relativeToStartPoint',
-              globalAltitudeM: 72,
-              globalSpeedMs: 8,
-              takeoffSecurityHeightM: 25,
-              transitionalSpeedMs: 10,
-              flyToWaylineMode: 'safely',
-              finishAction: 'goHome',
-              exitOnRcLost: 'executeLostAction',
-              executeRcLostAction: 'goBack',
-              globalHeadingMode: 'followWayline',
-              globalTurnMode: 'toPointAndStopWithDiscontinuityCurvature',
-              gimbalPitchMode: 'usePointSetting',
-            },
-            waypoints: [
-              {
-                id: 'wp-1',
-                index: 0,
-                lng: 113.9429,
-                lat: 22.5324,
-                alt: 72,
-                speedMs: 8,
-                gimbalPitchDeg: -45,
-                actions: [{ id: 'act-1', type: 'takePhoto' }],
-              },
-              {
-                id: 'wp-2',
-                index: 1,
-                lng: 113.9441,
-                lat: 22.5324,
-                alt: 85,
-                speedMs: 7,
-                gimbalPitchDeg: -55,
-                actions: [{ id: 'act-2', type: 'takePhoto' }],
-              },
-              {
-                id: 'wp-3',
-                index: 2,
-                lng: 113.9442,
-                lat: 22.5334,
-                alt: 85,
-                speedMs: 7,
-                gimbalPitchDeg: -65,
-                actions: [{ id: 'act-3', type: 'takePhoto' }],
-              },
-              {
-                id: 'wp-4',
-                index: 3,
-                lng: 113.9429,
-                lat: 22.5333,
-                alt: 72,
-                speedMs: 8,
-                gimbalPitchDeg: -45,
-                actions: [{ id: 'act-4', type: 'takePhoto' }],
-              },
-            ],
-          };
-        }
-
-        function createDemoAreaMission() {
-          const now = new Date().toISOString();
-          return {
-            id: 'host-demo-area-01',
-            name: 'Host Embedded Ortho 2D Survey',
-            type: 'mapping2d',
-            droneId: 'm4e',
-            createdAt: now,
-            updatedAt: now,
-            config: {
-              takeoffPoint: { lng: 113.9426, lat: 22.532, alt: 0 },
-              heightMode: 'relativeToStartPoint',
-              globalAltitudeM: 90,
-              globalSpeedMs: 10,
-              takeoffSecurityHeightM: 25,
-              transitionalSpeedMs: 12,
-              flyToWaylineMode: 'safely',
-              finishAction: 'goHome',
-              exitOnRcLost: 'executeLostAction',
-              executeRcLostAction: 'goBack',
-              globalHeadingMode: 'followWayline',
-              globalTurnMode: 'toPointAndStopWithDiscontinuityCurvature',
-              gimbalPitchMode: 'usePointSetting',
-            },
-            waypoints: [],
-            areaParams: {
-              polygon: [
-                { lng: 113.9425, lat: 22.5321 },
-                { lng: 113.9446, lat: 22.5321 },
-                { lng: 113.9446, lat: 22.5337 },
-                { lng: 113.9425, lat: 22.5337 },
-              ],
-              altitudeM: 90,
-              frontOverlapPct: 80,
-              sideOverlapPct: 70,
-              flightAngleDeg: 0,
-              marginM: 10,
-              gimbalPitchDeg: -90,
-              elevationOptimize: false,
-              shootMode: 'distance',
-            },
-          };
+        function syncToggle(group, value) {
+          state[group] = value;
+          document.querySelectorAll(`[data-toggle="${group}"]`).forEach((btn) =>
+            btn.classList.toggle('active', btn.dataset.value === value),
+          );
         }
 
         function mountEditor() {
-          if (!window.OpenWayline || !window.OpenWayline.OpenWaylineEditor) {
+          if (!window.OpenWayline?.OpenWaylineEditor) {
             setStatus('error', 'SDK bundle missing');
-            log(
-              'error',
-              'window.OpenWayline not found. Run `npm run build` to build packages/sdk/dist/open-wayline-sdk.umd.js.',
-            );
+            log('error', 'window.OpenWayline not found. Run `npm run build` to build packages/sdk/dist/open-wayline-sdk.umd.js.');
             return;
           }
-
-          if (editor) {
-            editor.destroy();
-            editor = null;
-          }
-
-          const url = editorUrlInput.value.trim();
-          placeholder.style.display = 'none';
+          if (editor) { editor.destroy(); editor = null; }
+          $('empty-placeholder').style.display = 'none';
           setStatus('idle', 'Connecting...');
-
           try {
             editor = new window.OpenWayline.OpenWaylineEditor({
-              editorUrl: url,
-              theme: currentTheme,
-              locale: currentLocale,
-              onReady: (info) => {
-                setStatus('ready', `Connected (v${info.protocolVersion})`);
-                log('event:ready', info);
+              editorUrl: $('editor-url').value.trim(),
+              theme: state.theme,
+              locale: state.locale,
+              onReady: (info) => { setStatus('ready', `Connected (v${info.protocolVersion})`); log('event:ready', info); },
+              onMissionChange: ({ mission, stats }) => log('event:missionChange', {
+                name: mission.name, type: mission.type,
+                waypoints: stats?.waypointCount ?? mission.waypoints?.length ?? 0, distanceM: stats?.totalDistanceM,
+              }),
+              onSaveRequest: ({ mission, kmzBytes, fileName }) => log('event:saveRequest', {
+                missionName: mission.name, fileName: fileName || `${mission.name}.kmz`, kmzBytes: kmzBytes ? kmzBytes.byteLength : 0,
+              }),
+              onValidationChange: (r) => {
+                const badge = $('validation-badge');
+                badge.textContent = r.passed ? `Safety: PASS (${r.warningCount} warn)` : `Safety: ${r.errorCount} ERR / ${r.warningCount} WARN`;
+                badge.setAttribute('data-state', r.passed ? 'ready' : 'error');
+                log('event:validationChange', { passed: r.passed, errors: r.errorCount, warnings: r.warningCount });
               },
-              onMissionChange: ({ mission, stats }) => {
-                log('event:missionChange', {
-                  name: mission.name,
-                  type: mission.type,
-                  waypoints: stats?.waypointCount ?? mission.waypoints?.length ?? 0,
-                  distanceM: stats?.totalDistanceM,
-                });
-              },
-              onSaveRequest: ({ mission, kmzBytes, fileName }) => {
-                const size = kmzBytes ? kmzBytes.byteLength : 0;
-                log('event:saveRequest', {
-                  missionName: mission.name,
-                  fileName: fileName || `${mission.name}.kmz`,
-                  kmzBytes: size,
-                });
-              },
-              onValidationChange: (report) => {
-                validationBadge.textContent = report.passed
-                  ? `Safety: PASS (${report.warningCount} warn)`
-                  : `Safety: ${report.errorCount} ERR / ${report.warningCount} WARN`;
-                validationBadge.setAttribute('data-state', report.passed ? 'ready' : 'error');
-                log('event:validationChange', {
-                  passed: report.passed,
-                  errors: report.errorCount,
-                  warnings: report.warningCount,
-                });
-              },
-              onError: (err) => {
-                log('event:error', err);
-              },
+              onError: (err) => log('event:error', err),
             });
-
-            editor.mount(container);
-            log('host:mount', {
-              editorUrl: editor.editorUrl,
-              targetOrigin: editor.targetOrigin,
-            });
+            editor.mount($('editor-container'));
+            log('host:mount', { editorUrl: editor.editorUrl, targetOrigin: editor.targetOrigin });
           } catch (err) {
-            placeholder.style.display = 'flex';
+            $('empty-placeholder').style.display = 'flex';
             setStatus('error', 'Mount failed');
             log('host:error', err instanceof Error ? err.message : String(err));
           }
         }
 
         function destroyEditor() {
-          if (editor) {
-            editor.destroy();
-            editor = null;
-          }
-          placeholder.style.display = 'flex';
+          if (editor) { editor.destroy(); editor = null; }
+          $('empty-placeholder').style.display = 'flex';
           setStatus('idle', 'Disconnected');
-          validationBadge.textContent = 'Safety: --';
-          validationBadge.removeAttribute('data-state');
+          $('validation-badge').textContent = 'Safety: --';
+          $('validation-badge').removeAttribute('data-state');
           log('host:destroy', 'Editor iframe unmounted');
         }
 
         async function runCommand(label, fn) {
-          if (!editor) {
-            log('host:warn', 'Mount the editor first.');
-            return;
-          }
+          if (!editor) { log('host:warn', 'Mount the editor first.'); return; }
           try {
             const result = await fn();
             log(`rpc:${label}`, result);
@@ -675,157 +269,106 @@
           }
         }
 
-        $('btn-mount').addEventListener('click', mountEditor);
-        $('btn-destroy').addEventListener('click', destroyEditor);
-        $('btn-clear-log').addEventListener('click', () => {
-          eventLog.textContent = '';
-        });
-
-        $('btn-load-demo').addEventListener('click', () =>
-          runCommand('loadMission', () => editor.loadMission(createDemoWaypointMission())),
-        );
-
-        $('btn-load-area').addEventListener('click', () =>
-          runCommand('loadMission(area)', () => editor.loadMission(createDemoAreaMission())),
-        );
-
         async function handleExportKmz(djiStrictMode) {
           let exported = null;
-          const rpcLabel = djiStrictMode ? 'exportKmz(strict)' : 'exportKmz';
-          const summary = await runCommand(rpcLabel, async () => {
-            exported = djiStrictMode
-              ? await editor.exportKmz({ djiStrictMode: true })
-              : await editor.exportKmz();
+          const summary = await runCommand(djiStrictMode ? 'exportKmz(strict)' : 'exportKmz', async () => {
+            exported = djiStrictMode ? await editor.exportKmz({ djiStrictMode: true }) : await editor.exportKmz();
             lastExport = exported;
             const c = exported.djiCompliance;
+            const djiCompliance = c && {
+              compliant: c.compliant, score: c.score,
+              passedRules: c.passedRules, checkedRules: c.checkedRules, strictTemplate: c.strictTemplate,
+            };
             return {
-              fileName: exported.fileName,
-              sizeBytes: exported.sizeBytes,
-              djiStrictMode: Boolean(djiStrictMode),
-              hasKml: Boolean(exported.templateKml),
-              hasWpml: Boolean(exported.waylinesWpml),
-              ...(c
-                ? {
-                    djiCompliance: {
-                      compliant: c.compliant,
-                      score: c.score,
-                      passedRules: c.passedRules,
-                      checkedRules: c.checkedRules,
-                      strictTemplate: c.strictTemplate,
-                    },
-                  }
-                : {}),
+              fileName: exported.fileName, sizeBytes: exported.sizeBytes, djiStrictMode: Boolean(djiStrictMode),
+              hasKml: Boolean(exported.templateKml), hasWpml: Boolean(exported.waylinesWpml),
+              ...(djiCompliance ? { djiCompliance } : {}),
             };
           });
-          if (summary && exported && exported.kmzBytes) {
-            const compNote = exported.djiCompliance
-              ? ` · DJI ${exported.djiCompliance.score}/100 (${exported.djiCompliance.passedRules}/${exported.djiCompliance.checkedRules})`
-              : '';
-            exportSummary.textContent = `Exported ${exported.fileName} (${exported.sizeBytes} bytes${compNote})`;
-            const blob = new Blob([exported.kmzBytes], {
-              type: 'application/vnd.google-earth.kmz',
-            });
-            const dlUrl = URL.createObjectURL(blob);
-            const anchor = document.createElement('a');
-            anchor.href = dlUrl;
-            anchor.download = exported.fileName || 'mission.kmz';
-            anchor.click();
+          if (summary && exported?.kmzBytes) {
+            const c = exported.djiCompliance;
+            const note = c ? ` · DJI ${c.score}/100 (${c.passedRules}/${c.checkedRules})` : '';
+            $('export-summary').textContent = `Exported ${exported.fileName} (${exported.sizeBytes} bytes${note})`;
+            const dlUrl = URL.createObjectURL(new Blob([exported.kmzBytes], { type: 'application/vnd.google-earth.kmz' }));
+            Object.assign(document.createElement('a'), { href: dlUrl, download: exported.fileName || 'mission.kmz' }).click();
             setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
           }
         }
 
-        $('btn-export-kmz').addEventListener('click', () => handleExportKmz(false));
-        $('btn-export-strict-kmz').addEventListener('click', () => handleExportKmz(true));
-
-        $('input-import-kmz').addEventListener('change', async (e) => {
-          const file = e.target.files && e.target.files[0];
+        // Data-driven sidebar cards: single source of truth for markup, data-testids & event handlers
+        const mkBtn = (id, textContent, onclick, className = '') =>
+          el('button', { id, className, textContent, dataset: { testid: id }, onclick });
+        const mkRpcBtn = (id, label, rpc, fn, cls = '') => mkBtn(id, label, () => runCommand(rpc, fn), cls);
+        const mkToggle = (id, textContent, group, value) => el('button', {
+          id, textContent, className: state[group] === value ? 'active' : '',
+          dataset: { testid: id, toggle: group, value },
+          onclick: () => {
+            syncToggle(group, value);
+            runCommand(group === 'theme' ? 'setTheme' : 'setLocale', () =>
+              group === 'theme' ? editor.setTheme(value) : editor.setLocale(value),
+            );
+          },
+        });
+        const handleImport = async (e) => {
+          const file = e.target.files?.[0];
           if (!file) return;
           const bytes = await file.arrayBuffer();
           await runCommand('importKmz', () => editor.importKmz(bytes, file.name));
           e.target.value = '';
-        });
+        };
+        const handleLoadTiles = () => {
+          const url = $('tiles-url').value.trim();
+          if (!url) log('host:warn', 'Enter a 3D Tiles tileset.json URL first.');
+          else runCommand('load3DTiles', () => editor.load3DTiles(url, 'Host 3D Tiles'));
+        };
 
-        function updateThemeButtons(theme) {
-          currentTheme = theme;
-          $('btn-theme-dark').classList.toggle('active', theme === 'dark');
-          $('btn-theme-light').classList.toggle('active', theme === 'light');
+        const BASEMAPS = [
+          ['offline-grid', 'Offline Procedural Grid'], ['carto-dark', 'Carto Dark Matter'],
+          ['carto-light', 'Carto Positron Light'], ['osm', 'OpenStreetMap'], ['esri-imagery', 'Esri World Imagery'],
+        ];
+        const CARDS = [
+          ['1. Editor Connection', [
+            [el('input', { id: 'editor-url', type: 'text', value: params.get('editorUrl') || 'http://localhost:5173/', attrs: { 'aria-label': 'OpenWayline Editor URL' } })],
+            [mkBtn('btn-mount', 'Mount Editor', mountEditor, 'primary'), mkBtn('btn-destroy', 'Destroy', destroyEditor, 'danger')],
+          ]],
+          ['2. Mission & KMZ', [
+            [
+              mkRpcBtn('btn-load-demo', 'Load Demo Mission', 'loadMission', () => editor.loadMission(createDemoWaypointMission())),
+              mkRpcBtn('btn-load-area', 'Load Area 2D', 'loadMission(area)', () => editor.loadMission(createDemoAreaMission())),
+            ],
+            [mkBtn('btn-export-kmz', 'Export .kmz', () => handleExportKmz(false), 'primary'), mkBtn('btn-export-strict-kmz', 'Export Strict DJI .kmz', () => handleExportKmz(true))],
+            [el('label', { className: 'btn', htmlFor: 'input-import-kmz' }, 'Import .kmz', el('input', { id: 'input-import-kmz', type: 'file', accept: '.kmz,application/vnd.google-earth.kmz', hidden: true, onchange: handleImport }))],
+          ], el('div', { id: 'export-summary', className: 'summary-box', textContent: 'No KMZ exported yet.', dataset: { testid: 'export-summary' } })],
+          ['3. Theme, Locale & Basemap', [
+            [
+              mkToggle('btn-theme-dark', 'Dark', 'theme', 'dark'), mkToggle('btn-theme-light', 'Light', 'theme', 'light'),
+              mkToggle('btn-locale-zh', '中文', 'locale', 'zh'), mkToggle('btn-locale-en', 'EN', 'locale', 'en'),
+            ],
+            [el('select', {
+              id: 'select-basemap', attrs: { 'aria-label': 'Basemap Provider' },
+              onchange: (e) => runCommand('setBasemap', () => editor.setBasemap({ provider: e.target.value })),
+            }, ...BASEMAPS.map(([value, textContent], i) => el('option', { value, textContent, selected: i === 0 })))],
+          ]],
+          ['4. No-Fly Zones & 3D Tiles', [
+            [
+              mkRpcBtn('btn-push-nfz', 'Push Demo NFZ', 'setNoFlyZones', () => editor.setNoFlyZones(DEMO_NFZS)),
+              mkRpcBtn('btn-clear-nfz', 'Clear NFZs', 'setNoFlyZones(clear)', () => editor.setNoFlyZones([])),
+            ],
+            [el('input', { id: 'tiles-url', type: 'text', placeholder: 'https://example.com/scene/tileset.json', attrs: { 'aria-label': '3D Tiles URL' } })],
+            [mkBtn('btn-load-tiles', 'Load 3D Tiles', handleLoadTiles)],
+          ]],
+        ];
+
+        const aside = $('host-controls');
+        for (const [title, rows, footer] of CARDS) {
+          aside.append(el('div', { className: 'card' }, el('h3', { textContent: title }), ...rows.map((items) => el('div', { className: 'row' }, ...items)), footer));
         }
 
-        function updateLocaleButtons(locale) {
-          currentLocale = locale;
-          $('btn-locale-zh').classList.toggle('active', locale === 'zh');
-          $('btn-locale-en').classList.toggle('active', locale === 'en');
-        }
-
-        $('btn-theme-dark').addEventListener('click', () => {
-          updateThemeButtons('dark');
-          runCommand('setTheme', () => editor.setTheme('dark'));
-        });
-
-        $('btn-theme-light').addEventListener('click', () => {
-          updateThemeButtons('light');
-          runCommand('setTheme', () => editor.setTheme('light'));
-        });
-
-        $('btn-locale-zh').addEventListener('click', () => {
-          updateLocaleButtons('zh');
-          runCommand('setLocale', () => editor.setLocale('zh'));
-        });
-
-        $('btn-locale-en').addEventListener('click', () => {
-          updateLocaleButtons('en');
-          runCommand('setLocale', () => editor.setLocale('en'));
-        });
-
-        $('select-basemap').addEventListener('change', (e) => {
-          const provider = e.target.value;
-          runCommand('setBasemap', () => editor.setBasemap({ provider }));
-        });
-
-        $('btn-push-nfz').addEventListener('click', () =>
-          runCommand('setNoFlyZones', () =>
-            editor.setNoFlyZones([
-              {
-                id: 'host-demo-nfz-1',
-                name: 'Campus Helipad Zone',
-                severity: 'prohibited',
-                minAltM: 0,
-                maxAltM: 300,
-                polygon: [
-                  { lng: 113.9433, lat: 22.5322 },
-                  { lng: 113.9438, lat: 22.5322 },
-                  { lng: 113.9438, lat: 22.5327 },
-                  { lng: 113.9433, lat: 22.5327 },
-                ],
-              },
-            ]),
-          ),
-        );
-
-        $('btn-clear-nfz').addEventListener('click', () =>
-          runCommand('setNoFlyZones(clear)', () => editor.setNoFlyZones([])),
-        );
-
-        $('btn-load-tiles').addEventListener('click', () => {
-          const tilesUrl = tilesUrlInput.value.trim();
-          if (!tilesUrl) {
-            log('host:warn', 'Enter a 3D Tiles tileset.json URL first.');
-            return;
-          }
-          runCommand('load3DTiles', () => editor.load3DTiles(tilesUrl, 'Host 3D Tiles'));
-        });
-
+        $('btn-clear-log').addEventListener('click', () => { $('event-log').textContent = ''; });
         if (window.location.protocol === 'file:') {
-          log(
-            'host:warn',
-            'Opened via file:// (opaque origin). Serve the repo over HTTP (e.g. `python3 -m http.server 8080`) for strict postMessage origin verification.',
-          );
+          log('host:warn', 'Opened via file:// (opaque origin). Serve over HTTP (e.g. `python3 -m http.server 8080`) for origin verification.');
         }
-
-        // Auto-mount on load so embedded handshake starts immediately
-        if (params.get('autoMount') !== '0') {
-          mountEditor();
-        }
+        if (params.get('autoMount') !== '0') mountEditor();
       })();
     </script>
   </body>
