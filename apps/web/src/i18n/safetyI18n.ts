@@ -230,6 +230,65 @@ export function localizeSafetyIssue(
     };
   }
 
+  if (issue.code === 'BUILDING_COLLISION_RISK') {
+    return {
+      domainLabel,
+      title: `${wpText}与三维建筑结构碰撞风险`,
+      message: '航点或航段穿入目标建筑三维包络内部且低于建筑顶高，请增大安全退距或抬升越顶高度。',
+    };
+  }
+  if (issue.code === 'WAYPOINT_OUTSIDE_DEM') {
+    return {
+      domainLabel,
+      title: `${wpText}超出已加载 DEM 地形覆盖范围`,
+      message: '部分或全部航点落在当前 GeoTIFF DEM 边界之外，可能导致仿地高程断崖跌落，请加载完整覆盖测区的 DEM。',
+    };
+  }
+  if (issue.code === 'AGL_MISSING_DEM') {
+    return {
+      domainLabel,
+      title: '相对地面模式尚未加载 DEM 地形文件',
+      message: '当前未加载 GeoTIFF DEM，相对地面高度暂按平坦地面估算，建议导入测区 DEM 以启用精确三维仿地。',
+    };
+  }
+  if (issue.code === 'UNSUPPORTED_REALTIME_FOLLOW') {
+    return {
+      domainLabel,
+      title: '当前机型不支持实时仿地传感器模式',
+      message: '所选机型硬件不支持实时仿地，导出 KMZ 时将自动回退为 DEM 烘焙高度或相对起飞点高度。',
+    };
+  }
+  if (issue.code === 'AIRCRAFT_TEMPLATE_LIMITED') {
+    return {
+      domainLabel,
+      title: '当前机型模板兼容性提示',
+      message: '所选机型在司空/遥控器上对该模板原生支持受限，建议确认固件版本或切换为通用航点航线。',
+    };
+  }
+  if (issue.code === 'TRANSIT_CROSSES_NFZ') {
+    const zoneMatch = issue.title.match(/:\s*(.+)$/) ?? issue.message.match(/"([^"]+)"/);
+    const zoneName = zoneMatch?.[1] ?? '禁飞区';
+    return {
+      domainLabel,
+      title: `起飞进场或返航航段穿越禁飞区：${zoneName}`,
+      message: `起飞点往返航线首尾点之间的直线进场/返航路径穿过禁飞区「${zoneName}」，请调整起飞点位置或增设绕飞航点。`,
+    };
+  }
+  if (issue.code === 'WAYLINE_MULTI_FOLDER_CHUNKED') {
+    return {
+      domainLabel,
+      title: '单条航线超过 1000 航点上限（自动分架次导出）',
+      message: `当前航线共 ${actual} 个航点，超出大疆飞控单条航线 1000 点上限，导出 KMZ 时将自动拆分为多段连续执行航线。`,
+    };
+  }
+  if (issue.code === 'SHUTTER_INTERVAL_EXCEEDED') {
+    return {
+      domainLabel,
+      title: `拍照触发间隔过快（${actual}s < 相机最快 ${limit}s）`,
+      message: `当前航速与航向重叠率要求每 ${actual} 秒拍一张，快于相机最短快门间隔 ${limit} 秒，请适当降低飞行速度。`,
+    };
+  }
+
   switch (issue.domain) {
     case 'ALTITUDE_LIMIT':
       return {

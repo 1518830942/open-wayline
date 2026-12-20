@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.0] - 2026-12-20
+
+**Authentic DJI FlightHub 2 / Pilot 2 Protocol Alignment, Anti-Collision 3D Planners, Nationwide Survey Workflow & Mobile Touch Hardening.** Restores a lean, maintainable core architecture while calibrating all 17 aircraft/payload profiles, WPML 1.0.6 XML wire details, and 3D geometric planners against 91 real DJI FlightHub 2 and Pilot 2 `.kmz` archives, and adds end-to-end nationwide field-survey tooling, China-direct WGS-84-aligned basemaps, persistent local terrain/preferences, and mobile touch safeguards.
+
+### Protocol Truth, Aircraft Profiles & 3D Geometric Planners (`@open-wayline/core`)
+- **Authentic WPML 1.0.6 Wire Output & 91-Archive FlightHub 2 Compatibility**:
+  - Calibrated `<wpml:useStraightLine>` across all 4 turn modes (`1` for `toPointAndStopWithDiscontinuityCurvature` and `coordinateTurn`; `0` for `toPointAndStopWithContinuityCurvature` and `toPointAndPassWithContinuityCurvature`), `<wpml:imageFormat>` per payload lens layout (`visable`, `visable,ir`, `wide,ir`, `wide`), 35mm-equivalent `<wpml:focalLength>` with `<wpml:isUseFocalFactor>`, valid `template.kml` `<wpml:heightMode>` mapping (`WGS84` ellipsoidal execution height normalized to valid `EGM96` template metadata), and `<wpml:globalRTHHeight>` / `<wpml:takeOffRefPoint>` formatting.
+  - Hardened KMZ import against real FlightHub 2 quirks (ignoring placeholder `0,0,0` POI tags unless `towardPOI` is active, preserving `-90°` nadir pitch on `startTimeLapse` / `startContinuousShooting` survey action groups, and recovering route-mode AI patrol missions under strict templates).
+- **Calibrated 17-Aircraft & Payload Hardware Specs**:
+  - Verified `droneEnumValue` / `droneSubEnumValue` / `payloadEnumValue` pairings (including RC vs Dock dual-enum compatibility on Matrice 3D/3TD `91/90`, Matrice 4E/4T `99`, Matrice 4D/4TD `100`, Mavic 3M `77/2` + `payload 68`, and Matrice 350 RTK + Zenmuse P1/H20/H20T/H30T), physical sensor dimensions, thermal sub-camera intrinsics, and Dock 3 `realTimeFollowSurface` hardware capability flags.
+- **Building-Collision-Free 3D Planners & Safety Checks**:
+  - **5-Way Oblique (`mapping3d`)**: Shifts all 4 oblique camera passes backward along the optical look vector by `H · cot(|pitch|)` so oblique passes frame the target survey polygon instead of shooting neighboring blocks.
+  - **Building/Dam Facade (`facade`)**: Offsets inclined wall flights along the true 3D surface normal (`d·cos θ` horizontal, `+d·sin θ` vertical) with optional horizontal end extension.
+  - **Prism, Cylinder & Surface Envelope Inspection (`mappingPrism`, `mappingCylinder`, `surfaceInspect`)**:Inserts exterior corner-detour waypoints between adjacent building faces and perimeter transition climbs before rooftop scans so flight segments never cut through 3D building volumes; supports direct 3D surface-normal click sampling (`samplePoints`).
+  - **Thermal Dual-Sensor & Terrain/Hardware Safety**: Validates thermal IR shutter/overlap constraints alongside visible cameras, enforces real-time surface-follow altitude windows and hardware sensor availability, checks takeoff/RTH security heights, and flags steep inter-waypoint climb angles.
+
+### Nationwide Field-Survey Workflow, China-Direct Basemaps & Persistence (`@open-wayline/web`)
+- **Nationwide Location Search, Coordinate Jump & KML/GeoJSON Boundary Import**:
+  - Added unified place-name & flexible coordinate search (`lat, lng`, `lng, lat`, DMS, map URL `@lat,lng`, offline city gazetteer + online fallback), browser GPS jump, **"New Mission Here"**, and direct `.kml` / `.geojson` / `.json` survey polygon, corridor centerline, and waypoint import (via sidebar, inspector, or viewport drag-and-drop).
+  - Non-destructive mode switching preserves custom work sites and user-drawn boundaries nationwide instead of resetting back to the demo campus, and automatically synchronizes distant takeoff reference points.
+- **China-Direct WGS-84-Aligned Satellite & Road Basemaps**:
+  - Added China-direct AutoNavi Satellite (`amap-satellite`) and AutoNavi Road (`amap-road`) basemaps with built-in clean-room GCJ-02 ↔ WGS-84 WebMercator tile alignment (`< 0.5 m` round-trip error) so domestic imagery aligns directly with WGS-84 drone waypoints without proxy or token setup.
+- **Interactive Map Vertex Editing, 3D Surface Sampling & Full Reload Persistence**:
+  - Added draggable polygon/polyline/NFZ vertex handles, edge-midpoint insertion handles, right-click and inspector vertex deletion, interactive takeoff & POI map pickers, waypoint insertion/reversal/batch altitude-speed apply, and 3D building/tileset surface-normal click sampling.
+  - Persisted active mission ID, loaded GeoTIFF/synthetic DEM elevation grids (`IndexedDB`), basemap config, strict DJI export mode, demo campus visibility, and external 3D Tiles URLs across full browser reloads; isolated Undo/Redo stacks across separate missions.
+
+### Mobile Touch Hard Rules, Dual ESM/CJS/UMD SDK & Server (`@open-wayline/sdk`, `@open-wayline/server`)
+- **Mobile & Touch Browser Hardening**:
+  - Enforced `font-size >= 16px` across all touch/mobile `input`, `select`, and `textarea` controls (including compact action editors and embedded host controls) to prevent iOS Safari focus auto-zoom and horizontal viewport shake.
+  - Eliminated Chinese IME `isComposing` button-click submission swallowing by decoupling live search/text inputs from IME-deferred bindings while protecting global keyboard shortcuts during IME composition.
+  - Preserved `< 600px` mobile header `.kmz` import access, added a floating **"Undo Last Point"** button on the mobile drawing banner without overlapping the right tool rail, and capped safety/waypoint table DOM rows with expand toggles for smooth rendering on 4,000+ waypoint routes.
+- **SDK CommonJS Support & Race-Free Host Handshake**:
+  - Shipped a clean CommonJS bundle (`open-wayline-sdk.cjs`) alongside ESM (`open-wayline-sdk.es.js`) and UMD (`open-wayline-sdk.umd.js`) so `require('@open-wayline/sdk')` works natively in Node.js 20/22+.
+  - Deferred iframe `ready` emission until IndexedDB studio initialization completes (eliminating `onReady -> loadMission` overwrite races), hardened partial mission payload normalization, and supported local private-LAN HTTP cross-port development origins.
+- **Server CORS & Multipart Metadata Normalization**:
+  - Normalized trailing slashes on configured `OPENWAYLINE_CORS_ORIGIN` entries and extracted multipart form metadata (`strictTemplate`, `options`, `safetyLimits`, `noFlyZones`) regardless of field ordering before `.kmz` file parts.
+
+#### `v1.4.0` 中文更新摘要
+- **大疆司空 2 / Pilot 2 协议真值校准与三维防穿模几何算法**：基于 91 份真实大疆航线包校准全部 17 款机型与负载枚举、`<wpml:useStraightLine>` 转弯直线标记、多镜头 `<wpml:imageFormat>`、35mm 等效变焦焦距及严格模式导入回显；补齐五向倾斜摄影 `H·cot(|pitch|)` 视线退后对准、斜面法线三维偏移、棱柱/贴近建筑转角外绕与上楼顶防穿模过渡航点，并新增三维模型表面点击法线采点与热红外双光重叠率/实时仿地硬件能力安全校验。
+- **全国任意选址、KML/GeoJSON 测区导入、高德国内直连纠偏底图与刷新持久化**：支持全国城市地名与多格式经纬度跳转、浏览器定位、当前位置一键新建任务、`.kml`/`.geojson` 测区多边形与走廊中心线导入；切换航线模式完整保留当前作业选址与已绘测区；内置高德卫星影像与高德街道地图（国内直连免代理，自带 GCJ-02 ↔ WGS-84 亚米级瓦片对齐）；支持地图上直接拖拽顶点、拖拽边线中点插点与删除顶点；当前激活任务、GeoTIFF 高程数据、底图、严格导出开关与外部 3D Tiles 刷新页面后完整保留。
+- **手机浏览器触屏硬规则、SDK CommonJS 兼容与服务端增强**：触屏与窄屏下全部 `input / select / textarea` 字号统一 `≥ 16px`（防止 iOS Safari 聚焦自动放大晃动）；彻底解决中文输入法组词未结束时点击「跳转」按钮被吞的问题；保留 `< 600px` 手机顶栏导入按钮并在地图绘区横幅提供「撤销上一点」触屏按钮；`@open-wayline/sdk` 新增 `.cjs` 原生 CommonJS 导出并消除宿主 `onReady` 加载竞态；服务端支持跨域地址尾斜杠自动兼容与多段表单附加参数解析。
+
+---
+
 ## [1.3.0] - 2026-12-14
 
 **High-Performance Release.** Planning, safety checking, KMZ export/import, 3D rendering, and the optional server are now an order of magnitude faster on large missions. Output is unchanged: the same WPML 1.0.6 bytes, the same 19 DJI hardware compliance rules, the same 6 safety domains, and the same EGM96 accuracy. The test suite grew from `91` to `101` tests, including equivalence, boundary, concurrency, and UI regression tests.

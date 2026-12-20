@@ -308,22 +308,27 @@ describe('Pre-Release Security & Protocol Hardening Regressions (C-01..C-14 + UX
       return planMission(m);
     };
 
-    // Positive tilt (+30°): wall leans North (+north) as height increases -> top wp moves North relative to bottom wp
+    // Positive tilt (+30°): wall leans North (+north) as height increases -> top wp moves North and lifts by +d*sin(30°)
     const tiltedBack = makeFacade(30);
+    const topWp = tiltedBack.waypoints[tiltedBack.waypoints.length - 1]!;
     const bottomBack = wgs84ToEnu(tiltedBack.waypoints[0], origin);
-    const topBack = wgs84ToEnu(tiltedBack.waypoints[tiltedBack.waypoints.length - 1], origin);
+    const topBack = wgs84ToEnu(topWp, origin);
     expect(topBack.north).toBeGreaterThan(bottomBack.north + 15);
-    // Perpendicular distance to tilted wall y = (h-10)*tan(30°) equals 15m
-    const wallYTopBack = 40 * Math.tan((30 * Math.PI) / 180);
-    expect((wallYTopBack - topBack.north) * Math.cos((30 * Math.PI) / 180)).toBeCloseTo(15, 0);
+    expect(topWp.alt).toBeCloseTo(50 + 15 * Math.sin((30 * Math.PI) / 180), 2);
+    // Perpendicular 3D distance to tilted wall plane y = (z-10)*tan(30°) equals 15m
+    const wallYAtTopAlt = (topWp.alt - 10) * Math.tan((30 * Math.PI) / 180);
+    expect((wallYAtTopAlt - topBack.north) * Math.cos((30 * Math.PI) / 180)).toBeCloseTo(15, 1);
 
-    // Negative overhang (-30°): wall leans South (-north) -> top wp moves FURTHER South (never inside wall!)
+    // Negative overhang (-30°): wall leans South (-north) -> top wp moves FURTHER South at 15m 3D normal clearance
     const overhang = makeFacade(-30);
+    const topOverWp = overhang.waypoints[overhang.waypoints.length - 1]!;
     const bottomOver = wgs84ToEnu(overhang.waypoints[0], origin);
-    const topOver = wgs84ToEnu(overhang.waypoints[overhang.waypoints.length - 1], origin);
+    const topOver = wgs84ToEnu(topOverWp, origin);
     expect(topOver.north).toBeLessThan(bottomOver.north - 15);
-    const wallYTopOver = -40 * Math.tan((30 * Math.PI) / 180);
-    expect(topOver.north).toBeLessThan(wallYTopOver - 15);
+    expect(topOverWp.alt).toBeCloseTo(50 + 15 * Math.sin((-30 * Math.PI) / 180), 2);
+    const wallYAtTopOverAlt = -(topOverWp.alt - 10) * Math.tan((30 * Math.PI) / 180);
+    expect(topOver.north).toBeLessThan(wallYAtTopOverAlt - 15);
+    expect((wallYAtTopOverAlt - topOver.north) * Math.cos((30 * Math.PI) / 180)).toBeCloseTo(15, 1);
   });
 
   it('C-06: embedded 1-deg NGA EGM96 geoid matches global reference within ~2m and guards NaN', () => {

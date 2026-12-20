@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { locale, messages } from '../i18n';
 import { localizeDjiComplianceIssue } from '../i18n/safetyI18n';
 import {
@@ -19,62 +19,15 @@ import AppIcon from './AppIcon.vue';
 
 const MAX_HIGHLIGHT_LINES = 260;
 const MAX_HIGHLIGHT_CHARS = 42_000;
-const RAW_LINE_H = 18;
-const DEFAULT_RAW_VIEWPORT_PX = 504;
-const RAW_OVERSCAN_LINES = 16;
-const MAX_VIRTUAL_SCROLL_PX = 10_000_000;
 
 const activeTab = ref<'template' | 'waylines'>('template');
 const showFullRaw = ref(false);
 const copied = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
-const rawViewerRef = ref<HTMLElement | null>(null);
-const rawScrollTop = ref(0);
-const rawViewportHeight = ref(DEFAULT_RAW_VIEWPORT_PX);
 const dropActive = ref(false);
-let rawResizeObserver: ResizeObserver | null = null;
-
-function syncRawViewportHeight(): void {
-  const el = rawViewerRef.value;
-  if (el && el.clientHeight > 0) {
-    rawViewportHeight.value = el.clientHeight;
-  }
-}
-
-function disconnectRawObserver(): void {
-  if (rawResizeObserver) {
-    rawResizeObserver.disconnect();
-    rawResizeObserver = null;
-  }
-}
-
-onBeforeUnmount(() => {
-  disconnectRawObserver();
-});
 
 watch([activeTab, kmzModalOpen], () => {
   showFullRaw.value = false;
-  rawScrollTop.value = 0;
-  disconnectRawObserver();
-});
-
-watch(showFullRaw, (showing) => {
-  rawScrollTop.value = 0;
-  disconnectRawObserver();
-  if (rawViewerRef.value) {
-    rawViewerRef.value.scrollTop = 0;
-  }
-  if (showing) {
-    void nextTick(() => {
-      syncRawViewportHeight();
-      if (rawViewerRef.value && typeof ResizeObserver !== 'undefined') {
-        rawResizeObserver = new ResizeObserver(() => {
-          syncRawViewportHeight();
-        });
-        rawResizeObserver.observe(rawViewerRef.value);
-      }
-    });
-  }
 });
 
 const activeXml = computed(() =>
@@ -104,155 +57,32 @@ const localizedComplianceIssues = computed(() => {
   }));
 });
 
-/**
- * Counts newlines in a multi-MB string using V8's SIMD-accelerated `indexOf('\n')`
- * without allocating `275,000+` string objects via `raw.split('\n')`!
- */
-function countLinesFast(raw: string, startFromOffset = 0, initialLines = 1): number {
-  let count = initialLines;
-  let idx = raw.indexOf('\n', startFromOffset);
-  while (idx !== -1) {
-    count += 1;
-    idx = raw.indexOf('\n', idx + 1);
-  }
-  return count;
-}
-
 const previewMeta = computed(() => {
-  if (!kmzModalOpen.value) {
-    return {
-      isTruncated: false,
-      shownLines: 0,
-      totalLines: 0,
-      previewSlice: '',
-    };
-  }
   const raw = activeXml.value || messages.value.kmz.compilingPlaceholder;
-  const rawLen = raw.length;
+  const lines = raw.split('\n');
+  const totalLines = lines.length;
+  const isTruncated =
+    totalLines > MAX_HIGHLIGHT_LINES || raw.length > MAX_HIGHLIGHT_CHARS;
 
-  // Scan ONLY the first MAX_HIGHLIGHT_LINES newlines via indexOf('\n')
-  let linesFound = 1;
-  let searchPos = 0;
-  let cutOffset = -1;
-
-  while (linesFound <= MAX_HIGHLIGHT_LINES) {
-    const nl = raw.indexOf('\n', searchPos);
-    if (nl === -1) {
-      break;
-    }
-    if (linesFound === MAX_HIGHLIGHT_LINES) {
-      cutOffset = nl;
-      break;
-    }
-    linesFound += 1;
-    searchPos = nl + 1;
-    if (searchPos >= MAX_HIGHLIGHT_CHARS) {
-      cutOffset = MAX_HIGHLIGHT_CHARS;
-      break;
-    }
-  }
-
-  const exceedsCharCap = rawLen > MAX_HIGHLIGHT_CHARS;
-  if (cutOffset === -1 && !exceedsCharCap) {
+  if (!isTruncated) {
     return {
       isTruncated: false,
-      shownLines: linesFound,
-      totalLines: linesFound,
+      shownLines: totalLines,
+      totalLines,
       previewSlice: raw,
     };
   }
 
-  const finalCut =
-    cutOffset !== -1 ? Math.min(cutOffset, MAX_HIGHLIGHT_CHARS) : MAX_HIGHLIGHT_CHARS;
-  const previewSlice = raw.slice(0, finalCut);
-  const shownLines = countLinesFast(previewSlice, 0, 1);
-  const totalLines =
-    cutOffset !== -1 && finalCut === cutOffset
-      ? countLinesFast(raw, cutOffset + 1, MAX_HIGHLIGHT_LINES + 1)
-      : countLinesFast(raw, finalCut, shownLines);
-
+  let previewSlice = lines.slice(0, MAX_HIGHLIGHT_LINES).join('\n');
+  if (previewSlice.length > MAX_HIGHLIGHT_CHARS) {
+    previewSlice = previewSlice.slice(0, MAX_HIGHLIGHT_CHARS);
+  }
+  const shownLines = previewSlice.split('\n').length;
   return {
     isTruncated: true,
     shownLines,
     totalLines,
     previewSlice,
-  };
-});
-
-// Lazily built Int32Array newline offset index ONLY when user clicks "Show Full Raw"
-let cachedRawRef = '';
-let cachedLineStarts: Int32Array | null = null;
-
-function getLineStarts(raw: string): Int32Array {
-  if (raw === cachedRawRef && cachedLineStarts) {
-    return cachedLineStarts;
-  }
-  const totalLines = countLinesFast(raw, 0, 1);
-  const starts = new Int32Array(totalLines + 1);
-  starts[0] = 0;
-  let lineIdx = 1;
-  let pos = raw.indexOf('\n', 0);
-  while (pos !== -1) {
-    starts[lineIdx++] = pos + 1;
-    pos = raw.indexOf('\n', pos + 1);
-  }
-  starts[totalLines] = raw.length + 1;
-  cachedRawRef = raw;
-  cachedLineStarts = starts;
-  return starts;
-}
-
-function onRawScroll(ev: Event): void {
-  const el = ev.target as HTMLElement;
-  rawScrollTop.value = el.scrollTop;
-  if (el.clientHeight > 0 && el.clientHeight !== rawViewportHeight.value) {
-    rawViewportHeight.value = el.clientHeight;
-  }
-}
-
-const virtualRawWindow = computed(() => {
-  if (!kmzModalOpen.value || !showFullRaw.value) {
-    return { totalHeightPx: 0, offsetTopPx: 0, textChunk: '' };
-  }
-  const raw = activeXml.value;
-  if (!raw) {
-    return { totalHeightPx: 0, offsetTopPx: 0, textChunk: '' };
-  }
-  const starts = getLineStarts(raw);
-  const totalLines = starts.length - 1;
-  const naturalHeight = totalLines * RAW_LINE_H;
-  const viewportH = Math.max(RAW_LINE_H, rawViewportHeight.value);
-  const visibleLines = Math.ceil(viewportH / RAW_LINE_H) + 2;
-
-  let totalHeightPx: number;
-  let virtualTop: number;
-  if (naturalHeight <= MAX_VIRTUAL_SCROLL_PX) {
-    totalHeightPx = naturalHeight;
-    virtualTop = Math.min(Math.max(0, rawScrollTop.value), Math.max(0, naturalHeight - viewportH));
-  } else {
-    totalHeightPx = MAX_VIRTUAL_SCROLL_PX;
-    const maxScrollTop = Math.max(1, totalHeightPx - viewportH);
-    const maxVirtualTop = Math.max(0, naturalHeight - viewportH);
-    const ratio = Math.min(1, Math.max(0, rawScrollTop.value / maxScrollTop));
-    virtualTop = ratio * maxVirtualTop;
-  }
-
-  const firstVisible = Math.floor(virtualTop / RAW_LINE_H);
-  const startLine = Math.max(0, firstVisible - RAW_OVERSCAN_LINES);
-  const endLine = Math.min(totalLines, firstVisible + visibleLines + RAW_OVERSCAN_LINES);
-
-  const charStart = starts[startLine] ?? 0;
-  const nextLineStart = starts[endLine] ?? raw.length + 1;
-  const charEnd = Math.min(raw.length, Math.max(charStart, nextLineStart - 1));
-  const offsetTopPx =
-    naturalHeight <= MAX_VIRTUAL_SCROLL_PX
-      ? startLine * RAW_LINE_H
-      : Math.max(0, Math.round(rawScrollTop.value - (virtualTop - startLine * RAW_LINE_H)));
-
-  return {
-    totalHeightPx,
-    offsetTopPx,
-    textChunk: raw.slice(charStart, charEnd),
   };
 });
 
@@ -282,7 +112,6 @@ const truncationText = computed(() =>
 );
 
 async function copyXml(): Promise<void> {
-  if (!activeXml.value) return;
   try {
     await navigator.clipboard.writeText(activeXml.value);
     copied.value = true;
@@ -422,13 +251,7 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
 
         <div class="toolbar-actions">
           <span class="badge badge-info mono">{{ messages.kmz.sizeLabel }}: {{ sizeKb }}</span>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="!activeXml"
-            data-testid="btn-copy-xml"
-            @click="copyXml"
-          >
+          <button type="button" class="btn btn-sm" @click="copyXml">
             <AppIcon :name="copied ? 'check' : 'copy'" :size="12" />
             {{ copied ? messages.kmz.copied : messages.kmz.copyXml }}
           </button>
@@ -469,23 +292,11 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
         class="xml-viewer mono"
         data-testid="kmz-xml-content"
       ><code v-html="highlightedPreview" /></pre>
-      <div
+      <pre
         v-else
-        ref="rawViewerRef"
-        class="xml-viewer xml-viewer-virtual mono"
+        class="xml-viewer mono"
         data-testid="kmz-xml-content"
-        @scroll.passive="onRawScroll"
-      >
-        <div
-          class="xml-virtual-sizer"
-          :style="{
-            height: `${virtualRawWindow.totalHeightPx}px`,
-            paddingTop: `${virtualRawWindow.offsetTopPx}px`,
-          }"
-        >
-          <pre class="xml-virtual-chunk mono">{{ virtualRawWindow.textChunk }}</pre>
-        </div>
-      </div>
+      >{{ activeXml }}</pre>
 
       <div
         class="import-dropzone"
@@ -710,21 +521,6 @@ async function onDropKmz(ev: DragEvent): Promise<void> {
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--text-primary);
-}
-
-.xml-viewer-virtual {
-  padding: 8px 14px;
-}
-
-.xml-virtual-sizer {
-  box-sizing: border-box;
-}
-
-.xml-virtual-chunk {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 18px;
-  white-space: pre;
 }
 
 .xml-viewer :deep(.xml-tag) {

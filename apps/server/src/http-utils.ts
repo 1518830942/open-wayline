@@ -32,11 +32,13 @@ export function applyCorsHeaders(
     // Emit literal "*" rather than reflecting untrusted Origin headers
     res.setHeader('Access-Control-Allow-Origin', '*');
   } else {
+    const normalizeCorsEntry = (s: string) => s.trim().replace(/\/+$/, '');
     const allowed = trimmed
       .split(',')
-      .map((s) => s.trim())
+      .map(normalizeCorsEntry)
       .filter(Boolean);
-    const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const rawReqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const requestOrigin = normalizeCorsEntry(rawReqOrigin);
     if (requestOrigin && allowed.includes(requestOrigin)) {
       res.setHeader('Access-Control-Allow-Origin', requestOrigin);
       res.setHeader('Vary', 'Origin');
@@ -56,15 +58,12 @@ export function applyCorsHeaders(
   );
 }
 
-export function sendJsonBuffer(res: ServerResponse, statusCode: number, body: Buffer): void {
+export function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', String(body.byteLength));
   res.end(body);
-}
-
-export function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
-  sendJsonBuffer(res, statusCode, Buffer.from(JSON.stringify(payload), 'utf8'));
 }
 
 export function sendError(res: ServerResponse, err: unknown): void {
@@ -206,7 +205,7 @@ export async function readKmzUpload(
     if (!boundary) {
       throw new HttpError(400, 'INVALID_MULTIPART', 'Missing multipart boundary parameter.');
     }
-    const fileBuf = extractMultipartFileBytes(raw, boundary);
+    const { fileBuf, extraJson } = extractMultipartUpload(raw, boundary);
     if (!fileBuf || fileBuf.byteLength === 0) {
       throw new HttpError(
         400,
@@ -216,6 +215,7 @@ export async function readKmzUpload(
     }
     return {
       kmzBytes: new Uint8Array(fileBuf.buffer, fileBuf.byteOffset, fileBuf.byteLength),
+      ...(extraJson ? { extraJson } : {}),
     };
   }
 
@@ -226,17 +226,24 @@ export async function readKmzUpload(
 }
 
 /**
- * Pure-Buffer RFC 7578 multipart/form-data binary file extractor.
- * Supports quoted & unquoted `name=file|kmz`, `filename=...`, and RFC 5987 `filename*=...`.
+ * Pure-Buffer RFC 7578 multipart/form-data binary file + metadata extractor.
+ * Supports quoted & unquoted `name=file|kmz`, `filename=...`, RFC 5987 `filename*=...`,
+ * and companion form fields (`strictTemplate`, `options`, `safetyLimits`, `noFlyZones`) regardless of field order.
  * Never decodes file bytes as UTF-8 so ZIP/KMZ payloads remain bit-exact.
  */
-function extractMultipartFileBytes(body: Buffer, boundary: string): Buffer | null {
+function extractMultipartUpload(
+  body: Buffer,
+  boundary: string,
+): { fileBuf: Buffer | null; extraJson?: Record<string, unknown> } {
   const delimiter = Buffer.from(`--${boundary}`, 'latin1');
   const headerSep = Buffer.from('\r\n\r\n', 'latin1');
+  const metaFieldNames = new Set(['stricttemplate', 'options', 'safetylimits', 'noflyzones']);
 
   let pos = body.indexOf(delimiter);
+  let filenameMatch: Buffer | null = null;
   let namedFallback: Buffer | null = null;
   let anyFallback: Buffer | null = null;
+  let extraJson: Record<string, unknown> | undefined;
 
   while (pos !== -1) {
     const partStart = pos + delimiter.byteLength;
@@ -262,20 +269,49 @@ function extractMultipartFileBytes(body: Buffer, boundary: string): Buffer | nul
         .split(/\r?\n/)
         .find((line) => /^content-disposition\s*:/i.test(line));
 
+      let isKnownMetaField = false;
       if (dispositionLine) {
         const hasFilename = /;\s*filename\*?\s*=/i.test(dispositionLine);
-        const isFileField = /;\s*name\s*=\s*(?:"(file|kmz)"|(file|kmz)(?:\s*;|\s*$))/i.test(
-          dispositionLine,
-        );
-        if (hasFilename && partData.byteLength > 0) {
-          return partData;
-        }
-        if (isFileField && !namedFallback && partData.byteLength > 0) {
+        const nameMatch = dispositionLine.match(/;\s*name\s*=\s*(?:"([^"]+)"|([^;\s]+))/i);
+        const fieldName = (nameMatch?.[1] ?? nameMatch?.[2] ?? '').trim();
+        const lowerField = fieldName.toLowerCase();
+
+        if (hasFilename && !filenameMatch && partData.byteLength > 0) {
+          filenameMatch = partData;
+        } else if ((lowerField === 'file' || lowerField === 'kmz') && !namedFallback && partData.byteLength > 0) {
           namedFallback = partData;
+        } else if (!hasFilename && metaFieldNames.has(lowerField)) {
+          isKnownMetaField = true;
+          const textVal = partData.toString('utf8').trim();
+          extraJson = extraJson ?? {};
+          if (lowerField === 'stricttemplate') {
+            extraJson.strictTemplate = textVal === 'true' || textVal === '1';
+          } else if (lowerField === 'options') {
+            try {
+              const parsedOpts = JSON.parse(textVal);
+              if (parsedOpts && typeof parsedOpts === 'object' && !Array.isArray(parsedOpts)) {
+                Object.assign(extraJson, parsedOpts);
+              }
+            } catch {
+              // ignore invalid options JSON
+            }
+          } else if (lowerField === 'safetylimits') {
+            try {
+              extraJson.safetyLimits = JSON.parse(textVal);
+            } catch {
+              // ignore
+            }
+          } else if (lowerField === 'noflyzones') {
+            try {
+              extraJson.noFlyZones = JSON.parse(textVal);
+            } catch {
+              // ignore
+            }
+          }
         }
       }
 
-      if (!anyFallback && partData.byteLength > 0) {
+      if (!isKnownMetaField && !anyFallback && partData.byteLength > 0) {
         anyFallback = partData;
       }
     }
@@ -283,7 +319,10 @@ function extractMultipartFileBytes(body: Buffer, boundary: string): Buffer | nul
     pos = nextBoundary;
   }
 
-  return namedFallback ?? anyFallback;
+  return {
+    fileBuf: filenameMatch ?? namedFallback ?? anyFallback,
+    extraJson,
+  };
 }
 
 export function sanitizeDownloadFilename(name: string, fallback: string = 'mission'): string {

@@ -57,6 +57,7 @@ export type WpmlTemplateType =
   | 'facade'
   | 'mappingPrism'
   | 'mappingCylinder'
+  | 'targetdetection'
   | 'targetDetection';
 
 export type WaypointHeadingMode =
@@ -100,12 +101,24 @@ export type WaypointActionType =
   | 'accurateShoot'
   | 'orientedShoot'
   | 'panoShot'
-  | 'recordPointCloud';
+  | 'recordPointCloud'
+  | 'targetDetection';
+
+export interface ThermalCameraSpec {
+  sensorWidthMm: number;
+  sensorHeightMm: number;
+  focalLengthMm: number;
+  imageWidthPx: number;
+  imageHeightPx: number;
+  minShutterIntervalSec?: number;
+}
 
 export interface CameraSpec {
   sensorWidthMm: number;
   sensorHeightMm: number;
   focalLengthMm: number;
+  /** 35mm-equivalent 1x focal length used by WPML `<wpml:focalLength>` (defaults to 24mm) */
+  equivFocalLengthMm?: number;
   imageWidthPx: number;
   imageHeightPx: number;
   minZoom: number;
@@ -113,8 +126,12 @@ export interface CameraSpec {
   minShutterIntervalSec: number;
   hasThermal: boolean;
   hasLrf: boolean;
-  /** Default WPML `<wpml:imageFormat>` lens selection (e.g. 'wide', 'wide,ir', 'wide,zoom,ir') */
+  /** Default WPML `<wpml:imageFormat>` lens selection for waypoint missions (e.g. 'visable', 'visable,ir', 'wide,zoom') */
   defaultImageFormat?: string;
+  /** WPML `<wpml:imageFormat>` lens selection for mapping templates (excludes 'zoom' on split-lens payloads) */
+  mappingImageFormat?: string;
+  /** Optional thermal sub-camera physical intrinsics for dual-sensor overlap checks */
+  thermalCamera?: ThermalCameraSpec;
 }
 
 export interface GimbalSpec {
@@ -144,10 +161,16 @@ export interface DroneProfile {
   /** True for DJI Dock 2 / Dock 3 aircraft (M3D, M3TD, M4D, M4TD) */
   isDockAircraft?: boolean;
   droneEnumValue: number;
+  /** Additional compatible WPML droneEnumValues accepted on import (e.g. 90 for M3D/M3TD RC) */
+  altDroneEnumValues?: readonly number[];
   droneSubEnumValue: number;
   payloadEnumValue: number;
   payloadSubEnumValue: number;
   payloadPositionIndex: number;
+  /** Hardware support for realTimeFollowSurface sensor mode (default true unless explicitly false) */
+  supportsRealtimeFollow?: boolean;
+  /** Supported mission types on real DJI firmware (omit when all modes are supported) */
+  supportedMissionTypes?: readonly MissionType[];
   camera: CameraSpec;
   gimbal: GimbalSpec;
   flight: FlightSpec;
@@ -160,6 +183,7 @@ export interface WaypointAction {
   gimbalYawDeg?: number;
   gimbalRollDeg?: number;
   aircraftHeadingDeg?: number;
+  aircraftPathMode?: 'clockwise' | 'counterClockwise';
   focalLengthMm?: number;
   zoomRatio?: number;
   /** When true, emits `<wpml:isUseFocalFactor>1</wpml:isUseFocalFactor>` on zoom actions */
@@ -172,21 +196,30 @@ export interface WaypointAction {
   targetPoint?: GeoPoint3D;
   panoMode?: 'panoShot_360' | 'panoShot_180' | 'panoShot_wide';
   orientedPhotoMode?: 'normalPhoto' | 'lowLightSmartShooting';
+  recordPointCloudOperate?: 'startRecord' | 'stopRecord' | 'pauseRecord' | 'resumeRecord';
+  targetTypes?: PatrolTargetType[];
   imageWidthPx?: number;
   imageHeightPx?: number;
   afPos?: number;
   focusX?: number;
   focusY?: number;
+  orientedFilePath?: string;
+  orientedFileMd5?: string;
+  orientedFileSize?: number;
+  accurateFrameValid?: boolean;
 }
 
 /**
- * Continuous capture trigger spanning an inclusive waypoint leg `[startIndex, endIndex]`
- * compiled into WPML 1.0.6 `multipleDistance` (meters) or `multipleTiming` (seconds) actionGroups.
+ * Continuous capture or span trigger spanning an inclusive waypoint leg `[startIndex, endIndex]`
+ * compiled into WPML 1.0.6 `multipleDistance`, `multipleTiming`, or `betweenAdjacentPointsIncludeFirstPoint` actionGroups.
  */
 export interface SegmentActionTrigger {
   startIndex: number;
   endIndex: number;
-  triggerType: 'multipleDistance' | 'multipleTiming';
+  triggerType:
+    | 'multipleDistance'
+    | 'multipleTiming'
+    | 'betweenAdjacentPointsIncludeFirstPoint';
   /** Interval in meters (`multipleDistance`) or seconds (`multipleTiming`) */
   triggerParam: number;
   action: WaypointAction;

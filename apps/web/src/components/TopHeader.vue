@@ -169,8 +169,9 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
 
       <button
         type="button"
-        class="btn btn-compact-hide"
+        class="btn"
         :title="messages.header.importKmz"
+        :aria-label="messages.header.importKmz"
         data-testid="btn-import-kmz"
         @click="triggerKmzImport"
       >
@@ -398,16 +399,18 @@ async function onKmzFilePicked(ev: Event): Promise<void> {
     padding: 0 6px;
     gap: 4px;
   }
-  .brand-name,
-  .btn-compact-hide {
+  .brand-name {
     display: none;
   }
   .header-left,
   .header-right {
-    gap: 4px;
+    gap: 3px;
+  }
+  .header-right .btn:not(.btn-icon) {
+    padding: 0 7px;
   }
   .mode-select-wrap {
-    max-width: 124px;
+    max-width: 118px;
   }
 }
 </style>

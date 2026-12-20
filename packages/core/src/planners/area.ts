@@ -2,10 +2,11 @@ import { computeAltitudeForGsd, computeCameraFootprintSize } from '../fov.js';
 import {
   bearingDeg,
   bufferPolygonEnu,
-  createEnuFrame,
   degToRad,
+  enuToWgs84,
   normalizeHeadingDeg,
   polygonCentroid,
+  wgs84ToEnu,
   type Point2D,
 } from '../geodesy.js';
 import type {
@@ -25,16 +26,26 @@ import {
 } from './limits.js';
 import type { PlannerOutput } from './waypoint.js';
 
+function rotatePoint(p: Point2D, angleRad: number): Point2D {
+  const c = Math.cos(angleRad);
+  const s = Math.sin(angleRad);
+  return {
+    east: p.east * c - p.north * s,
+    north: p.east * s + p.north * c,
+  };
+}
+
 /**
- * Generates a boustrophedon (serpentine) sweep path across an ENU polygon
+ * Generates a centered boustrophedon (serpentine) sweep path across an ENU polygon
  * at a specified flight heading angle (clockwise from North).
+ *
+ * Scanlines are symmetrically centered around `(minX + maxX) / 2` at exact
+ * `trackSpacingM` intervals (instead of distorting spacing to `width / (N - 1)`),
+ * matching DJI FlightHub 2 / Pilot 2 area photogrammetry geometry.
+ *
  * Handles concave polygons accurately by emitting separate interior legs
  * for each even-odd scanline pair `[y_{2k}, y_{2k+1}]` without cutting
  * through exterior cavities.
- *
- * When `continuousMode` is true (standard WPML continuous survey using
- * `multipleDistance`/`multipleTiming`), emits clean 2-point leg endpoints `[start, end]`.
- * When `continuousMode` is false (`hoverAtWaypoints`), emits discrete stations spaced by `photoSpacingM`.
  */
 export function generatePolygonSweepEnu(
   polygonEnu: Point2D[],
@@ -51,12 +62,7 @@ export function generatePolygonSweepEnu(
   const safePhotoStep = Math.max(2, Number.isFinite(photoSpacingM) ? photoSpacingM : 20);
 
   const theta = degToRad(Number.isFinite(flightAngleDeg) ? flightAngleDeg : 0);
-  const cosT = Math.cos(theta);
-  const sinT = Math.sin(theta);
-  const rotated = polygonEnu.map((p) => ({
-    east: p.east * cosT - p.north * sinT,
-    north: p.east * sinT + p.north * cosT,
-  }));
+  const rotated = polygonEnu.map((p) => rotatePoint(p, theta));
 
   let minX = Infinity;
   let maxX = -Infinity;
@@ -70,11 +76,25 @@ export function generatePolygonSweepEnu(
     return { legs: [], truncated: false };
   }
 
-  const rawLineCount = Math.max(1, Math.ceil(width / safeSpacing) + 1);
+  // Symmetrically centered scanline grid across [minX, maxX]
+  const rawLineCount =
+    width <= safeSpacing * 0.5
+      ? 1
+      : Math.max(1, Math.ceil(width / safeSpacing) + (width >= safeSpacing ? 1 : 0));
   const maxLinesAllowed = Math.max(1, Math.ceil(maxPoints / 2));
   const truncatedByLines = rawLineCount > maxLinesAllowed;
   const lineCount = Math.min(rawLineCount, maxLinesAllowed);
-  const actualSpacing = lineCount > 1 ? width / (lineCount - 1) : 0;
+
+  const edgeInset = Math.min(0.05, width * 0.001);
+  const usableWidth = Math.max(0, width - 2 * edgeInset);
+  const midX = (minX + maxX) * 0.5;
+  const stepX =
+    lineCount <= 1
+      ? 0
+      : (lineCount - 1) * safeSpacing <= usableWidth
+        ? safeSpacing
+        : usableWidth / (lineCount - 1);
+  const startX = midX - 0.5 * (lineCount - 1) * stepX;
 
   const lines: Point2D[][] = [];
   let pointBudget = maxPoints;
@@ -87,9 +107,8 @@ export function generatePolygonSweepEnu(
       break;
     }
 
-    let x = lineCount === 1 ? (minX + maxX) / 2 : minX + i * actualSpacing;
-    if (i === 0 && width > 0.2) x += Math.min(0.05, width * 0.001);
-    if (i === lineCount - 1 && width > 0.2) x -= Math.min(0.05, width * 0.001);
+    let x = lineCount === 1 ? midX : startX + i * stepX;
+    x = Math.max(minX + edgeInset, Math.min(maxX - edgeInset, x));
 
     const yIntersections: number[] = [];
     for (let e = 0; e < rotated.length; e++) {
@@ -125,23 +144,16 @@ export function generatePolygonSweepEnu(
 
       const legPts: Point2D[] = [];
       if (continuousMode) {
-        // Clean geometric leg endpoints for continuous multipleDistance / multipleTiming capture
-        legPts.push(
-          { east: x * cosT + yA * sinT, north: -x * sinT + yA * cosT },
-          { east: x * cosT + yB * sinT, north: -x * sinT + yB * cosT },
-        );
+        legPts.push(rotatePoint({ east: x, north: yA }, -theta));
+        legPts.push(rotatePoint({ east: x, north: yB }, -theta));
       } else {
-        // Discrete hover-and-shoot stations spaced by photoSpacingM
         const legLen = Math.abs(yB - yA);
         const maxSteps = Math.min(200, pointBudget - 1);
         const desiredSteps = Math.max(1, Math.min(maxSteps, Math.ceil(legLen / safePhotoStep)));
         for (let s = 0; s <= desiredSteps; s++) {
           const frac = s / desiredSteps;
           const y = yA + (yB - yA) * frac;
-          legPts.push({
-            east: x * cosT + y * sinT,
-            north: -x * sinT + y * cosT,
-          });
+          legPts.push(rotatePoint({ east: x, north: y }, -theta));
         }
       }
 
@@ -153,6 +165,30 @@ export function generatePolygonSweepEnu(
   }
 
   return { legs: lines, truncated };
+}
+
+function computeEffectiveSurveyFootprint(
+  slantDistM: number,
+  drone: DroneProfile,
+): { widthM: number; heightM: number } {
+  const rgbFp = computeCameraFootprintSize(slantDistM, drone.camera);
+  const fmt = drone.camera.mappingImageFormat ?? drone.camera.defaultImageFormat ?? '';
+  if (drone.camera.hasThermal && drone.camera.thermalCamera && fmt.includes('ir')) {
+    const tc = drone.camera.thermalCamera;
+    const irFp = computeCameraFootprintSize(slantDistM, {
+      ...drone.camera,
+      sensorWidthMm: tc.sensorWidthMm,
+      sensorHeightMm: tc.sensorHeightMm,
+      focalLengthMm: tc.focalLengthMm,
+      imageWidthPx: tc.imageWidthPx,
+      imageHeightPx: tc.imageHeightPx,
+    });
+    return {
+      widthM: Math.min(rgbFp.widthM, irFp.widthM),
+      heightM: Math.min(rgbFp.heightM, irFp.heightM),
+    };
+  }
+  return { widthM: rgbFp.widthM, heightM: rgbFp.heightM };
 }
 
 export function planAreaMission(
@@ -187,14 +223,9 @@ export function planAreaMission(
     Math.max(10, Number.isFinite(params.sideOverlapPct) ? params.sideOverlapPct : 70),
   );
 
-  const footprint = computeCameraFootprintSize(altitudeM, drone.camera);
-  const trackSpacingM = Math.max(2, footprint.widthM * (1 - sideOverlap / 100));
-  const photoSpacingM = Math.max(2, footprint.heightM * (1 - frontOverlap / 100));
-
   const center = polygonCentroid(polygon);
   const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
-  const frame = createEnuFrame(origin);
-  const baseEnu = polygon.map((p) => frame.toEnuXY(p.lng, p.lat));
+  const baseEnu = polygon.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
   const marginM = Number.isFinite(params.marginM) ? params.marginM : 0;
   const bufferedEnu =
     Math.abs(marginM) > 1e-3 ? bufferPolygonEnu(baseEnu, marginM) : baseEnu;
@@ -229,62 +260,75 @@ export function planAreaMission(
 
   const baseAngle = Number.isFinite(params.flightAngleDeg) ? params.flightAngleDeg : 0;
   const continuousCapture = !params.hoverAtWaypoints;
-  const lensFormat = drone.camera.defaultImageFormat ?? 'wide';
+  const lensFormat =
+    drone.camera.mappingImageFormat ?? drone.camera.defaultImageFormat ?? 'visable';
+  const minShutterSec = Math.max(
+    drone.camera.minShutterIntervalSec,
+    lensFormat.includes('ir')
+      ? (drone.camera.thermalCamera?.minShutterIntervalSec ?? 1.0)
+      : 0,
+  );
 
   interface PassDef {
-    angleDeg: number;
+    sweepAngleDeg: number;
     pitchDeg: number;
     speedMs: number;
-    extraMarginM: number;
+    /** When defined, translates the polygon backward by H*cot(|pitch|) and locks aircraft heading */
+    fixedLookHeadingDeg?: number;
     label: string;
   }
 
+  const nadirPitch = isOblique
+    ? -90
+    : Number.isFinite(params.gimbalPitchDeg)
+      ? Math.max(drone.gimbal.minPitchDeg, Math.min(-10, params.gimbalPitchDeg))
+      : -90;
+
   const passes: PassDef[] = [
     {
-      angleDeg: normalizeHeadingDeg(baseAngle),
-      pitchDeg: isOblique
-        ? -90
-        : Number.isFinite(params.gimbalPitchDeg)
-          ? params.gimbalPitchDeg
-          : -90,
+      sweepAngleDeg: normalizeHeadingDeg(baseAngle),
+      pitchDeg: nadirPitch,
       speedMs: baseSpeed,
-      extraMarginM: 0,
+      fixedLookHeadingDeg:
+        !isOblique && nadirPitch > -82 ? normalizeHeadingDeg(baseAngle) : undefined,
       label: isOblique ? 'Nadir Pass' : '2D Ortho Pass',
     },
   ];
 
   if (isOblique) {
-    const obliqueShift = Math.min(
-      60,
-      altitudeM * Math.tan(degToRad(90 + obliquePitch)) * 0.45,
-    );
+    // Authentic DJI 5-way oblique: 4 directional passes with polygon pullback translation
+    // (-H*cot(|pitch|)*sin(look), -H*cot(|pitch|)*cos(look)) and locked fixed heading!
+    const hFwd = normalizeHeadingDeg(baseAngle);
+    const hBack = normalizeHeadingDeg(baseAngle + 180);
+    const hRight = normalizeHeadingDeg(baseAngle + 90);
+    const hLeft = normalizeHeadingDeg(baseAngle + 270);
     passes.push(
       {
-        angleDeg: normalizeHeadingDeg(baseAngle),
+        sweepAngleDeg: hFwd,
         pitchDeg: obliquePitch,
         speedMs: obliqueSpeed,
-        extraMarginM: obliqueShift,
+        fixedLookHeadingDeg: hFwd,
         label: 'Oblique Pass 1 (Forward)',
       },
       {
-        angleDeg: normalizeHeadingDeg(baseAngle + 180),
+        sweepAngleDeg: hFwd,
         pitchDeg: obliquePitch,
         speedMs: obliqueSpeed,
-        extraMarginM: obliqueShift,
+        fixedLookHeadingDeg: hBack,
         label: 'Oblique Pass 2 (Backward)',
       },
       {
-        angleDeg: normalizeHeadingDeg(baseAngle + 90),
+        sweepAngleDeg: hRight,
         pitchDeg: obliquePitch,
         speedMs: obliqueSpeed,
-        extraMarginM: obliqueShift,
+        fixedLookHeadingDeg: hRight,
         label: 'Oblique Pass 3 (Cross +90°)',
       },
       {
-        angleDeg: normalizeHeadingDeg(baseAngle + 270),
+        sweepAngleDeg: hRight,
         pitchDeg: obliquePitch,
         speedMs: obliqueSpeed,
-        extraMarginM: obliqueShift,
+        fixedLookHeadingDeg: hLeft,
         label: 'Oblique Pass 4 (Cross -90°)',
       },
     );
@@ -293,10 +337,6 @@ export function planAreaMission(
   const waypoints: Waypoint[] = [];
   const segments: WaylineSegment[] = [];
   const allTriggers: SegmentActionTrigger[] = [];
-  const roundedAlt = Number(altitudeM.toFixed(2));
-  const turnMode = params.hoverAtWaypoints
-    ? 'toPointAndStopWithDiscontinuityCurvature'
-    : 'coordinateTurn';
   let anyTruncated = false;
 
   for (let pIdx = 0; pIdx < passes.length; pIdx++) {
@@ -307,14 +347,28 @@ export function planAreaMission(
     }
 
     const pass = passes[pIdx];
-    const passPoly =
-      pass.extraMarginM > 0.1
-        ? bufferPolygonEnu(bufferedEnu, pass.extraMarginM)
-        : bufferedEnu;
+    const absPitchRad = degToRad(Math.max(15, Math.abs(pass.pitchDeg)));
+    // Slant range R = H / sin(|pitch|) scales camera footprint accurately for oblique passes
+    const slantDistM = altitudeM / Math.max(0.25, Math.sin(absPitchRad));
+    const passFp = computeEffectiveSurveyFootprint(slantDistM, drone);
+    const trackSpacingM = Math.max(2, passFp.widthM * (1 - sideOverlap / 100));
+    const photoSpacingM = Math.max(2, passFp.heightM * (1 - frontOverlap / 100));
+
+    let passPoly = bufferedEnu;
+    if (pass.fixedLookHeadingDeg !== undefined && Math.abs(pass.pitchDeg) < 88) {
+      const pullbackM = altitudeM / Math.max(0.25, Math.tan(absPitchRad));
+      const lookRad = degToRad(pass.fixedLookHeadingDeg);
+      const shiftEast = -pullbackM * Math.sin(lookRad);
+      const shiftNorth = -pullbackM * Math.cos(lookRad);
+      passPoly = bufferedEnu.map((p) => ({
+        east: p.east + shiftEast,
+        north: p.north + shiftNorth,
+      }));
+    }
 
     const { legs, truncated } = generatePolygonSweepEnu(
       passPoly,
-      pass.angleDeg,
+      pass.sweepAngleDeg,
       trackSpacingM,
       photoSpacingM,
       remainingBudget,
@@ -325,33 +379,45 @@ export function planAreaMission(
 
     const segStartIdx = waypoints.length;
     const passTriggers: SegmentActionTrigger[] = [];
-    const useGlobalSpd = pass.speedMs === baseSpeed;
 
     for (let lIdx = 0; lIdx < legs.length; lIdx++) {
       const leg = legs[lIdx];
       const legStartIdx = waypoints.length;
-      const legGeos = leg.map((pt) => frame.toWgs84XY(pt.east, pt.north));
-      const legLabel = `${pass.label} L${lIdx + 1}`;
 
-      for (let ptIdx = 0; ptIdx < legGeos.length; ptIdx++) {
+      for (let ptIdx = 0; ptIdx < leg.length; ptIdx++) {
         if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
           anyTruncated = true;
           break;
         }
-        const geo = legGeos[ptIdx];
+        const pt = leg[ptIdx];
+        const geo = enuToWgs84({ east: pt.east, north: pt.north, up: 0 }, origin);
         const idx = waypoints.length;
 
-        const nextGeo = legGeos[ptIdx + 1];
-        const prevGeo = legGeos[ptIdx - 1];
-        let legHeading = pass.angleDeg;
-        if (nextGeo) {
-          legHeading = bearingDeg(geo, nextGeo);
-        } else if (prevGeo) {
-          legHeading = bearingDeg(prevGeo, geo);
+        let wpHeading = pass.sweepAngleDeg;
+        let wpHeadingMode: Waypoint['headingMode'] = 'followWayline';
+
+        if (pass.fixedLookHeadingDeg !== undefined) {
+          wpHeading = pass.fixedLookHeadingDeg;
+          wpHeadingMode = 'fixed';
+        } else {
+          const nextPt = leg[ptIdx + 1];
+          const prevPt = leg[ptIdx - 1];
+          if (nextPt) {
+            const nextGeo = enuToWgs84(
+              { east: nextPt.east, north: nextPt.north, up: 0 },
+              origin,
+            );
+            wpHeading = bearingDeg(geo, nextGeo);
+          } else if (prevPt) {
+            const prevGeo = enuToWgs84(
+              { east: prevPt.east, north: prevPt.north, up: 0 },
+              origin,
+            );
+            wpHeading = bearingDeg(prevGeo, geo);
+          }
         }
 
         const actions: WaypointAction[] = [];
-        // Explicit per-pass gimbal angle setup at the start of each survey pass
         if (lIdx === 0 && ptIdx === 0) {
           actions.push({
             id: `act_area_gimbal_p${pIdx}`,
@@ -372,17 +438,19 @@ export function planAreaMission(
           index: idx,
           lng: geo.lng,
           lat: geo.lat,
-          alt: roundedAlt,
+          alt: Number(altitudeM.toFixed(2)),
           speedMs: pass.speedMs,
-          useGlobalSpeed: useGlobalSpd,
-          headingDeg: Number(normalizeHeadingDeg(legHeading).toFixed(2)),
-          headingMode: 'followWayline',
+          useGlobalSpeed: pass.speedMs === baseSpeed,
+          headingDeg: Number(normalizeHeadingDeg(wpHeading).toFixed(2)),
+          headingMode: wpHeadingMode,
           gimbalPitchDeg: pass.pitchDeg,
-          turnMode,
+          turnMode: params.hoverAtWaypoints
+            ? 'toPointAndStopWithDiscontinuityCurvature'
+            : 'coordinateTurn',
           useStraightLine: true,
           actions,
           passIndex: pIdx,
-          label: legLabel,
+          label: `${pass.label} L${lIdx + 1}`,
         });
       }
 
@@ -392,7 +460,7 @@ export function planAreaMission(
         const triggerParam = isTiming
           ? Number(
               Math.max(
-                drone.camera.minShutterIntervalSec,
+                minShutterSec,
                 photoSpacingM / Math.max(1, pass.speedMs),
               ).toFixed(2),
             )
@@ -425,31 +493,80 @@ export function planAreaMission(
     }
   }
 
-  // Elevation optimization calibration pass (oblique center shots for focal-length self-calibration)
+  // Elevation optimization calibration pass (-45° oblique line directed across polygon centroid)
   if (
     params.elevationOptimize &&
+    !isOblique &&
     waypoints.length >= 2 &&
     waypoints.length + 2 <= MAX_PLANNED_WAYPOINTS
   ) {
+    const exitWp = waypoints[waypoints.length - 1]!;
+    const prevWp = waypoints[waypoints.length - 2]!;
+    const exitEnu = wgs84ToEnu({ lng: exitWp.lng, lat: exitWp.lat, alt: 0 }, origin);
+    const prevEnu = wgs84ToEnu({ lng: prevWp.lng, lat: prevWp.lat, alt: 0 }, origin);
+    const lastDx = exitEnu.east - prevEnu.east;
+    const lastDy = exitEnu.north - prevEnu.north;
+    const lastLen = Math.hypot(lastDx, lastDy);
+    // Pull snake exit back by 0.20 m when long enough so calibration turn begins cleanly (G11)
+    if (lastLen > 2.0) {
+      const pulled = enuToWgs84(
+        {
+          east: exitEnu.east - (lastDx / lastLen) * 0.2,
+          north: exitEnu.north - (lastDy / lastLen) * 0.2,
+          up: 0,
+        },
+        origin,
+      );
+      exitWp.lng = pulled.lng;
+      exitWp.lat = pulled.lat;
+    }
+
+    const calPitch = Math.max(drone.gimbal.minPitchDeg, -45);
+    const calSlant = altitudeM / Math.max(0.25, Math.sin(degToRad(Math.abs(calPitch))));
+    const calFp = computeEffectiveSurveyFootprint(calSlant, drone);
+    const calPhotoStep = Math.max(2, calFp.heightM * (1 - frontOverlap / 100));
+    const calPullback = altitudeM / Math.max(0.25, Math.tan(degToRad(Math.abs(calPitch))));
+
+    // Vector from exit corner toward centroid (0, 0)
+    const toCenterDist = Math.hypot(-exitEnu.east, -exitEnu.north);
+    const ux = toCenterDist > 1 ? -exitEnu.east / toCenterDist : 0;
+    const uy = toCenterDist > 1 ? -exitEnu.north / toCenterDist : 1;
+    const calHeading = normalizeHeadingDeg(bearingDeg(exitWp, center));
+
+    // Start 0.85m laterally offset from exitWp (>= 0.6m spacing) and fly past centroid-pullback point
+    const calStartEnu: Point2D = {
+      east: exitEnu.east - uy * 0.85,
+      north: exitEnu.north + ux * 0.85,
+    };
+    const endDistAlong = Math.max(12, toCenterDist - calPullback + Math.min(25, altitudeM * 0.35));
+    const calEndEnu: Point2D = {
+      east: calStartEnu.east + ux * endDistAlong,
+      north: calStartEnu.north + uy * endDistAlong,
+    };
+
     const calStartIdx = waypoints.length;
-    const calPts = [bufferedEnu[0], bufferedEnu[Math.floor(bufferedEnu.length / 2)]];
-    for (let i = 0; i < calPts.length; i++) {
-      const geo = frame.toWgs84XY(calPts[i].east, calPts[i].north);
-      const headingToCenter = bearingDeg(geo, center);
+    const calEnuPts = [calStartEnu, calEndEnu];
+    for (let i = 0; i < calEnuPts.length; i++) {
+      const geo = enuToWgs84(
+        { east: calEnuPts[i].east, north: calEnuPts[i].north, up: 0 },
+        origin,
+      );
       const idx = waypoints.length;
       const calActions: WaypointAction[] = [];
       if (i === 0) {
         calActions.push({
-          id: `act_cal_gimbal_${i}`,
+          id: `act_cal_gimbal_0`,
           type: 'gimbalRotate',
-          gimbalPitchDeg: -60,
+          gimbalPitchDeg: calPitch,
         });
       }
-      calActions.push({
-        id: `act_cal_${i}`,
-        type: 'takePhoto',
-        payloadLensIndex: lensFormat,
-      });
+      if (!continuousCapture) {
+        calActions.push({
+          id: `act_cal_${i}`,
+          type: 'takePhoto',
+          payloadLensIndex: lensFormat,
+        });
+      }
       waypoints.push({
         id: `area_cal_${i}`,
         index: idx,
@@ -458,22 +575,56 @@ export function planAreaMission(
         alt: Number(altitudeM.toFixed(2)),
         speedMs: baseSpeed,
         useGlobalSpeed: true,
-        headingDeg: Number(normalizeHeadingDeg(headingToCenter).toFixed(2)),
-        headingMode: 'smoothTransition',
-        gimbalPitchDeg: -60,
+        headingDeg: Number(calHeading.toFixed(2)),
+        headingMode: 'fixed',
+        gimbalPitchDeg: calPitch,
         turnMode: 'toPointAndStopWithDiscontinuityCurvature',
         useStraightLine: true,
         actions: calActions,
-        passIndex: passes.length,
+        passIndex: 0,
         label: 'Elevation Optimization',
       });
     }
-    segments.push({
-      startIndex: calStartIdx,
-      endIndex: waypoints.length - 1,
-      label: 'Elevation Optimization',
-      passIndex: passes.length,
-    });
+
+    const calTriggers: SegmentActionTrigger[] = [];
+    if (continuousCapture && waypoints.length - 1 > calStartIdx) {
+      const isTiming = params.shootMode === 'time';
+      const trig: SegmentActionTrigger = {
+        startIndex: calStartIdx,
+        endIndex: waypoints.length - 1,
+        triggerType: isTiming ? 'multipleTiming' : 'multipleDistance',
+        triggerParam: isTiming
+          ? Number(Math.max(minShutterSec, calPhotoStep / Math.max(1, baseSpeed)).toFixed(2))
+          : Number(Math.max(1, calPhotoStep).toFixed(2)),
+        action: {
+          id: 'trig_area_elev_opt',
+          type: 'takePhoto',
+          payloadLensIndex: lensFormat,
+        },
+        passIndex: 0,
+      };
+      calTriggers.push(trig);
+      allTriggers.push(trig);
+    }
+
+    if (segments.length > 0) {
+      const primarySeg = segments[segments.length - 1]!;
+      primarySeg.endIndex = waypoints.length - 1;
+      if (calTriggers.length > 0) {
+        primarySeg.actionTriggers = [
+          ...(primarySeg.actionTriggers ?? []),
+          ...calTriggers,
+        ];
+      }
+    } else {
+      segments.push({
+        startIndex: calStartIdx,
+        endIndex: waypoints.length - 1,
+        label: 'Elevation Optimization',
+        passIndex: 0,
+        actionTriggers: calTriggers.length > 0 ? calTriggers : undefined,
+      });
+    }
   }
 
   if (anyTruncated) {

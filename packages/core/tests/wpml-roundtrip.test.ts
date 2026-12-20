@@ -46,19 +46,49 @@ describe('Bidirectional WPML 1.0.6 KMZ Compiler & Parser', () => {
 
   it('emits correct executeHeightMode across all 5 HeightModes', () => {
     const dem = createSyntheticDemGrid(CENTER);
-    const cases: Array<{ mode: HeightMode; withDem: boolean; expectedExecMode: string }> = [
-      { mode: 'relativeToStartPoint', withDem: false, expectedExecMode: 'relativeToStartPoint' },
-      { mode: 'EGM96', withDem: false, expectedExecMode: 'WGS84' },
-      { mode: 'WGS84', withDem: false, expectedExecMode: 'WGS84' },
-      { mode: 'aboveGroundLevel', withDem: true, expectedExecMode: 'WGS84' },
-      { mode: 'realTimeFollowSurface', withDem: false, expectedExecMode: 'realTimeFollowSurface' },
+    const cases: Array<{
+      mode: HeightMode;
+      withDem: boolean;
+      expectedTplMode: string;
+      expectedExecMode: string;
+    }> = [
+      {
+        mode: 'relativeToStartPoint',
+        withDem: false,
+        expectedTplMode: 'relativeToStartPoint',
+        expectedExecMode: 'relativeToStartPoint',
+      },
+      {
+        mode: 'EGM96',
+        withDem: false,
+        expectedTplMode: 'EGM96',
+        expectedExecMode: 'WGS84',
+      },
+      {
+        mode: 'WGS84',
+        withDem: false,
+        expectedTplMode: 'EGM96',
+        expectedExecMode: 'WGS84',
+      },
+      {
+        mode: 'aboveGroundLevel',
+        withDem: true,
+        expectedTplMode: 'aboveGroundLevel',
+        expectedExecMode: 'WGS84',
+      },
+      {
+        mode: 'realTimeFollowSurface',
+        withDem: false,
+        expectedTplMode: 'realTimeFollowSurface',
+        expectedExecMode: 'realTimeFollowSurface',
+      },
     ];
 
     for (const tc of cases) {
       const m = createDefaultMission('waypoint', CENTER);
       m.config.heightMode = tc.mode;
       const res = compileMissionToKmz(m, tc.withDem ? { elevationGrid: dem } : undefined);
-      expect(res.templateKml).toContain(`<wpml:heightMode>${tc.mode}</wpml:heightMode>`);
+      expect(res.templateKml).toContain(`<wpml:heightMode>${tc.expectedTplMode}</wpml:heightMode>`);
       expect(res.waylinesWpml).toContain(
         `<wpml:executeHeightMode>${tc.expectedExecMode}</wpml:executeHeightMode>`,
       );

@@ -1,25 +1,27 @@
 {
   "name": "@open-wayline/sdk",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Embeddable ESM & UMD SDK for integrating the OpenWayline 3D drone wayline editor via origin-verified iframe postMessage bridge",
   "license": "MIT",
   "type": "module",
-  "main": "./dist/open-wayline-sdk.umd.js",
+  "main": "./dist/open-wayline-sdk.cjs",
   "module": "./dist/open-wayline-sdk.es.js",
   "types": "./dist/esm/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/esm/index.d.ts",
       "import": "./dist/open-wayline-sdk.es.js",
-      "require": "./dist/open-wayline-sdk.umd.js"
+      "require": "./dist/open-wayline-sdk.cjs"
     },
     "./protocol": {
       "types": "./dist/esm/protocol.d.ts",
-      "import": "./dist/esm/protocol.js"
+      "import": "./dist/esm/protocol.js",
+      "require": "./dist/open-wayline-sdk.cjs"
     },
     "./child-bridge": {
       "types": "./dist/esm/child-bridge.d.ts",
-      "import": "./dist/esm/child-bridge.js"
+      "import": "./dist/esm/child-bridge.js",
+      "require": "./dist/open-wayline-sdk.cjs"
     }
   },
   "files": [

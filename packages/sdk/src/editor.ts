@@ -20,13 +20,13 @@ import {
   type HostCommandResults,
   type HostCommandType,
   type KmzBinaryData,
-  asReceivedUint8Array,
   createRequestMessage,
   isBridgeEvent,
   isBridgeResponse,
   isOriginAllowed,
   normalizeOrigin,
   toTransferableArrayBuffer,
+  toUint8Array,
 } from './protocol.js';
 
 export class OpenWaylineBridgeError extends Error {
@@ -106,7 +106,6 @@ export class OpenWaylineEditor {
   readonly editorUrl: string;
   readonly targetOrigin: string;
 
-  private readonly targetOriginSet: ReadonlySet<string>;
   private readonly options: OpenWaylineEditorOptions;
   private readonly hostWindow: Window;
   private readonly requestTimeoutMs: number;
@@ -153,7 +152,6 @@ export class OpenWaylineEditor {
     // Unconditionally validate editorUrl protocol/origin so javascript:/data:/file: are always blocked
     const editorOrigin = normalizeOrigin(resolvedUrl.href);
     this.targetOrigin = options.targetOrigin ? normalizeOrigin(options.targetOrigin) : editorOrigin;
-    this.targetOriginSet = new Set([this.targetOrigin]);
     this.editorUrl = this.buildIframeSrc(resolvedUrl);
 
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
@@ -399,7 +397,7 @@ export class OpenWaylineEditor {
         'exportKmz',
       );
     }
-    const bytes = asReceivedUint8Array(result.kmzBytes as KmzBinaryData | number[]);
+    const bytes = toUint8Array(result.kmzBytes as KmzBinaryData | number[]);
     return {
       ...result,
       kmzBytes: bytes,
@@ -504,8 +502,8 @@ export class OpenWaylineEditor {
   private handleMessage(event: MessageEvent): void {
     if (this.destroyed || !this.mounted || !this.iframe) return;
 
-    // Strict O(1) origin & source validation on EVERY message (zero URL parsing per message)
-    if (!isOriginAllowed(event.origin, this.targetOriginSet)) {
+    // Strict origin & source validation on EVERY message
+    if (!isOriginAllowed(event.origin, this.targetOrigin)) {
       return;
     }
     if (event.source !== this.iframe.contentWindow) {
@@ -571,7 +569,7 @@ export class OpenWaylineEditor {
         let kmzBytes: Uint8Array | undefined;
         if (payload.kmzBytes !== undefined) {
           try {
-            kmzBytes = asReceivedUint8Array(payload.kmzBytes as KmzBinaryData | number[]);
+            kmzBytes = toUint8Array(payload.kmzBytes as KmzBinaryData | number[]);
           } catch (err) {
             this.dispatchEvent('error', {
               code: 'MALFORMED_EVENT',

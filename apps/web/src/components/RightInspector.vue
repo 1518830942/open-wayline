@@ -1,28 +1,36 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
-import {
-  computeGsdCm,
-  type HeightMode,
-  type PatrolTargetType,
-  type WaypointAction,
-  type WaypointActionType,
-  type WaypointTurnMode,
+import { computed, ref } from 'vue';
+import type {
+  ExitOnRcLostAction,
+  FinishAction,
+  GeoPoint2D,
+  HeightMode,
+  PatrolTargetType,
+  WaypointAction,
+  WaypointActionType,
+  WaypointHeadingMode,
+  WaypointTurnMode,
 } from '@open-wayline/core';
 import { messages } from '../i18n';
 import {
   activeDrone,
   addWaypointAction,
-  applyAreaAltitudeM,
   applyDemoGeometryForActiveMode,
+  applyGlobalAltSpeedToAllWaypoints,
   applyGsdToAreaAltitude,
   canRedo,
   canUndo,
+  clearSurfaceSamplePoints,
   commitUndoSnapshot,
   deleteWaypoint,
+  djiStrictMode,
   droneCatalog,
   endCoalescedUndo,
   ensureNonBlankMissionName,
   getSceneController,
+  handleGuideVertexDelete,
+  importSurveyBoundaryFile,
+  insertWaypointAfter,
   interactionTool,
   loadCampusSample,
   mission,
@@ -31,11 +39,14 @@ import {
   redoMission,
   removeWaypointAction,
   reorderWaypoint,
+  reverseWaypoints,
   rightDrawerOpen,
   scheduleCompile,
   selectWaypoint,
   selectedWaypointIndex,
+  setDjiStrictMode,
   setTool,
+  snapTakeoffNearFirstWaypoint,
   switchMissionMode,
   targetAllCampusVolumes,
   toggleDrawingTool,
@@ -43,91 +54,29 @@ import {
   updateWaypointAction,
   updateWaypointAt,
 } from '../store/studioStore';
-import { getWaypointVisualAlt } from '../cesium/sceneController';
+import { getWaypointVisualAlt, type GuideVertexTarget } from '../cesium/sceneController';
 import AppIcon from './AppIcon.vue';
 
 const newActionType = ref<WaypointActionType>('takePhoto');
+const boundaryFileInputRef = ref<HTMLInputElement | null>(null);
+const showVertexList = ref(false);
 
-const WP_LIST_ROW_H = 32;
-const WP_LIST_GAP = 4;
-const WP_LIST_STEP = WP_LIST_ROW_H + WP_LIST_GAP;
-const WP_LIST_VIEWPORT_H = 185;
-const WP_LIST_OVERSCAN = 4;
+const FINISH_ACTIONS: FinishAction[] = [
+  'goHome',
+  'noAction',
+  'autoLand',
+  'gotoFirstWaypoint',
+];
 
-const wpListRef = ref<HTMLElement | null>(null);
-const wpListScrollTop = ref(0);
+const RC_LOST_ACTIONS: ExitOnRcLostAction[] = ['goBack', 'landing', 'hover'];
 
-function onWpListScroll(ev: Event): void {
-  wpListScrollTop.value = (ev.target as HTMLElement).scrollTop;
-}
-
-watch(
-  () => mission.value.id,
-  () => {
-    wpListScrollTop.value = 0;
-    if (wpListRef.value) {
-      wpListRef.value.scrollTop = 0;
-    }
-  },
-);
-
-watch(
-  () => mission.value.waypoints.length,
-  (len) => {
-    const maxScroll = Math.max(0, len * WP_LIST_STEP - WP_LIST_VIEWPORT_H);
-    if (wpListScrollTop.value > maxScroll) {
-      wpListScrollTop.value = maxScroll;
-      if (wpListRef.value) {
-        wpListRef.value.scrollTop = maxScroll;
-      }
-    }
-  },
-);
-
-watch(selectedWaypointIndex, (idx) => {
-  if (idx === null || mission.value.type !== 'waypoint') return;
-  void nextTick(() => {
-    const el = wpListRef.value;
-    if (!el) return;
-    const itemTop = idx * WP_LIST_STEP;
-    const itemBottom = itemTop + WP_LIST_ROW_H;
-    const viewTop = el.scrollTop;
-    const viewH = el.clientHeight > 0 ? el.clientHeight : WP_LIST_VIEWPORT_H;
-    const viewBottom = viewTop + viewH;
-    if (itemTop < viewTop) {
-      el.scrollTop = itemTop;
-      wpListScrollTop.value = itemTop;
-    } else if (itemBottom > viewBottom) {
-      const nextTop = Math.max(0, itemBottom - viewH);
-      el.scrollTop = nextTop;
-      wpListScrollTop.value = nextTop;
-    }
-  });
-});
-
-const virtualWpWindow = computed(() => {
-  const list = mission.value.waypoints;
-  const total = list.length;
-  const startIdx = Math.max(0, Math.floor(wpListScrollTop.value / WP_LIST_STEP) - WP_LIST_OVERSCAN);
-  const visibleCount = Math.ceil(WP_LIST_VIEWPORT_H / WP_LIST_STEP) + WP_LIST_OVERSCAN * 2;
-  const endIdx = Math.min(total, startIdx + visibleCount);
-  const items = new Array<{ wp: (typeof list)[number]; idx: number }>(Math.max(0, endIdx - startIdx));
-  for (let i = startIdx; i < endIdx; i += 1) {
-    items[i - startIdx] = { wp: list[i]!, idx: i };
-  }
-  return {
-    total,
-    totalHeightPx: total > 0 ? total * WP_LIST_STEP - WP_LIST_GAP : 0,
-    paddingTopPx: startIdx * WP_LIST_STEP,
-    items,
-  };
-});
-
-const effectiveAreaGsdCm = computed<number>(() => {
-  const ap = mission.value.areaParams;
-  if (!ap) return 2.7;
-  return computeGsdCm(ap.altitudeM, activeDrone.value.camera, 1);
-});
+const HEADING_MODES: WaypointHeadingMode[] = [
+  'followWayline',
+  'fixed',
+  'smoothTransition',
+  'towardPOI',
+  'manually',
+];
 
 const HEIGHT_MODES: HeightMode[] = [
   'relativeToStartPoint',
@@ -171,7 +120,9 @@ const PANO_MODES: Array<'panoShot_360' | 'panoShot_180' | 'panoShot_wide'> = [
   'panoShot_wide',
 ];
 
-function toggleSimpleMapTool(tool: 'addWaypoint' | 'pickCenter'): void {
+function toggleSimpleMapTool(
+  tool: 'addWaypoint' | 'pickCenter' | 'pickTakeoff' | 'pickPoi' | 'sampleSurfacePoint',
+): void {
   if (interactionTool.value === tool) {
     setTool('select');
     return;
@@ -181,6 +132,51 @@ function toggleSimpleMapTool(tool: 'addWaypoint' | 'pickCenter'): void {
     rightDrawerOpen.value = false;
   }
 }
+
+async function handleBoundaryFileChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) {
+    await importSurveyBoundaryFile(file);
+  }
+  input.value = '';
+}
+
+function onRcLostChange(): void {
+  mission.value.config.exitOnRcLost = 'executeLostAction';
+  recordDiscreteEdit(true);
+}
+
+const activeEditableVertices = computed<{
+  target: GuideVertexTarget;
+  targetId?: string;
+  minCount: number;
+  points: GeoPoint2D[];
+} | null>(() => {
+  const m = mission.value;
+  if ((m.type === 'mapping2d' || m.type === 'mapping3d') && m.areaParams) {
+    return { target: 'area', minCount: 3, points: m.areaParams.polygon };
+  }
+  if (m.type === 'mappingStrip' && m.stripParams) {
+    return { target: 'strip', minCount: 2, points: m.stripParams.polyline };
+  }
+  if (m.type === 'facade' && m.facadeParams) {
+    return { target: 'facade', minCount: 2, points: m.facadeParams.baseline };
+  }
+  if (m.type === 'mappingPrism' && m.solidParams?.footprint) {
+    return { target: 'prism', minCount: 3, points: m.solidParams.footprint };
+  }
+  if (m.type === 'surfaceInspect' && m.surfaceInspectParams?.volumes[0]) {
+    const vol = m.surfaceInspectParams.volumes[0];
+    return { target: 'surface', targetId: vol.id, minCount: 3, points: vol.footprint };
+  }
+  if (m.type === 'targetDetection' && m.patrolParams) {
+    return m.patrolParams.mode === 'area'
+      ? { target: 'patrolPoly', minCount: 3, points: m.patrolParams.polygon }
+      : { target: 'patrolRoute', minCount: 2, points: m.patrolParams.route };
+  }
+  return null;
+});
 
 function toggleObliqueMode(): void {
   if (mission.value.type === 'mapping2d') {
@@ -249,7 +245,7 @@ function parseValidNumber(ev: Event, min: number, max: number): number | null {
 
 function onWaypointNumberInput(
   idx: number,
-  field: 'alt' | 'speedMs' | 'headingDeg' | 'gimbalPitchDeg',
+  field: 'lng' | 'lat' | 'alt' | 'speedMs' | 'headingDeg' | 'gimbalPitchDeg',
   min: number,
   max: number,
   ev: Event,
@@ -307,6 +303,15 @@ function patrolLabel(target: PatrolTargetType): string {
     :aria-label="messages.right.regionAria"
   >
     <div class="inspector-scroll">
+      <input
+        ref="boundaryFileInputRef"
+        type="file"
+        accept=".kml,.geojson,.json"
+        class="sr-only"
+        data-testid="input-inspector-boundary-file"
+        @change="handleBoundaryFileChange"
+      />
+
       <!-- Mission Identity + Undo/Redo -->
       <div class="section-card">
         <div class="field-group" style="margin-bottom: 6px">
@@ -338,11 +343,14 @@ function patrolLabel(target: PatrolTargetType): string {
             </div>
           </div>
           <input
-            v-model="mission.name"
+            :value="mission.name"
             class="input"
             type="text"
             data-testid="input-mission-name"
-            @input="recordCoalescedEdit('mission.name')"
+            @input="
+              mission.name = ($event.target as HTMLInputElement).value;
+              recordCoalescedEdit('mission.name');
+            "
             @blur="onMissionNameBlur"
           />
         </div>
@@ -424,6 +432,137 @@ function patrolLabel(target: PatrolTargetType): string {
             />
           </div>
         </div>
+
+        <div class="divider" />
+        <div class="section-title">{{ messages.right.takeoffSection }}</div>
+
+        <div class="field-row">
+          <div class="field-group" style="margin-bottom: 0">
+            <label class="field-label">{{ messages.right.longitude }}</label>
+            <input
+              v-model.number="mission.config.takeoffPoint.lng"
+              class="input mono"
+              type="number"
+              min="-180"
+              max="180"
+              step="0.0001"
+              data-testid="input-takeoff-lng"
+              @input="recordCoalescedEdit('config.takeoffLng')"
+              @change="endCoalescedUndo"
+            />
+          </div>
+          <div class="field-group" style="margin-bottom: 0">
+            <label class="field-label">{{ messages.right.latitude }}</label>
+            <input
+              v-model.number="mission.config.takeoffPoint.lat"
+              class="input mono"
+              type="number"
+              min="-90"
+              max="90"
+              step="0.0001"
+              data-testid="input-takeoff-lat"
+              @input="recordCoalescedEdit('config.takeoffLat')"
+              @change="endCoalescedUndo"
+            />
+          </div>
+        </div>
+
+        <div class="btn-row" style="margin-top: 6px">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="interactionTool === 'pickTakeoff' ? 'btn-primary' : ''"
+            data-testid="btn-pick-takeoff"
+            @click="toggleSimpleMapTool('pickTakeoff')"
+          >
+            {{
+              interactionTool === 'pickTakeoff'
+                ? messages.right.cancelPickTakeoff
+                : messages.right.pickTakeoff
+            }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            data-testid="btn-snap-takeoff"
+            @click="snapTakeoffNearFirstWaypoint"
+          >
+            {{ messages.right.snapTakeoffFirst }}
+          </button>
+        </div>
+
+        <div class="field-row" style="margin-top: 8px">
+          <div class="field-group" style="margin-bottom: 0">
+            <label class="field-label">{{ messages.right.takeoffSecHeight }}</label>
+            <input
+              v-model.number="mission.config.takeoffSecurityHeightM"
+              class="input mono"
+              type="number"
+              min="2"
+              max="500"
+              step="any"
+              @input="recordCoalescedEdit('config.takeoffSecurityHeightM')"
+              @change="endCoalescedUndo"
+            />
+          </div>
+          <div class="field-group" style="margin-bottom: 0">
+            <label class="field-label">{{ messages.right.rthAltitude }}</label>
+            <input
+              class="input mono"
+              type="number"
+              min="15"
+              max="500"
+              step="any"
+              :value="mission.config.autoRthAltitudeM ?? 100"
+              @input="
+                mission.config.autoRthAltitudeM = Number(($event.target as HTMLInputElement).value) || 100;
+                recordCoalescedEdit('config.autoRthAltitudeM');
+              "
+              @change="endCoalescedUndo"
+            />
+          </div>
+        </div>
+
+        <div class="field-row" style="margin-top: 8px">
+          <div class="field-group" style="margin-bottom: 0">
+            <label class="field-label">{{ messages.right.finishActionLabel }}</label>
+            <select
+              v-model="mission.config.finishAction"
+              class="select"
+              data-testid="select-finish-action"
+              @change="recordDiscreteEdit(true)"
+            >
+              <option v-for="fa in FINISH_ACTIONS" :key="fa" :value="fa">
+                {{ messages.right.finishActions[fa] }}
+              </option>
+            </select>
+          </div>
+          <div class="field-group" style="margin-bottom: 0">
+            <label class="field-label">{{ messages.right.rcLostLabel }}</label>
+            <select
+              v-model="mission.config.executeRcLostAction"
+              class="select"
+              data-testid="select-rc-lost-action"
+              @change="onRcLostChange"
+            >
+              <option v-for="ra in RC_LOST_ACTIONS" :key="ra" :value="ra">
+                {{ messages.right.rcLostActions[ra] }}
+              </option>
+            </select>
+          </div>
+        </div>
+
+        <div class="toggle-row" style="margin-top: 8px">
+          <span>{{ messages.right.strictExportToggle }}</span>
+          <button
+            type="button"
+            class="switch"
+            role="switch"
+            :aria-checked="djiStrictMode"
+            data-testid="toggle-strict-export"
+            @click="setDjiStrictMode(!djiStrictMode)"
+          />
+        </div>
       </div>
 
       <!-- MODE 1: WAYPOINT -->
@@ -460,6 +599,26 @@ function patrolLabel(target: PatrolTargetType): string {
               </button>
               <button
                 type="button"
+                class="btn btn-sm"
+                :disabled="mission.waypoints.length < 2"
+                data-testid="btn-reverse-route"
+                @click="reverseWaypoints"
+              >
+                {{ messages.right.reverseRoute }}
+              </button>
+            </div>
+            <div class="btn-row">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="mission.waypoints.length === 0"
+                data-testid="btn-apply-global-all"
+                @click="applyGlobalAltSpeedToAllWaypoints"
+              >
+                {{ messages.right.applyGlobalToAll }}
+              </button>
+              <button
+                type="button"
                 class="btn btn-sm btn-danger"
                 data-testid="btn-clear-waypoints"
                 :disabled="mission.waypoints.length === 0"
@@ -470,66 +629,58 @@ function patrolLabel(target: PatrolTargetType): string {
             </div>
           </div>
 
-          <div ref="wpListRef" class="wp-list" @scroll.passive="onWpListScroll">
+          <div class="wp-list">
             <div
-              class="wp-list-sizer"
-              :style="{
-                height: `${virtualWpWindow.totalHeightPx}px`,
-                paddingTop: `${virtualWpWindow.paddingTopPx}px`,
-              }"
+              v-for="(wp, idx) in mission.waypoints"
+              :key="wp.id"
+              class="wp-item"
+              :class="{ active: selectedWaypointIndex === idx }"
+              :data-testid="`wp-item-${idx}`"
+              @click="selectWaypoint(idx)"
             >
-              <div
-                v-for="entry in virtualWpWindow.items"
-                :key="entry.wp.id"
-                class="wp-item"
-                :class="{ active: selectedWaypointIndex === entry.idx }"
-                :data-testid="`wp-item-${entry.idx}`"
-                @click="selectWaypoint(entry.idx)"
-              >
-                <span class="wp-num mono">#{{ entry.idx + 1 }}</span>
-                <span class="wp-coords mono">
-                  {{ entry.wp.alt.toFixed(1) }}m · {{ entry.wp.actions.length }}{{ messages.right.wpActionShort }}
-                </span>
-                <div class="wp-actions-mini" @click.stop>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-icon btn-sm"
-                    :disabled="entry.idx === 0"
-                    :title="messages.right.moveUp"
-                    :aria-label="messages.right.moveUp"
-                    @click="reorderWaypoint(entry.idx, -1)"
-                  >
-                    <AppIcon name="chevronUp" :size="12" />
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-icon btn-sm"
-                    :disabled="entry.idx === virtualWpWindow.total - 1"
-                    :title="messages.right.moveDown"
-                    :aria-label="messages.right.moveDown"
-                    @click="reorderWaypoint(entry.idx, 1)"
-                  >
-                    <AppIcon name="chevronDown" :size="12" />
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-icon btn-sm"
-                    :title="messages.right.focusWp"
-                    :aria-label="messages.right.focusWp"
-                    @click="flyToWaypoint(entry.idx)"
-                  >
-                    <AppIcon name="target" :size="12" />
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-icon btn-sm"
-                    :title="messages.right.deleteWp"
-                    :aria-label="messages.right.deleteWp"
-                    @click="deleteWaypoint(entry.idx)"
-                  >
-                    <AppIcon name="trash" :size="12" />
-                  </button>
-                </div>
+              <span class="wp-num mono">#{{ idx + 1 }}</span>
+              <span class="wp-coords mono">
+                {{ wp.alt.toFixed(1) }}m · {{ wp.actions.length }}{{ messages.right.wpActionShort }}
+              </span>
+              <div class="wp-actions-mini" @click.stop>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon btn-sm"
+                  :disabled="idx === 0"
+                  :title="messages.right.moveUp"
+                  :aria-label="messages.right.moveUp"
+                  @click="reorderWaypoint(idx, -1)"
+                >
+                  <AppIcon name="chevronUp" :size="12" />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon btn-sm"
+                  :disabled="idx === mission.waypoints.length - 1"
+                  :title="messages.right.moveDown"
+                  :aria-label="messages.right.moveDown"
+                  @click="reorderWaypoint(idx, 1)"
+                >
+                  <AppIcon name="chevronDown" :size="12" />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon btn-sm"
+                  :title="messages.right.focusWp"
+                  :aria-label="messages.right.focusWp"
+                  @click="flyToWaypoint(idx)"
+                >
+                  <AppIcon name="target" :size="12" />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-icon btn-sm"
+                  :title="messages.right.deleteWp"
+                  :aria-label="messages.right.deleteWp"
+                  @click="deleteWaypoint(idx)"
+                >
+                  <AppIcon name="trash" :size="12" />
+                </button>
               </div>
             </div>
           </div>
@@ -543,6 +694,46 @@ function patrolLabel(target: PatrolTargetType): string {
         >
           <div class="section-title">
             <span>{{ messages.right.selectedWaypoint }} #{{ selectedWaypointIndex + 1 }}</span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-testid="btn-insert-wp-after"
+              @click="insertWaypointAfter(selectedWaypointIndex)"
+            >
+              <AppIcon name="plus" :size="11" />
+              {{ messages.right.insertWpAfter }}
+            </button>
+          </div>
+
+          <div class="field-row" style="margin-bottom: 8px">
+            <div class="field-group" style="margin-bottom: 0">
+              <label class="field-label">{{ messages.right.longitude }}</label>
+              <input
+                class="input mono"
+                type="number"
+                min="-180"
+                max="180"
+                step="0.0001"
+                data-testid="input-wp-lng"
+                :value="mission.waypoints[selectedWaypointIndex]!.lng"
+                @input="onWaypointNumberInput(selectedWaypointIndex, 'lng', -180, 180, $event)"
+                @change="endCoalescedUndo"
+              />
+            </div>
+            <div class="field-group" style="margin-bottom: 0">
+              <label class="field-label">{{ messages.right.latitude }}</label>
+              <input
+                class="input mono"
+                type="number"
+                min="-90"
+                max="90"
+                step="0.0001"
+                data-testid="input-wp-lat"
+                :value="mission.waypoints[selectedWaypointIndex]!.lat"
+                @input="onWaypointNumberInput(selectedWaypointIndex, 'lat', -90, 90, $event)"
+                @change="endCoalescedUndo"
+              />
+            </div>
           </div>
 
           <div class="field-row">
@@ -607,6 +798,63 @@ function patrolLabel(target: PatrolTargetType): string {
                 @input="onWaypointNumberInput(selectedWaypointIndex, 'gimbalPitchDeg', -90, 35, $event)"
                 @change="endCoalescedUndo"
               />
+            </div>
+          </div>
+
+          <div class="field-group" style="margin-top: 8px">
+            <label class="field-label">{{ messages.right.headingModeLabel }}</label>
+            <select
+              class="select"
+              data-testid="select-wp-heading-mode"
+              :value="
+                mission.waypoints[selectedWaypointIndex]!.headingMode ??
+                mission.config.globalHeadingMode
+              "
+              @change="
+                updateWaypointAt(
+                  selectedWaypointIndex,
+                  {
+                    headingMode: ($event.target as HTMLSelectElement).value as WaypointHeadingMode,
+                  },
+                  true,
+                  { discrete: true },
+                )
+              "
+            >
+              <option v-for="hm in HEADING_MODES" :key="hm" :value="hm">
+                {{ messages.right.headingModes[hm] }}
+              </option>
+            </select>
+          </div>
+
+          <div
+            v-if="
+              (mission.waypoints[selectedWaypointIndex]!.headingMode ??
+                mission.config.globalHeadingMode) === 'towardPOI' ||
+              interactionTool === 'pickPoi'
+            "
+            style="margin-top: 6px"
+          >
+            <button
+              type="button"
+              class="btn btn-sm full-btn"
+              :class="interactionTool === 'pickPoi' ? 'btn-primary' : ''"
+              data-testid="btn-pick-poi"
+              @click="toggleSimpleMapTool('pickPoi')"
+            >
+              <AppIcon name="target" :size="12" />
+              {{
+                interactionTool === 'pickPoi'
+                  ? messages.right.cancelPickPoi
+                  : messages.right.pickPoi
+              }}
+            </button>
+            <div
+              v-if="mission.waypoints[selectedWaypointIndex]!.poiPoint"
+              class="param-hint mono"
+            >
+              POI: {{ mission.waypoints[selectedWaypointIndex]!.poiPoint!.lng.toFixed(5) }}°,
+              {{ mission.waypoints[selectedWaypointIndex]!.poiPoint!.lat.toFixed(5) }}°
             </div>
           </div>
 
@@ -836,14 +1084,14 @@ function patrolLabel(target: PatrolTargetType): string {
               <span class="mono">{{ mission.areaParams.altitudeM }} m</span>
             </div>
             <input
+              v-model.number="mission.areaParams.altitudeM"
               class="range-input"
               type="range"
               min="25"
               max="280"
               step="1"
               data-testid="slider-area-alt"
-              :value="mission.areaParams.altitudeM"
-              @input="applyAreaAltitudeM(Number(($event.target as HTMLInputElement).value))"
+              @input="recordCoalescedEdit('area.altitudeM')"
               @change="endCoalescedUndo"
             />
           </div>
@@ -851,7 +1099,7 @@ function patrolLabel(target: PatrolTargetType): string {
           <div class="field-group">
             <div class="field-label">
               <span>{{ messages.right.gsdTarget }}</span>
-              <span class="mono" data-testid="readout-area-gsd">{{ effectiveAreaGsdCm.toFixed(1) }} cm/px</span>
+              <span class="mono">{{ (mission.areaParams.targetGsdCm ?? 2.7).toFixed(1) }} cm/px</span>
             </div>
             <input
               class="range-input"
@@ -859,7 +1107,7 @@ function patrolLabel(target: PatrolTargetType): string {
               min="0.8"
               max="8"
               step="0.1"
-              :value="Math.max(0.8, Math.min(8, Number(effectiveAreaGsdCm.toFixed(1))))"
+              :value="mission.areaParams.targetGsdCm ?? 2.7"
               @input="applyGsdToAreaAltitude(Number(($event.target as HTMLInputElement).value))"
               @change="endCoalescedUndo"
             />
@@ -1234,6 +1482,43 @@ function patrolLabel(target: PatrolTargetType): string {
 
           <div class="field-row" style="margin-top: 8px">
             <div class="field-group" style="margin-bottom: 0">
+              <label class="field-label">{{ messages.right.inclinationAngle }}</label>
+              <input
+                v-model.number="mission.facadeParams.inclinationDeg"
+                class="input mono"
+                type="number"
+                step="any"
+                min="-45"
+                max="60"
+                data-testid="input-facade-inclination"
+                @input="recordCoalescedEdit('facade.inclinationDeg')"
+                @change="endCoalescedUndo"
+              />
+            </div>
+            <div class="field-group" style="margin-bottom: 0">
+              <label class="field-label">{{ messages.right.extendEnds }}</label>
+              <input
+                class="input mono"
+                type="number"
+                step="any"
+                min="0"
+                max="100"
+                data-testid="input-facade-extend"
+                :value="mission.facadeParams.extendEndsM ?? 0"
+                @input="
+                  mission.facadeParams.extendEndsM = Math.max(
+                    0,
+                    Number(($event.target as HTMLInputElement).value) || 0,
+                  );
+                  recordCoalescedEdit('facade.extendEndsM');
+                "
+                @change="endCoalescedUndo"
+              />
+            </div>
+          </div>
+
+          <div class="field-row" style="margin-top: 8px">
+            <div class="field-group" style="margin-bottom: 0">
               <label class="field-label">{{ messages.right.offsetSide }}</label>
               <select
                 v-model="mission.facadeParams.side"
@@ -1281,6 +1566,21 @@ function patrolLabel(target: PatrolTargetType): string {
               {{ messages.right.demoTowerOrbit }}
             </button>
           </div>
+          <button
+            v-if="mission.type === 'mappingPrism'"
+            type="button"
+            class="btn btn-sm full-btn"
+            style="margin-bottom: 10px"
+            :class="interactionTool === 'drawPolygon' ? 'btn-primary' : ''"
+            data-testid="btn-draw-prism-footprint"
+            @click="toggleDrawingTool('drawPolygon')"
+          >
+            {{
+              interactionTool === 'drawPolygon'
+                ? messages.left.stopDraw
+                : messages.right.drawFootprint
+            }}
+          </button>
 
           <div class="field-row">
             <div class="field-group" style="margin-bottom: 0">
@@ -1404,14 +1704,114 @@ function patrolLabel(target: PatrolTargetType): string {
       <template v-else-if="mission.type === 'surfaceInspect' && mission.surfaceInspectParams">
         <div class="section-card">
           <div class="section-title">{{ messages.right.paramsSection }}</div>
-          <div class="btn-row" style="margin-bottom: 10px">
-            <button type="button" class="btn btn-sm" @click="applyDemoGeometryForActiveMode">
-              <AppIcon name="building" :size="12" />
-              {{ messages.right.demoSurfaceVolume }}
-            </button>
-            <button type="button" class="btn btn-sm" @click="targetAllCampusVolumes">
-              {{ messages.right.demoSurfaceAll }}
-            </button>
+          <div class="stack-btns" style="margin-bottom: 10px">
+            <div class="btn-row">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="interactionTool === 'drawPolygon' ? 'btn-primary' : ''"
+                data-testid="btn-draw-building-footprint"
+                @click="toggleDrawingTool('drawPolygon')"
+              >
+                {{
+                  interactionTool === 'drawPolygon'
+                    ? messages.left.stopDraw
+                    : messages.right.drawBuildingFootprint
+                }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="interactionTool === 'sampleSurfacePoint' ? 'btn-primary' : ''"
+                data-testid="btn-sample-surface"
+                @click="toggleSimpleMapTool('sampleSurfacePoint')"
+              >
+                {{
+                  interactionTool === 'sampleSurfacePoint'
+                    ? messages.right.stopSampleSurface
+                    : messages.right.sampleSurfaceBtn
+                }}
+              </button>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm" @click="applyDemoGeometryForActiveMode">
+                <AppIcon name="building" :size="12" />
+                {{ messages.right.demoSurfaceVolume }}
+              </button>
+              <button type="button" class="btn btn-sm" @click="targetAllCampusVolumes">
+                {{ messages.right.demoSurfaceAll }}
+              </button>
+            </div>
+            <div
+              v-if="(mission.surfaceInspectParams.samplePoints?.length ?? 0) > 0"
+              class="sample-points-bar"
+            >
+              <span class="mono">
+                {{ messages.right.sampledPointsCount }}:
+                {{ mission.surfaceInspectParams.samplePoints?.length ?? 0 }}
+              </span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-testid="btn-clear-surface-samples"
+                @click="clearSurfaceSamplePoints"
+              >
+                {{ messages.right.clearSurfaceSamples }}
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="mission.surfaceInspectParams.volumes[0]"
+            class="field-row"
+            style="margin-bottom: 8px"
+          >
+            <div class="field-group" style="margin-bottom: 0">
+              <label class="field-label">{{ messages.right.bottomHeight }}</label>
+              <input
+                v-model.number="mission.surfaceInspectParams.volumes[0].baseHeightM"
+                class="input mono"
+                type="number"
+                step="any"
+                min="2"
+                max="300"
+                @input="recordCoalescedEdit('surface.baseHeightM')"
+                @change="endCoalescedUndo"
+              />
+            </div>
+            <div class="field-group" style="margin-bottom: 0">
+              <label class="field-label">{{ messages.right.topHeight }}</label>
+              <input
+                v-model.number="mission.surfaceInspectParams.volumes[0].topHeightM"
+                class="input mono"
+                type="number"
+                step="any"
+                min="6"
+                max="450"
+                @input="recordCoalescedEdit('surface.topHeightM')"
+                @change="endCoalescedUndo"
+              />
+            </div>
+          </div>
+
+          <div
+            v-if="mission.surfaceInspectParams.volumes[0]"
+            class="toggle-row"
+            style="margin-bottom: 8px"
+          >
+            <span>{{ messages.right.inspectRoof }}</span>
+            <button
+              type="button"
+              class="switch"
+              role="switch"
+              :aria-checked="Boolean(mission.surfaceInspectParams.volumes[0].inspectRoof ?? true)"
+              @click="
+                commitUndoSnapshot();
+                mission.surfaceInspectParams.volumes[0]!.inspectRoof =
+                  !(mission.surfaceInspectParams.volumes[0]!.inspectRoof ?? true);
+                scheduleCompile(true);
+              "
+            />
           </div>
 
           <div class="field-group">
@@ -1574,6 +1974,56 @@ function patrolLabel(target: PatrolTargetType): string {
           </div>
         </div>
       </template>
+
+      <!-- SHARED BOUNDARY IMPORT & VERTEX FINE-TUNING CARD -->
+      <div v-if="activeEditableVertices" class="section-card" data-testid="vertex-editor-card">
+        <div class="section-title">
+          <button
+            type="button"
+            class="vertex-toggle-head"
+            @click="showVertexList = !showVertexList"
+          >
+            <span>{{ messages.right.vertexSection }}</span>
+            <span class="badge badge-info mono">{{ activeEditableVertices.points.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            data-testid="btn-inline-import-boundary"
+            @click="boundaryFileInputRef?.click()"
+          >
+            <AppIcon name="upload" :size="11" />
+            <span>{{ messages.right.importBoundaryInline }}</span>
+          </button>
+        </div>
+        <p class="param-hint">{{ messages.right.vertexEditHint }}</p>
+        <div v-if="showVertexList" class="vertex-list" data-testid="vertex-list">
+          <div
+            v-for="(pt, vIdx) in activeEditableVertices.points"
+            :key="vIdx"
+            class="vertex-row mono"
+          >
+            <span>#{{ vIdx + 1 }}</span>
+            <span>{{ pt.lng.toFixed(5) }}°, {{ pt.lat.toFixed(5) }}°</span>
+            <button
+              type="button"
+              class="chip-x"
+              :disabled="activeEditableVertices.points.length <= activeEditableVertices.minCount"
+              :title="messages.right.deleteWp"
+              :aria-label="messages.right.deleteWp"
+              @click="
+                handleGuideVertexDelete(
+                  activeEditableVertices.target,
+                  vIdx,
+                  activeEditableVertices.targetId,
+                )
+              "
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   </aside>
 </template>
@@ -1668,12 +2118,11 @@ function patrolLabel(target: PatrolTargetType): string {
 }
 
 .wp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   max-height: 185px;
   overflow-y: auto;
-}
-
-.wp-list-sizer {
-  box-sizing: border-box;
 }
 
 .wp-item {
@@ -1681,18 +2130,11 @@ function patrolLabel(target: PatrolTargetType): string {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 32px;
-  margin-bottom: 4px;
-  padding: 0 7px;
+  padding: 5px 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
-  box-sizing: border-box;
   cursor: pointer;
-}
-
-.wp-item:last-child {
-  margin-bottom: 0;
 }
 
 .wp-item.active {
@@ -1813,6 +2255,62 @@ function patrolLabel(target: PatrolTargetType): string {
   border-color: var(--border-accent);
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.sample-points-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.vertex-toggle-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.vertex-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  max-height: 165px;
+  overflow-y: auto;
+}
+
+.vertex-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
 }
 
 @media (max-width: 900px) {

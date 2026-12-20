@@ -1,8 +1,9 @@
 import { computeCameraFootprintSize } from '../fov.js';
 import {
   bearingDeg,
-  createEnuFrame,
+  enuToWgs84,
   normalizeHeadingDeg,
+  wgs84ToEnu,
   type Point2D,
 } from '../geodesy.js';
 import type {
@@ -75,12 +76,15 @@ function splitPolylineEnu(
   return { blocks, truncated };
 }
 
-function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
+function offsetPolylineEnu(
+  pts: Point2D[],
+  offsetM: number,
+  onFoldCollapsed?: () => void,
+): Point2D[] {
   if (pts.length < 2 || !Number.isFinite(offsetM) || Math.abs(offsetM) < 1e-6) {
     return pts.map((p) => ({ ...p }));
   }
 
-  // Strip consecutive coincident vertices before computing segment normals (R1-C05)
   const deduped: Point2D[] = [];
   for (const p of pts) {
     if (!Number.isFinite(p.east) || !Number.isFinite(p.north)) continue;
@@ -94,24 +98,26 @@ function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
   }
 
   const segNormals: Point2D[] = [];
+  const segDirs: Point2D[] = [];
   for (let i = 0; i < deduped.length - 1; i++) {
     const dx = deduped[i + 1].east - deduped[i].east;
     const dy = deduped[i + 1].north - deduped[i].north;
     const len = Math.hypot(dx, dy);
+    segDirs.push({ east: dx / len, north: dy / len });
     segNormals.push({ east: dy / len, north: -dx / len });
   }
 
-  const out: Point2D[] = [];
+  const rawOut: Point2D[] = [];
   for (let i = 0; i < deduped.length; i++) {
     if (i === 0) {
       const n = segNormals[0];
-      out.push({
+      rawOut.push({
         east: deduped[0].east + n.east * offsetM,
         north: deduped[0].north + n.north * offsetM,
       });
     } else if (i === deduped.length - 1) {
       const n = segNormals[segNormals.length - 1];
-      out.push({
+      rawOut.push({
         east: deduped[i].east + n.east * offsetM,
         north: deduped[i].north + n.north * offsetM,
       });
@@ -122,7 +128,7 @@ function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
       const by = n1.north + n2.north;
       const bLen = Math.hypot(bx, by);
       if (bLen < 1e-6) {
-        out.push({
+        rawOut.push({
           east: deduped[i].east + n2.east * offsetM,
           north: deduped[i].north + n2.north * offsetM,
         });
@@ -130,8 +136,8 @@ function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
         const ux = bx / bLen;
         const uy = by / bLen;
         const cosHalf = ux * n2.east + uy * n2.north;
-        const scale = Math.min(2.5, 1 / Math.max(0.4, cosHalf));
-        out.push({
+        const scale = Math.min(2.2, 1 / Math.max(0.45, cosHalf));
+        rawOut.push({
           east: deduped[i].east + ux * offsetM * scale,
           north: deduped[i].north + uy * offsetM * scale,
         });
@@ -139,7 +145,31 @@ function offsetPolylineEnu(pts: Point2D[], offsetM: number): Point2D[] {
     }
   }
 
-  return out;
+  // Collapse acute inner-bend bow-tie inversions where offset segment reverses direction
+  if (rawOut.length <= 2) return rawOut;
+  const cleaned: Point2D[] = [rawOut[0]];
+  for (let i = 0; i < rawOut.length - 1; i++) {
+    const cur = cleaned[cleaned.length - 1];
+    const next = rawOut[i + 1];
+    const dir = segDirs[Math.min(i, segDirs.length - 1)];
+    const odx = next.east - cur.east;
+    const ody = next.north - cur.north;
+    const dot = odx * dir.east + ody * dir.north;
+    if (dot < -0.5 && i < rawOut.length - 2) {
+      // Inner bend folded backward: collapse cur & next to their midpoint
+      cleaned[cleaned.length - 1] = {
+        east: (cur.east + next.east) * 0.5,
+        north: (cur.north + next.north) * 0.5,
+      };
+      onFoldCollapsed?.();
+    } else if (Math.hypot(odx, ody) >= 0.6 || i === rawOut.length - 2) {
+      cleaned.push(next);
+    }
+  }
+  if (cleaned.length < 2) {
+    return [rawOut[0], rawOut[rawOut.length - 1]];
+  }
+  return cleaned;
 }
 
 export function planStripMission(
@@ -218,8 +248,7 @@ export function planStripMission(
     lat: polyline[0].lat,
     alt: 0,
   };
-  const frame = createEnuFrame(origin);
-  const enuLine = polyline.map((p) => frame.toEnuXY(p.lng, p.lat));
+  const enuLine = polyline.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
   const { blocks, truncated: blocksTruncated } = splitPolylineEnu(enuLine, cuttingDistanceM);
 
   const waypoints: Waypoint[] = [];
@@ -236,45 +265,81 @@ export function planStripMission(
     ? params.gimbalPitchDeg
     : -90;
   const continuousCapture = !params.hoverAtWaypoints;
-  const lensFormat = drone.camera.defaultImageFormat ?? 'wide';
-  const roundedAlt = Number(altitudeM.toFixed(2));
-  const turnMode = params.hoverAtWaypoints
-    ? 'toPointAndStopWithDiscontinuityCurvature'
-    : 'coordinateTurn';
+  const lensFormat =
+    drone.camera.mappingImageFormat ?? drone.camera.defaultImageFormat ?? 'visable';
   let truncated = blocksTruncated;
+  let foldCollapsedWarned = false;
+  let lastEndEnu: Point2D | null = null;
 
   for (let bIdx = 0; bIdx < blocks.length && !truncated; bIdx++) {
     const block = blocks[bIdx];
     const segStartIdx = waypoints.length;
     const blockTriggers: SegmentActionTrigger[] = [];
-    let forward = true;
 
-    for (let oIdx = 0; oIdx < uniqueOffsets.length && !truncated; oIdx++) {
-      const offsetM = uniqueOffsets[oIdx];
-      let shifted = offsetPolylineEnu(block, offsetM);
+    // Connect each subsequent corridor block from whichever corner is closest to the previous block's exit
+    let orderedOffsets = uniqueOffsets;
+    let forward = true;
+    if (lastEndEnu && uniqueOffsets.length > 0) {
+      const firstLine = offsetPolylineEnu(block, uniqueOffsets[0]);
+      const lastLine = offsetPolylineEnu(block, uniqueOffsets[uniqueOffsets.length - 1]);
+      const candidates: Array<{ reverseOffsets: boolean; startForward: boolean; pt: Point2D }> = [
+        { reverseOffsets: false, startForward: true, pt: firstLine[0] },
+        { reverseOffsets: false, startForward: false, pt: firstLine[firstLine.length - 1] },
+        { reverseOffsets: true, startForward: true, pt: lastLine[0] },
+        { reverseOffsets: true, startForward: false, pt: lastLine[lastLine.length - 1] },
+      ];
+      let best = candidates[0];
+      let bestDist = Infinity;
+      for (const c of candidates) {
+        const d = Math.hypot(c.pt.east - lastEndEnu.east, c.pt.north - lastEndEnu.north);
+        if (d < bestDist) {
+          bestDist = d;
+          best = c;
+        }
+      }
+      orderedOffsets = best.reverseOffsets ? [...uniqueOffsets].reverse() : uniqueOffsets;
+      forward = best.startForward;
+    }
+
+    for (let oIdx = 0; oIdx < orderedOffsets.length && !truncated; oIdx++) {
+      const offsetM = orderedOffsets[oIdx];
+      let shifted = offsetPolylineEnu(block, offsetM, () => {
+        if (!foldCollapsedWarned) {
+          foldCollapsedWarned = true;
+          warnings.push(
+            'Corridor bend radius is tighter than lateral extend width; collapsed folded inner-bend vertices to prevent self-intersecting flight loops.',
+          );
+        }
+      });
       if (!forward) {
-        shifted = shifted.reverse();
+        shifted = [...shifted].reverse();
       }
       forward = !forward;
 
       const trackStartIdx = waypoints.length;
-      const shiftedGeos = shifted.map((pt) =>
-        frame.toWgs84XY(pt.east, pt.north),
-      );
-      const trackLabel = `Strip Block ${bIdx + 1} Track ${oIdx + 1}`;
 
-      for (let i = 0; i < shiftedGeos.length; i++) {
+      for (let i = 0; i < shifted.length; i++) {
         if (waypoints.length >= MAX_PLANNED_WAYPOINTS) {
           truncated = true;
           break;
         }
-        const geo = shiftedGeos[i];
-        const nextGeo = shiftedGeos[i + 1];
-        const prevGeo = shiftedGeos[i - 1];
+        const pt = shifted[i];
+        lastEndEnu = pt;
+        const geo = enuToWgs84({ east: pt.east, north: pt.north, up: 0 }, origin);
+        const nextPt = shifted[i + 1];
+        const prevPt = shifted[i - 1];
         let headingDeg = 0;
-        if (nextGeo) {
+        if (nextPt) {
+          const nextGeo = enuToWgs84(
+            { east: nextPt.east, north: nextPt.north, up: 0 },
+            origin,
+          );
           headingDeg = bearingDeg(geo, nextGeo);
-        } else if (prevGeo) {
+        } else if (prevPt) {
+          const prevGeo = enuToWgs84(
+            { east: prevPt.east, north: prevPt.north, up: 0 },
+            origin,
+          );
           headingDeg = bearingDeg(prevGeo, geo);
         }
 
@@ -300,17 +365,19 @@ export function planStripMission(
           index: idx,
           lng: geo.lng,
           lat: geo.lat,
-          alt: roundedAlt,
+          alt: Number(altitudeM.toFixed(2)),
           speedMs,
           useGlobalSpeed: true,
           headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),
           headingMode: 'followWayline',
           gimbalPitchDeg,
-          turnMode,
+          turnMode: params.hoverAtWaypoints
+            ? 'toPointAndStopWithDiscontinuityCurvature'
+            : 'coordinateTurn',
           useStraightLine: true,
           actions,
           passIndex: bIdx,
-          label: trackLabel,
+          label: `Strip Block ${bIdx + 1} Track ${oIdx + 1}`,
         });
       }
 

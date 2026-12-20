@@ -1,6 +1,6 @@
 {
   "name": "open-wayline",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Clean-room, MIT-licensed open-source 3D drone wayline editor & WPML 1.0.6 compiler",
   "license": "MIT",

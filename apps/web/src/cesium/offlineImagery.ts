@@ -125,22 +125,133 @@ export interface BasemapOptionMeta {
   id: BuiltInBasemapId;
   labelKey:
     | 'basemapOffline'
+    | 'basemapAmapSat'
+    | 'basemapAmapRoad'
     | 'basemapCartoDark'
     | 'basemapCartoLight'
     | 'basemapOsm'
     | 'basemapEsri'
     | 'basemapCustom';
   offline: boolean;
+  domesticDirect?: boolean;
 }
 
 export const BASEMAP_OPTIONS: BasemapOptionMeta[] = [
   { id: 'offline-grid', labelKey: 'basemapOffline', offline: true },
+  { id: 'amap-satellite', labelKey: 'basemapAmapSat', offline: false, domesticDirect: true },
+  { id: 'amap-road', labelKey: 'basemapAmapRoad', offline: false, domesticDirect: true },
+  { id: 'esri-imagery', labelKey: 'basemapEsri', offline: false },
+  { id: 'osm', labelKey: 'basemapOsm', offline: false },
   { id: 'carto-dark', labelKey: 'basemapCartoDark', offline: false },
   { id: 'carto-light', labelKey: 'basemapCartoLight', offline: false },
-  { id: 'osm', labelKey: 'basemapOsm', offline: false },
-  { id: 'esri-imagery', labelKey: 'basemapEsri', offline: false },
   { id: 'custom', labelKey: 'basemapCustom', offline: false },
 ];
+
+// ---- Clean-room GCJ-02 <-> WGS-84 WebMercator TilingScheme for Domestic China Basemaps ----
+const KRASOVSKY_A = 6378245.0;
+const KRASOVSKY_EE = 0.00669342162296594323;
+
+function isOutOfChinaMainland(lng: number, lat: number): boolean {
+  return lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271;
+}
+
+function transformGcjLat(x: number, y: number): number {
+  let ret =
+    -100.0 +
+    2.0 * x +
+    3.0 * y +
+    0.2 * y * y +
+    0.1 * x * y +
+    0.2 * Math.sqrt(Math.abs(x));
+  ret += ((20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0) / 3.0;
+  ret += ((20.0 * Math.sin(y * Math.PI) + 40.0 * Math.sin((y / 3.0) * Math.PI)) * 2.0) / 3.0;
+  ret +=
+    ((160.0 * Math.sin((y / 12.0) * Math.PI) + 320.0 * Math.sin((y * Math.PI) / 30.0)) * 2.0) /
+    3.0;
+  return ret;
+}
+
+function transformGcjLng(x: number, y: number): number {
+  let ret =
+    300.0 +
+    x +
+    2.0 * y +
+    0.1 * x * x +
+    0.1 * x * y +
+    0.1 * Math.sqrt(Math.abs(x));
+  ret += ((20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0) / 3.0;
+  ret += ((20.0 * Math.sin(x * Math.PI) + 40.0 * Math.sin((x / 3.0) * Math.PI)) * 2.0) / 3.0;
+  ret +=
+    ((150.0 * Math.sin((x / 12.0) * Math.PI) + 300.0 * Math.sin((x / 30.0) * Math.PI)) * 2.0) /
+    3.0;
+  return ret;
+}
+
+export function wgs84ToGcj02Deg(lng: number, lat: number): { lng: number; lat: number } {
+  if (isOutOfChinaMainland(lng, lat)) return { lng, lat };
+  let dLat = transformGcjLat(lng - 105.0, lat - 35.0);
+  let dLng = transformGcjLng(lng - 105.0, lat - 35.0);
+  const radLat = (lat / 180.0) * Math.PI;
+  let magic = Math.sin(radLat);
+  magic = 1 - KRASOVSKY_EE * magic * magic;
+  const sqrtMagic = Math.sqrt(magic);
+  dLat = (dLat * 180.0) / (((KRASOVSKY_A * (1 - KRASOVSKY_EE)) / (magic * sqrtMagic)) * Math.PI);
+  dLng = (dLng * 180.0) / ((KRASOVSKY_A / sqrtMagic) * Math.cos(radLat) * Math.PI);
+  return { lng: lng + dLng, lat: lat + dLat };
+}
+
+export function gcj02ToWgs84Deg(lng: number, lat: number): { lng: number; lat: number } {
+  if (isOutOfChinaMainland(lng, lat)) return { lng, lat };
+  let wgsLng = lng;
+  let wgsLat = lat;
+  for (let i = 0; i < 2; i += 1) {
+    const gcj = wgs84ToGcj02Deg(wgsLng, wgsLat);
+    wgsLng = lng - (gcj.lng - wgsLng);
+    wgsLat = lat - (gcj.lat - wgsLat);
+  }
+  return { lng: wgsLng, lat: wgsLat };
+}
+
+class Gcj02MercatorProjection extends Cesium.WebMercatorProjection {
+  override project(
+    cartographic: Cesium.Cartographic,
+    result?: Cesium.Cartesian3,
+  ): Cesium.Cartesian3 {
+    const gcj = wgs84ToGcj02Deg(
+      Cesium.Math.toDegrees(cartographic.longitude),
+      Cesium.Math.toDegrees(cartographic.latitude),
+    );
+    return super.project(
+      Cesium.Cartographic.fromDegrees(gcj.lng, gcj.lat, cartographic.height),
+      result,
+    );
+  }
+
+  override unproject(
+    cartesian: Cesium.Cartesian3,
+    result?: Cesium.Cartographic,
+  ): Cesium.Cartographic {
+    const gcjCarto = super.unproject(cartesian, result);
+    const wgs = gcj02ToWgs84Deg(
+      Cesium.Math.toDegrees(gcjCarto.longitude),
+      Cesium.Math.toDegrees(gcjCarto.latitude),
+    );
+    if (result) {
+      result.longitude = Cesium.Math.toRadians(wgs.lng);
+      result.latitude = Cesium.Math.toRadians(wgs.lat);
+      result.height = gcjCarto.height;
+      return result;
+    }
+    return Cesium.Cartographic.fromDegrees(wgs.lng, wgs.lat, gcjCarto.height);
+  }
+}
+
+function createGcj02WebMercatorTilingScheme(): Cesium.WebMercatorTilingScheme {
+  const scheme = new Cesium.WebMercatorTilingScheme();
+  (scheme as unknown as { _projection: Cesium.MapProjection })._projection =
+    new Gcj02MercatorProjection(scheme.ellipsoid);
+  return scheme;
+}
 
 export function createBasemapImageryProvider(
   config: BasemapConfig,
@@ -149,6 +260,22 @@ export function createBasemapImageryProvider(
   switch (config.provider) {
     case 'offline-grid':
       return createOfflineImageryProvider(theme);
+    case 'amap-satellite':
+      return new Cesium.UrlTemplateImageryProvider({
+        url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
+        subdomains: ['1', '2', '3', '4'],
+        maximumLevel: 18,
+        tilingScheme: createGcj02WebMercatorTilingScheme(),
+        credit: '© AutoNavi Satellite Imagery (WGS-84 Aligned)',
+      });
+    case 'amap-road':
+      return new Cesium.UrlTemplateImageryProvider({
+        url: 'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}',
+        subdomains: ['1', '2', '3', '4'],
+        maximumLevel: 18,
+        tilingScheme: createGcj02WebMercatorTilingScheme(),
+        credit: '© AutoNavi Road Map (WGS-84 Aligned)',
+      });
     case 'carto-dark':
       return new Cesium.UrlTemplateImageryProvider({
         url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png',

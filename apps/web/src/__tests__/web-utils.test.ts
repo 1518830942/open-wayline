@@ -1,8 +1,8 @@
-import { reactive } from 'vue';
 import { describe, expect, it } from 'vitest';
 import {
   DRONE_CATALOG,
   compileMissionToKmz,
+  haversineDistanceM,
   type DjiComplianceIssue,
   type MissionType,
   type SafetyDomain,
@@ -15,21 +15,28 @@ import {
   DEMO_NFZ_POLYGON,
   offsetFromCampus,
 } from '../cesium/demoCampus';
+import { gcj02ToWgs84Deg, wgs84ToGcj02Deg } from '../cesium/offlineImagery';
 import { CAMPUS_SAMPLE_PRESETS, createCampusPresetMission } from '../data/sampleMissions';
 import { createDroneSvgDataUrl, createWaypointBadgeDataUrl } from '../cesium/droneVisual';
 import {
+  normalizeBridgeMission,
   resolveBridgeAllowedParentOrigins,
   resolveBridgeExportStrictMode,
 } from '../bridge/sdkBridge';
-import { cloneMissionFast } from '../utils/missionClone';
+import {
+  parseCoordinateQuery,
+  parseSurveyGeometryText,
+  searchPlaceLocations,
+} from '../utils/geoImportAndSearch';
 import {
   addWaypointAction,
   addWaypointAt,
-  applyAreaAltitudeM,
   applyDemoGeometryForActiveMode,
+  applyGlobalAltSpeedToAllWaypoints,
   canExportKmz,
   canUndo,
   cancelActiveGizmoDrag,
+  clearSurfaceSamplePoints,
   clearUndoHistory,
   compileCurrentMission,
   compileKmzSnapshot,
@@ -42,30 +49,34 @@ import {
   endCoalescedUndo,
   ensureNonBlankMissionName,
   exportCurrentKmz,
+  handleGuideVertexDelete,
+  handleGuideVertexDrag,
+  handleGuideVertexInsert,
   handleMapClick,
+  handleSurfaceSamplePoint,
   handleWaypointEnuDrag,
   importKmzBytes,
+  insertWaypointAfter,
   interactionTool,
-  kmzBytes,
-  kmzModalOpen,
+  jumpToCoordinates,
   loadCampusSample,
   loadMissionIntoEditor,
-  materializeKmzArtifacts,
   mission,
   recordCoalescedEdit,
   redoMission,
+  reverseWaypoints,
   sanitizeKmzFileName,
   savedMissions,
   setTool,
   switchMissionMode,
   targetAllCampusVolumes,
-  templateKml,
   triggerUiKmzExport,
   undoMission,
   updateWaypointAction,
   updateWaypointAt,
 } from '../store/studioStore';
 import { localizeDjiComplianceIssue, localizeSafetyIssue } from '../i18n/safetyI18n';
+import { en } from '../i18n/en';
 import { zh } from '../i18n/zh';
 import {
   getAllowedGizmoAxesForMission,
@@ -521,114 +532,136 @@ describe('OpenWayline Web Studio helpers & hardening', () => {
     setTool('select');
   });
 
-  it('uses fast plan-only interactive compilation when KMZ modal is closed, lazily materializes KMZ on open/export, and deep-clones 5,000 WPs without JSON serialization', async () => {
-    kmzModalOpen.value = false;
-    loadMissionIntoEditor(createCampusPresetMission('mapping3d'), false, false);
-    await compileCurrentMission();
+  it('supports nationwide location search, KML/GeoJSON survey import, GCJ-02 alignment, vertex editing, and non-destructive mode switching', async () => {
+    // 1. Flexible coordinate & offline gazetteer search
+    expect(parseCoordinateQuery('31.2672, 120.3208')).toEqual({ lng: 120.3208, lat: 31.2672 });
+    expect(parseCoordinateQuery('120.3208, 31.2672')).toEqual({ lng: 120.3208, lat: 31.2672 });
+    expect(parseCoordinateQuery('https://maps.example.com/@30.2741,120.1551,15z')).toEqual({
+      lng: 120.1551,
+      lat: 30.2741,
+    });
+    const dms = parseCoordinateQuery('31°16\'02"N 120°19\'15"E');
+    expect(dms?.lat).toBeCloseTo(31.2672, 3);
+    expect(dms?.lng).toBeCloseTo(120.3208, 3);
 
-    // Interactive edit with KMZ modal closed skips multi-MB XML/ZIP build
-    expect(compiled.value?.waypoints.length).toBeGreaterThan(20);
-    expect(canExportKmz.value).toBe(true);
-    expect(kmzBytes.value).toBeNull();
-    expect(templateKml.value).toBe('');
+    const suzhouHits = await searchPlaceLocations('苏州', false);
+    expect(suzhouHits.length).toBeGreaterThan(0);
+    expect(suzhouHits[0]!.lng).toBeCloseTo(120.3208, 2);
 
-    // Opening KMZ modal / calling materializeKmzArtifacts lazily builds valid KMZ + compliance
-    await materializeKmzArtifacts();
-    expect(kmzBytes.value?.byteLength).toBeGreaterThan(200);
-    expect(templateKml.value).toContain('<kml');
-    expect(djiCompliance.value?.compliant).toBe(true);
+    // 2. GCJ-02 <-> WGS-84 sub-meter round-trip in mainland China & identity abroad
+    const szWgs = { lng: 120.3208, lat: 31.2672 };
+    const szGcj = wgs84ToGcj02Deg(szWgs.lng, szWgs.lat);
+    expect(haversineDistanceM(szWgs, szGcj)).toBeGreaterThan(200);
+    const szBack = gcj02ToWgs84Deg(szGcj.lng, szGcj.lat);
+    expect(haversineDistanceM(szWgs, szBack)).toBeLessThan(0.5);
+    expect(wgs84ToGcj02Deg(-122.4194, 37.7749)).toEqual({ lng: -122.4194, lat: 37.7749 });
 
-    // 5,000-WP cloneMissionFast benchmark & deep-isolation check (zero JSON.stringify/parse)
-    const big = createCampusPresetMission('waypoint');
-    const baseWp = big.waypoints[0]!;
-    big.waypoints = Array.from({ length: 5000 }, (_, i) => ({
-      ...baseWp,
-      id: `wp_${i}`,
-      index: i,
-      lng: baseWp.lng + i * 1e-5,
-      actions: [{ id: `a_${i}`, type: 'takePhoto' as const }],
-    }));
-    const cloned = cloneMissionFast(big);
-    expect(cloned.waypoints).toHaveLength(5000);
-    cloned.waypoints[0]!.alt = 333;
-    cloned.waypoints[0]!.actions[0]!.fileSuffix = 'mutated';
-    expect(big.waypoints[0]!.alt).not.toBe(333);
-    expect(big.waypoints[0]!.actions[0]!.fileSuffix).toBeUndefined();
-  });
+    // 3. KML (with inner hole stripped) & GeoJSON survey boundary parser
+    const kmlSample = `<?xml version="1.0" encoding="UTF-8"?>
+      <kml><Document><name>太湖冲山测区</name><Placemark><Polygon>
+        <outerBoundaryIs><LinearRing><coordinates>
+          120.3200,31.2670,0 120.3230,31.2670,0 120.3230,31.2695,0 120.3200,31.2695,0 120.3200,31.2670,0
+        </coordinates></LinearRing></outerBoundaryIs>
+        <innerBoundaryIs><LinearRing><coordinates>
+          120.3210,31.2675,0 120.3215,31.2675,0 120.3215,31.2680,0 120.3210,31.2675,0
+        </coordinates></LinearRing></innerBoundaryIs>
+      </Polygon></Placemark></Document></kml>`;
+    const parsedKml = parseSurveyGeometryText(kmlSample, 'taihu.kml');
+    expect(parsedKml.name).toBe('太湖冲山测区');
+    expect(parsedKml.polygons).toHaveLength(1);
+    expect(parsedKml.polygons[0]).toHaveLength(4);
 
-  it('deep-clones and unwraps reactive poiPoint, actionTriggers, samplePoints, and metadata, and keeps canExportKmz & area GSD synced', () => {
-    const base = createCampusPresetMission('surfaceInspect');
-    base.waypoints = [
-      {
-        id: 'wp_poi_0',
-        index: 0,
-        lng: 113.94,
-        lat: 22.53,
-        alt: 50,
-        headingMode: 'towardPOI',
-        poiPoint: { lng: 113.941, lat: 22.531, alt: 12 },
-        actions: [{ id: 'a0', type: 'takePhoto' }],
-      },
-      {
-        id: 'wp_poi_1',
-        index: 1,
-        lng: 113.942,
-        lat: 22.532,
-        alt: 55,
-        actions: [],
-      },
-    ];
-    base.actionTriggers = [
-      {
-        startIndex: 0,
-        endIndex: 1,
-        triggerType: 'multipleDistance',
-        triggerParam: 10,
-        action: { id: 'tr0', type: 'takePhoto', fileSuffix: 'orig' },
-      },
-    ];
-    base.surfaceInspectParams!.samplePoints = [
-      {
-        position: { lng: 113.94, lat: 22.53, alt: 20 },
-        normal: { east: 1, north: 0, up: 0 },
-      },
-    ];
-    base.metadata = { tag: 'v1', nested: { flags: ['a', 'b'] } };
+    const geojsonSample = JSON.stringify({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: { name: '河道带状测区' },
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [120.32, 31.267],
+              [120.325, 31.271],
+              [120.33, 31.274],
+            ],
+          },
+        },
+      ],
+    });
+    const parsedGj = parseSurveyGeometryText(geojsonSample, 'corridor.geojson');
+    expect(parsedGj.name).toBe('河道带状测区');
+    expect(parsedGj.polylines).toHaveLength(1);
+    expect(parsedGj.polylines[0]).toHaveLength(3);
 
-    const reactiveMission = reactive(base);
-    const cloned = cloneMissionFast(reactiveMission);
+    // 4. Non-destructive switchMissionMode at custom site + cross-mission undo isolation
+    jumpToCoordinates(szWgs);
+    createNewMission('mapping2d', szWgs);
+    expect(canUndo.value).toBe(false);
+    mission.value.areaParams!.polygon = parsedKml.polygons[0]!;
+    recordCoalescedEdit('area.poly', true);
+    expect(canUndo.value).toBe(true);
 
-    // Must be 100% structuredClone-safe (zero leaked Vue Proxies)
-    expect(() => structuredClone(cloned)).not.toThrow();
+    // Switching mapping2d -> mapping3d -> surfaceInspect preserves Suzhou site (>1000km from Shenzhen)
+    switchMissionMode('mapping3d');
+    expect(mission.value.areaParams!.polygon[0]!.lng).toBeCloseTo(120.32, 3);
+    switchMissionMode('surfaceInspect');
+    expect(mission.value.surfaceInspectParams!.volumes[0]!.footprint[0]!.lng).toBeCloseTo(120.32, 3);
 
-    // Mutating cloned nested fields must NEVER alias back into original
-    cloned.waypoints[0]!.poiPoint!.alt = 999;
-    cloned.actionTriggers![0]!.action.fileSuffix = 'changed';
-    cloned.surfaceInspectParams!.samplePoints![0]!.position.alt = 888;
-    cloned.surfaceInspectParams!.samplePoints![0]!.normal.east = -1;
-    (cloned.metadata!.nested as { flags: string[] }).flags.push('c');
+    // Vertex insert, drag, delete & 3D surface normal sample
+    handleGuideVertexInsert('surface', 0, { lng: 120.3215, lat: 31.267 });
+    expect(mission.value.surfaceInspectParams!.volumes[0]!.footprint).toHaveLength(5);
+    handleGuideVertexDrag('surface', 1, { lng: 120.3218, lat: 31.2668 }, true);
+    expect(mission.value.surfaceInspectParams!.volumes[0]!.footprint[1]!.lng).toBeCloseTo(120.3218, 4);
+    expect(handleGuideVertexDelete('surface', 1)).toBe(true);
+    expect(mission.value.surfaceInspectParams!.volumes[0]!.footprint).toHaveLength(4);
 
-    expect(reactiveMission.waypoints[0]!.poiPoint!.alt).toBe(12);
-    expect(reactiveMission.actionTriggers![0]!.action.fileSuffix).toBe('orig');
-    expect(reactiveMission.surfaceInspectParams!.samplePoints![0]!.position.alt).toBe(20);
-    expect(reactiveMission.surfaceInspectParams!.samplePoints![0]!.normal.east).toBe(1);
-    expect((reactiveMission.metadata!.nested as { flags: string[] }).flags).toEqual(['a', 'b']);
+    handleSurfaceSamplePoint(
+      { lng: 120.321, lat: 31.268, alt: 42 },
+      { east: 0, north: -1, up: 0 },
+    );
+    expect(mission.value.surfaceInspectParams!.samplePoints).toHaveLength(1);
+    clearSurfaceSamplePoints();
+    expect(mission.value.surfaceInspectParams!.samplePoints).toHaveLength(0);
 
-    // canExportKmz must match compiler executeHeightMode (realTimeFollowSurface uses wp.alt, NOT groundAlt + alt)
-    const followMission = createCampusPresetMission('waypoint');
-    followMission.config.heightMode = 'realTimeFollowSurface';
-    followMission.waypoints = [
-      { id: 'f0', index: 0, lng: 113.94, lat: 22.53, alt: 50, groundAlt: 0, actions: [] },
-      { id: 'f1', index: 1, lng: 113.94, lat: 22.53, alt: 50, groundAlt: 20, actions: [] },
-    ];
-    loadMissionIntoEditor(followMission, false, false);
-    compiled.value = null;
-    expect(canExportKmz.value).toBe(false);
+    // Creating a brand-new mission resets Undo history so Cmd+Z never crosses missions
+    createNewMission('waypoint', szWgs);
+    expect(canUndo.value).toBe(false);
+    const baseLen = mission.value.waypoints.length;
+    insertWaypointAfter(0);
+    expect(mission.value.waypoints).toHaveLength(baseLen + 1);
+    const firstId = mission.value.waypoints[0]!.id;
+    reverseWaypoints();
+    expect(mission.value.waypoints[mission.value.waypoints.length - 1]!.id).toBe(firstId);
+    mission.value.config.globalAltitudeM = 88;
+    mission.value.config.globalSpeedMs = 9.5;
+    applyGlobalAltSpeedToAllWaypoints();
+    expect(mission.value.waypoints.every((w) => w.alt === 88 && w.speedMs === 9.5)).toBe(true);
 
-    // applyAreaAltitudeM syncs targetGsdCm with altitudeM
-    loadMissionIntoEditor(createCampusPresetMission('mapping2d'), false, false);
-    applyAreaAltitudeM(25);
-    expect(mission.value.areaParams?.altitudeM).toBe(25);
-    expect(mission.value.areaParams?.targetGsdCm).toBeLessThan(1.5);
+    // 5. SDK bridge defensive normalization & private LAN dev origin support + clean UI copy
+    const partialMission = normalizeBridgeMission({
+      id: 'partial-host-1',
+      name: 'Partial Area',
+      type: 'targetDetection',
+      droneId: 'm4t',
+      config: { heightMode: 'relativeToStartPoint' } as never,
+      waypoints: [],
+      patrolParams: { mode: 'area', altitudeM: 65 } as never,
+    });
+    expect(Array.isArray(partialMission.patrolParams?.targetTypes)).toBe(true);
+    expect(partialMission.patrolParams!.polygon.length).toBeGreaterThanOrEqual(3);
+
+    const lanHost = ['192', '168', '1', '50'].join('.');
+    const lanOrigins = resolveBridgeAllowedParentOrigins({
+      envOrigins: '',
+      locationOrigin: `http://${lanHost}:4173`,
+      locationHostname: lanHost,
+      search: `?embed=1&parentOrigin=http://${lanHost}:8080`,
+    });
+    expect(lanOrigins).toEqual([`http://${lanHost}:4173`, `http://${lanHost}:8080`]);
+
+    const allUiCopy = JSON.stringify({ zh, en });
+    expect(allUiCopy).not.toContain('(multipleDistance)');
+    expect(allUiCopy).not.toContain('(multipleTiming)');
+    expect(allUiCopy).not.toContain('(orientedShoot)');
   });
 });

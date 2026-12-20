@@ -9,6 +9,7 @@ import {
   bearingDeg,
   countDistinctExecutableWaypoints,
   destinationPoint,
+  enuToWgs84,
   haversineDistanceM,
   isValidWgs84Coord,
   normalizeSignedAngleDeg,
@@ -24,6 +25,7 @@ import {
 import type {
   ElevationSample,
   FlightStats,
+  GeoPoint2D,
   Mission,
   NoFlyZone,
   SafetyDomain,
@@ -253,6 +255,69 @@ export function validateMissionSafety(
       ? takeoff.alt
       : (takeoffGround ?? 0);
 
+  if (
+    mission.config.heightMode === 'realTimeFollowSurface' &&
+    drone.supportsRealtimeFollow === false
+  ) {
+    pushIssue({
+      domain: 'TERRAIN_CLEARANCE',
+      severity: 'warning',
+      code: 'UNSUPPORTED_REALTIME_FOLLOW',
+      title: 'Aircraft Lacks Real-Time Surface Follow Hardware',
+      message: `${drone.name} does not support realTimeFollowSurface mode; KMZ export will fall back to DEM-baked WGS84 or relativeToStartPoint.`,
+      suggestion:
+        'Switch height mode to Above Ground Level (with GeoTIFF DEM) or Relative to Takeoff.',
+    });
+  }
+
+  if (mission.config.heightMode === 'aboveGroundLevel' && waypoints.length > 0) {
+    if (!dem) {
+      pushIssue({
+        domain: 'TERRAIN_CLEARANCE',
+        severity: 'warning',
+        code: 'AGL_MISSING_DEM',
+        title: 'AGL Mode Active Without DEM Terrain Loaded',
+        message:
+          'Above-Ground-Level (AGL) mode is selected, but no GeoTIFF DEM is loaded. Terrain height is approximated as flat relative to takeoff.',
+        suggestion:
+          'Load a GeoTIFF DEM covering the mission area for accurate 3D terrain-following compilation.',
+      });
+    } else {
+      let insideCount = 0;
+      let firstOutsideWp: Waypoint | undefined;
+      for (const wp of waypoints) {
+        if (!isValidWgs84Coord(wp.lng, wp.lat)) continue;
+        if (sampleElevationEgm96(dem, wp.lng, wp.lat) !== undefined) {
+          insideCount += 1;
+        } else if (!firstOutsideWp) {
+          firstOutsideWp = wp;
+        }
+      }
+      if (firstOutsideWp) {
+        const mixed = insideCount > 0;
+        pushIssue({
+          domain: 'TERRAIN_CLEARANCE',
+          severity: mixed ? 'error' : 'warning',
+          code: 'WAYPOINT_OUTSIDE_DEM',
+          title: mixed
+            ? `Waypoint #${firstOutsideWp.index + 1} Outside Loaded DEM Coverage`
+            : 'Route Lies Outside Loaded DEM Bounding Box',
+          message: mixed
+            ? `Waypoint #${firstOutsideWp.index + 1} falls outside the loaded DEM raster while other waypoints are inside, risking an abrupt WGS84 altitude drop at the DEM boundary.`
+            : `All waypoints lie outside the loaded DEM bounding box (${dem.sourceName ?? 'DEM'}).`,
+          waypointIndex: firstOutsideWp.index,
+          position: {
+            lng: firstOutsideWp.lng,
+            lat: firstOutsideWp.lat,
+            alt: firstOutsideWp.alt,
+          },
+          suggestion:
+            'Import a GeoTIFF DEM that covers the entire route extent or move out-of-bounds waypoints inside the DEM.',
+        });
+      }
+    }
+  }
+
   if (dem && waypoints.length >= 2) {
 
     for (let i = 0; i < waypoints.length - 1; i++) {
@@ -324,6 +389,123 @@ export function validateMissionSafety(
     });
   }
 
+  // Check 3D building/structure volume collisions for surfaceInspect & solid orbit missions
+  const obstacleVolumes: Array<{
+    name: string;
+    polygon: GeoPoint2D[];
+    topHeightM: number;
+  }> = [];
+  if (mission.type === 'surfaceInspect' && mission.surfaceInspectParams?.volumes) {
+    for (const v of mission.surfaceInspectParams.volumes) {
+      if (v.footprint && v.footprint.length >= 3 && Number.isFinite(v.topHeightM)) {
+        obstacleVolumes.push({
+          name: v.name || 'Building Volume',
+          polygon: v.footprint,
+          topHeightM: v.topHeightM,
+        });
+      }
+    }
+  } else if (
+    (mission.type === 'mappingPrism' || mission.type === 'mappingCylinder') &&
+    mission.solidParams &&
+    Number.isFinite(mission.solidParams.topHeightM)
+  ) {
+    const sp = mission.solidParams;
+    if (
+      mission.type === 'mappingPrism' &&
+      sp.footprint &&
+      sp.footprint.length >= 3
+    ) {
+      obstacleVolumes.push({
+        name: 'Target Prism Structure',
+        polygon: sp.footprint,
+        topHeightM: sp.topHeightM,
+      });
+    } else if (
+      mission.type === 'mappingCylinder' &&
+      isValidWgs84Coord(sp.center.lng, sp.center.lat) &&
+      Number.isFinite(sp.radiusM) &&
+      sp.radiusM > 1
+    ) {
+      const cylPoly: GeoPoint2D[] = [];
+      const rIn = sp.radiusM * 0.96;
+      const orig = { lng: sp.center.lng, lat: sp.center.lat, alt: 0 };
+      for (let k = 0; k < 16; k++) {
+        const ang = (2 * Math.PI * k) / 16;
+        const p = enuToWgs84(
+          { east: rIn * Math.sin(ang), north: rIn * Math.cos(ang), up: 0 },
+          orig,
+        );
+        cylPoly.push({ lng: p.lng, lat: p.lat });
+      }
+      obstacleVolumes.push({
+        name: 'Target Cylinder Structure',
+        polygon: cylPoly,
+        topHeightM: sp.topHeightM,
+      });
+    }
+  }
+
+  for (const vol of obstacleVolumes) {
+    const prepVol = preparePolygon2D(vol.polygon);
+    const roofCeiling = vol.topHeightM + 1.0;
+    let collided = false;
+    for (let i = 0; i < waypoints.length && !collided; i++) {
+      const wp = waypoints[i];
+      if (!isValidWgs84Coord(wp.lng, wp.lat) || !Number.isFinite(wp.alt)) continue;
+      if (wp.alt <= roofCeiling && pointInPreparedPolygon(wp.lng, wp.lat, prepVol)) {
+        pushIssue({
+          domain: 'TERRAIN_CLEARANCE',
+          severity: 'error',
+          code: 'BUILDING_COLLISION_RISK',
+          title: `3D Structure Collision: ${vol.name}`,
+          message: `Waypoint #${wp.index + 1} (${wp.alt.toFixed(1)}m) lies inside 3D structure "${vol.name}" (top ${vol.topHeightM.toFixed(1)}m).`,
+          waypointIndex: wp.index,
+          position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
+          actualValue: Number(wp.alt.toFixed(1)),
+          limitValue: Number(roofCeiling.toFixed(1)),
+          unit: 'm',
+          suggestion: 'Increase standoff distance or raise waypoint altitude above the roof.',
+        });
+        collided = true;
+        break;
+      }
+      if (i < waypoints.length - 1) {
+        const next = waypoints[i + 1];
+        if (!isValidWgs84Coord(next.lng, next.lat) || !Number.isFinite(next.alt)) {
+          continue;
+        }
+        if (Math.min(wp.alt, next.alt) > roofCeiling) continue;
+        const intervals = preparedPolygonSegmentIntervals(wp, next, prepVol);
+        for (const [t0, t1] of intervals) {
+          if (t1 - t0 <= 1e-4) continue;
+          const a0 = wp.alt + (next.alt - wp.alt) * t0;
+          const a1 = wp.alt + (next.alt - wp.alt) * t1;
+          if (Math.min(a0, a1) <= roofCeiling) {
+            const tMid = (t0 + t1) * 0.5;
+            pushIssue({
+              domain: 'TERRAIN_CLEARANCE',
+              severity: 'error',
+              code: 'BUILDING_COLLISION_RISK',
+              title: `Flight Leg Slices Through ${vol.name}`,
+              message: `Flight leg WP #${wp.index + 1} -> #${next.index + 1} cuts through 3D structure "${vol.name}" below roof height (${vol.topHeightM.toFixed(1)}m).`,
+              waypointIndex: wp.index,
+              position: {
+                lng: wrapLng180(wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tMid),
+                lat: wp.lat + (next.lat - wp.lat) * tMid,
+                alt: wp.alt + (next.alt - wp.alt) * tMid,
+              },
+              suggestion:
+                'Add an exterior corner clearance waypoint or climb above the roof before crossing.',
+            });
+            collided = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
   // 3. SHUTTER_MOTION_BLUR
   const maxSpeedUsed = waypoints.reduce((mx, wp) => {
     const s = wp.speedMs ?? mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs;
@@ -349,10 +531,21 @@ export function validateMissionSafety(
     });
   }
 
-  // Resolve GSD-driven altitude when `useGsd` is active (C-10)
+  const mappingFmt =
+    drone.camera.mappingImageFormat ?? drone.camera.defaultImageFormat ?? '';
+  const effectiveMinShutterSec = Math.max(
+    drone.camera.minShutterIntervalSec,
+    mappingFmt.includes('ir')
+      ? (drone.camera.thermalCamera?.minShutterIntervalSec ?? 1.0)
+      : 0,
+  );
+
+  // Resolve GSD-driven altitude & check shutter cadence across area, strip, and facade modes (C-10)
+  let requiredFrontStepM: number | null = null;
   if (
     (mission.type === 'mapping2d' || mission.type === 'mapping3d') &&
-    mission.areaParams
+    mission.areaParams &&
+    !mission.areaParams.hoverAtWaypoints
   ) {
     const ap = mission.areaParams;
     const alt =
@@ -360,22 +553,62 @@ export function validateMissionSafety(
         ? computeAltitudeForGsd(ap.targetGsdCm, drone.camera)
         : Math.max(5, ap.altitudeM || mission.config.globalAltitudeM || 80);
     const fp = computeCameraFootprintSize(alt, drone.camera);
-    const frontStep =
+    requiredFrontStepM =
       fp.heightM * (1 - Math.min(95, Math.max(10, ap.frontOverlapPct)) / 100);
-    const triggerIntervalSec = frontStep / Math.max(0.5, maxSpeedUsed);
-    if (triggerIntervalSec < drone.camera.minShutterIntervalSec) {
+  } else if (
+    mission.type === 'mappingStrip' &&
+    mission.stripParams &&
+    !mission.stripParams.hoverAtWaypoints
+  ) {
+    const sp = mission.stripParams;
+    const alt = Math.max(5, sp.altitudeM || mission.config.globalAltitudeM || 80);
+    const fp = computeCameraFootprintSize(alt, drone.camera);
+    requiredFrontStepM =
+      fp.heightM * (1 - Math.min(95, Math.max(10, sp.frontOverlapPct)) / 100);
+  } else if (
+    mission.type === 'facade' &&
+    mission.facadeParams &&
+    !mission.facadeParams.hoverAtWaypoints
+  ) {
+    const fpParams = mission.facadeParams;
+    const dist = Math.max(3, fpParams.standoffDistanceM || 15);
+    const fp = computeCameraFootprintSize(dist, drone.camera);
+    const alongDim =
+      fpParams.scanPattern === 'vertical' ? fp.heightM : fp.widthM;
+    requiredFrontStepM =
+      alongDim * (1 - Math.min(95, Math.max(10, fpParams.frontOverlapPct)) / 100);
+  }
+
+  if (requiredFrontStepM !== null) {
+    const triggerIntervalSec = requiredFrontStepM / Math.max(0.5, maxSpeedUsed);
+    if (triggerIntervalSec < effectiveMinShutterSec) {
       pushIssue({
         domain: 'SHUTTER_MOTION_BLUR',
         severity: 'warning',
         code: 'SHUTTER_INTERVAL_EXCEEDED',
         title: 'Photo Trigger Cadence Exceeds Camera Minimum',
-        message: `Required photo interval (${triggerIntervalSec.toFixed(2)}s) is faster than ${drone.name} minimum shutter interval (${drone.camera.minShutterIntervalSec}s).`,
+        message: `Required photo interval (${triggerIntervalSec.toFixed(2)}s) is faster than ${drone.name} minimum shutter interval (${effectiveMinShutterSec}s).`,
         actualValue: Number(triggerIntervalSec.toFixed(2)),
-        limitValue: drone.camera.minShutterIntervalSec,
+        limitValue: effectiveMinShutterSec,
         unit: 's',
-        suggestion: `Reduce speed to <= ${(frontStep / drone.camera.minShutterIntervalSec).toFixed(1)} m/s or reduce front overlap.`,
+        suggestion: `Reduce speed to <= ${(requiredFrontStepM / effectiveMinShutterSec).toFixed(1)} m/s or reduce front overlap.`,
       });
     }
+  }
+
+  if (
+    drone.supportedMissionTypes &&
+    !drone.supportedMissionTypes.includes(mission.type)
+  ) {
+    pushIssue({
+      domain: 'GIMBAL_LIMIT',
+      severity: 'warning',
+      code: 'AIRCRAFT_TEMPLATE_LIMITED',
+      title: `Template Compatibility Notice (${drone.name})`,
+      message: `${drone.name} has limited native DJI FlightHub 2 template support for "${mission.type}".`,
+      suggestion:
+        'Verify controller firmware support or use universal Waypoint / compatible Enterprise & Dock series aircraft.',
+    });
   }
 
   // 4. GIMBAL_LIMIT (pitch, yaw, speed, and zoom bounds, C-10 & C-07)
@@ -612,189 +845,305 @@ export function validateMissionSafety(
       const missionLngSpan = missionMaxUnwrappedLng - missionMinUnwrappedLng;
       const allWpsValid = validWpCount === nWp;
 
+      const hasValidTakeoff =
+        isValidWgs84Coord(takeoff.lng, takeoff.lat) &&
+        Number.isFinite(takeoff.alt);
+
       for (const nfz of nfzs) {
         if (!nfz.polygon || nfz.polygon.length < 3) continue;
         const minAlt = nfz.minAltM ?? -Infinity;
         const maxAlt = nfz.maxAltM ?? Infinity;
-
-        // O(1) mission-level 3D altitude envelope cull when no DEM terrain relief can shift segment midpoints
-        if (!dem && (missionMaxAgl < minAlt || missionMinAgl > maxAlt)) {
-          continue;
-        }
-
         const prep = preparePolygon2D(nfz.polygon);
-        // O(1) latitude AABB cull
-        if (
-          prep.maxLat < missionMinLat - 1e-9 ||
-          prep.minLat > missionMaxLat + 1e-9
-        ) {
-          continue;
-        }
-
-        // O(1) circular S^1 longitude metric cull (exact across ±180° antimeridian for any span)
-        const nfzLngSpan = prep.maxLng - prep.minLng;
-        if (
-          Math.abs(wrapDeltaLngDeg(missionMidUnwrapped - prep.centerLng)) >
-          (missionLngSpan + nfzLngSpan) * 0.5 + 1e-7
-        ) {
-          continue;
-        }
-
         const sev = nfz.severity === 'warning' ? 'warning' : 'error';
-        const pMinLatPt = prep.minLat - 1e-12;
-        const pMaxLatPt = prep.maxLat + 1e-12;
-        const pMinLngPt = prep.minLng - 1e-12;
-        const pMaxLngPt = prep.maxLng + 1e-12;
-        const pMinLatSeg = prep.minLat - 1e-9;
-        const pMaxLatSeg = prep.maxLat + 1e-9;
-        const pMinLngSeg = prep.minLng - 1e-9;
-        const pMaxLngSeg = prep.maxLng + 1e-9;
+        let nfzReported = false;
 
-        const useFastUnwrappedShift =
-          allWpsValid && missionLngSpan + nfzLngSpan < 180;
-        const lngShift = useFastUnwrappedShift
-          ? Math.round((prep.centerLng - missionMidUnwrapped) / 360) * 360
-          : 0;
+        // Check main route envelope first
+        const skipMainByAlt = !dem && (missionMaxAgl < minAlt || missionMinAgl > maxAlt);
+        const skipMainByLat =
+          prep.maxLat < missionMinLat - 1e-9 ||
+          prep.minLat > missionMaxLat + 1e-9;
+        const nfzLngSpan = prep.maxLng - prep.minLng;
+        const skipMainByLng =
+          Math.abs(wrapDeltaLngDeg(missionMidUnwrapped - prep.centerLng)) >
+          (missionLngSpan + nfzLngSpan) * 0.5 + 1e-7;
 
-        for (let i = 0; i < nWp; i++) {
-          if (wpValid[i] === 0) continue;
-          const wp = waypoints[i];
-          const wpAgl = wpAglArr[i];
-          const ay = wpLat[i];
-          const altConflict = wpAgl >= minAlt && wpAgl <= maxAlt;
+        if (!skipMainByAlt && !skipMainByLat && !skipMainByLng) {
+          const pMinLatPt = prep.minLat - 1e-12;
+          const pMaxLatPt = prep.maxLat + 1e-12;
+          const pMinLngPt = prep.minLng - 1e-12;
+          const pMaxLngPt = prep.maxLng + 1e-12;
+          const pMinLatSeg = prep.minLat - 1e-9;
+          const pMaxLatSeg = prep.maxLat + 1e-9;
+          const pMinLngSeg = prep.minLng - 1e-9;
+          const pMaxLngSeg = prep.maxLng + 1e-9;
 
-          if (altConflict && ay >= pMinLatPt && ay <= pMaxLatPt) {
-            const ptHit = useFastUnwrappedShift
-              ? (() => {
-                  const ax = wpUnwrappedLng[i] + lngShift;
-                  return (
-                    ax >= pMinLngPt &&
-                    ax <= pMaxLngPt &&
-                    pointInPreparedPolygonAligned(ax, ay, prep)
-                  );
-                })()
-              : pointInPreparedPolygon(wp.lng, ay, prep);
+          const useFastUnwrappedShift =
+            allWpsValid && missionLngSpan + nfzLngSpan < 180;
+          const lngShift = useFastUnwrappedShift
+            ? Math.round((prep.centerLng - missionMidUnwrapped) / 360) * 360
+            : 0;
 
-            if (ptHit) {
-              pushIssue({
-                domain: 'NFZ_CONFLICT',
-                severity: sev,
-                code: 'WAYPOINT_IN_NFZ',
-                title: `No-Fly Zone Intrusion: ${nfz.name}`,
-                message: `Waypoint #${wp.index + 1} falls inside No-Fly Zone "${nfz.name}".`,
-                waypointIndex: wp.index,
-                position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
-                suggestion:
-                  'Relocate waypoint or adjust polygon boundary outside the restricted airspace.',
-              });
-              break;
-            }
-          }
+          for (let i = 0; i < nWp; i++) {
+            if (wpValid[i] === 0) continue;
+            const wp = waypoints[i];
+            const wpAgl = wpAglArr[i];
+            const ay = wpLat[i];
+            const altConflict = wpAgl >= minAlt && wpAgl <= maxAlt;
 
-          if (i < nWp - 1 && wpValid[i + 1] === 1) {
-            const by = wpLat[i + 1];
-            const segMinY = ay < by ? ay : by;
-            const segMaxY = ay > by ? ay : by;
-            if (segMaxY < pMinLatSeg || segMinY > pMaxLatSeg) {
-              continue;
-            }
+            if (altConflict && ay >= pMinLatPt && ay <= pMaxLatPt) {
+              const ptHit = useFastUnwrappedShift
+                ? (() => {
+                    const ax = wpUnwrappedLng[i] + lngShift;
+                    return (
+                      ax >= pMinLngPt &&
+                      ax <= pMaxLngPt &&
+                      pointInPreparedPolygonAligned(ax, ay, prep)
+                    );
+                  })()
+                : pointInPreparedPolygon(wp.lng, ay, prep);
 
-            const nextAgl = wpAglArr[i + 1];
-            if (!dem) {
-              const segMinAgl = wpAgl < nextAgl ? wpAgl : nextAgl;
-              const segMaxAgl = wpAgl > nextAgl ? wpAgl : nextAgl;
-              if (segMaxAgl < minAlt || segMinAgl > maxAlt) {
-                continue;
-              }
-            }
-
-            const next = waypoints[i + 1];
-            let intervals: Array<[number, number]>;
-            if (useFastUnwrappedShift) {
-              const ax = wpUnwrappedLng[i] + lngShift;
-              const bx = wpUnwrappedLng[i + 1] + lngShift;
-              const segMinX = ax < bx ? ax : bx;
-              const segMaxX = ax > bx ? ax : bx;
-              if (segMaxX < pMinLngSeg || segMinX > pMaxLngSeg) {
-                continue;
-              }
-              intervals = preparedPolygonSegmentIntervalsAligned(
-                ax,
-                ay,
-                bx,
-                by,
-                prep,
-              );
-            } else {
-              intervals = preparedPolygonSegmentIntervals(wp, next, prep);
-            }
-
-            if (intervals.length === 0) continue;
-
-            let hitInterval: [number, number] | null = null;
-            for (let k = 0; k < intervals.length; k++) {
-              const t0 = intervals[k][0];
-              const t1 = intervals[k][1];
-              const alt0 = wpAgl + (nextAgl - wpAgl) * t0;
-              const alt1 = wpAgl + (nextAgl - wpAgl) * t1;
-              let spanMinAlt = alt0 < alt1 ? alt0 : alt1;
-              let spanMaxAlt = alt0 > alt1 ? alt0 : alt1;
-              if (dem && t1 > t0) {
-                const tSample = (t0 + t1) * 0.5;
-                const midLng = wrapLng180(
-                  wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tSample,
-                );
-                const midLat = ay + (by - ay) * tSample;
-                const midGround = sampleElevationEgm96(dem, midLng, midLat);
-                if (midGround !== undefined) {
-                  const midAgl = resolveAltitude(
-                    wp.alt + (next.alt - wp.alt) * tSample,
-                    mission.config.heightMode,
-                    {
-                      lat: midLat,
-                      lng: midLng,
-                      takeoffEgm96AltM: takeoffEgm96,
-                      groundEgm96AltM: midGround,
-                    },
-                  ).aglAltM;
-                  if (midAgl < spanMinAlt) spanMinAlt = midAgl;
-                  if (midAgl > spanMaxAlt) spanMaxAlt = midAgl;
-                }
-              }
-              if (spanMaxAlt >= minAlt && spanMinAlt <= maxAlt) {
-                hitInterval = intervals[k];
+              if (ptHit) {
+                pushIssue({
+                  domain: 'NFZ_CONFLICT',
+                  severity: sev,
+                  code: 'WAYPOINT_IN_NFZ',
+                  title: `No-Fly Zone Intrusion: ${nfz.name}`,
+                  message: `Waypoint #${wp.index + 1} falls inside No-Fly Zone "${nfz.name}".`,
+                  waypointIndex: wp.index,
+                  position: { lng: wp.lng, lat: wp.lat, alt: wp.alt },
+                  suggestion:
+                    'Relocate waypoint or adjust polygon boundary outside the restricted airspace.',
+                });
+                nfzReported = true;
                 break;
               }
             }
 
-            if (hitInterval) {
-              const tMid = (hitInterval[0] + hitInterval[1]) * 0.5;
-              pushIssue({
-                domain: 'NFZ_CONFLICT',
-                severity: sev,
-                code: 'SEGMENT_CROSSES_NFZ',
-                title: `Flight Leg Crosses NFZ: ${nfz.name}`,
-                message: `Flight leg from WP #${wp.index + 1} to WP #${next.index + 1} intersects No-Fly Zone "${nfz.name}".`,
-                waypointIndex: wp.index,
-                position: {
-                  lng: wrapLng180(
-                    wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tMid,
-                  ),
-                  lat: ay + (by - ay) * tMid,
-                  alt: wp.alt + (next.alt - wp.alt) * tMid,
-                },
-                suggestion:
-                  'Insert detour waypoints or adjust altitude above/below the restricted zone.',
-              });
+            if (i < nWp - 1 && wpValid[i + 1] === 1) {
+              const by = wpLat[i + 1];
+              const segMinY = ay < by ? ay : by;
+              const segMaxY = ay > by ? ay : by;
+              if (segMaxY < pMinLatSeg || segMinY > pMaxLatSeg) {
+                continue;
+              }
+
+              const nextAgl = wpAglArr[i + 1];
+              if (!dem) {
+                const segMinAgl = wpAgl < nextAgl ? wpAgl : nextAgl;
+                const segMaxAgl = wpAgl > nextAgl ? wpAgl : nextAgl;
+                if (segMaxAgl < minAlt || segMinAgl > maxAlt) {
+                  continue;
+                }
+              }
+
+              const next = waypoints[i + 1];
+              let intervals: Array<[number, number]>;
+              if (useFastUnwrappedShift) {
+                const ax = wpUnwrappedLng[i] + lngShift;
+                const bx = wpUnwrappedLng[i + 1] + lngShift;
+                const segMinX = ax < bx ? ax : bx;
+                const segMaxX = ax > bx ? ax : bx;
+                if (segMaxX < pMinLngSeg || segMinX > pMaxLngSeg) {
+                  continue;
+                }
+                intervals = preparedPolygonSegmentIntervalsAligned(
+                  ax,
+                  ay,
+                  bx,
+                  by,
+                  prep,
+                );
+              } else {
+                intervals = preparedPolygonSegmentIntervals(wp, next, prep);
+              }
+
+              if (intervals.length === 0) continue;
+
+              let hitInterval: [number, number] | null = null;
+              for (let k = 0; k < intervals.length; k++) {
+                const t0 = intervals[k][0];
+                const t1 = intervals[k][1];
+                const alt0 = wpAgl + (nextAgl - wpAgl) * t0;
+                const alt1 = wpAgl + (nextAgl - wpAgl) * t1;
+                let spanMinAlt = alt0 < alt1 ? alt0 : alt1;
+                let spanMaxAlt = alt0 > alt1 ? alt0 : alt1;
+                if (dem && t1 > t0) {
+                  const tSample = (t0 + t1) * 0.5;
+                  const midLng = wrapLng180(
+                    wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tSample,
+                  );
+                  const midLat = ay + (by - ay) * tSample;
+                  const midGround = sampleElevationEgm96(dem, midLng, midLat);
+                  if (midGround !== undefined) {
+                    const midAgl = resolveAltitude(
+                      wp.alt + (next.alt - wp.alt) * tSample,
+                      mission.config.heightMode,
+                      {
+                        lat: midLat,
+                        lng: midLng,
+                        takeoffEgm96AltM: takeoffEgm96,
+                        groundEgm96AltM: midGround,
+                      },
+                    ).aglAltM;
+                    if (midAgl < spanMinAlt) spanMinAlt = midAgl;
+                    if (midAgl > spanMaxAlt) spanMaxAlt = midAgl;
+                  }
+                }
+                if (spanMaxAlt >= minAlt && spanMinAlt <= maxAlt) {
+                  hitInterval = intervals[k];
+                  break;
+                }
+              }
+
+              if (hitInterval) {
+                const tMid = (hitInterval[0] + hitInterval[1]) * 0.5;
+                pushIssue({
+                  domain: 'NFZ_CONFLICT',
+                  severity: sev,
+                  code: 'SEGMENT_CROSSES_NFZ',
+                  title: `Flight Leg Crosses NFZ: ${nfz.name}`,
+                  message: `Flight leg from WP #${wp.index + 1} to WP #${next.index + 1} intersects No-Fly Zone "${nfz.name}".`,
+                  waypointIndex: wp.index,
+                  position: {
+                    lng: wrapLng180(
+                      wp.lng + wrapDeltaLngDeg(next.lng - wp.lng) * tMid,
+                    ),
+                    lat: ay + (by - ay) * tMid,
+                    alt: wp.alt + (next.alt - wp.alt) * tMid,
+                  },
+                  suggestion:
+                    'Insert detour waypoints or adjust altitude above/below the restricted zone.',
+                });
+                nfzReported = true;
+                break;
+              }
+            }
+          }
+        }
+
+        // Also check Takeoff -> WP #1 approach leg and WP #N -> Takeoff RTH leg!
+        if (!nfzReported && hasValidTakeoff) {
+          const firstValidIdx = wpValid.findIndex((v) => v === 1);
+          let lastValidIdx = -1;
+          for (let k = nWp - 1; k >= 0; k--) {
+            if (wpValid[k] === 1) {
+              lastValidIdx = k;
               break;
             }
+          }
+          const transitLegs: Array<{
+            from: GeoPoint2D;
+            to: GeoPoint2D;
+            a0: number;
+            a1: number;
+            wpIdx: number;
+            label: string;
+          }> = [];
+          if (firstValidIdx >= 0) {
+            const firstWp = waypoints[firstValidIdx];
+            const distApp = haversineDistanceM(takeoff, firstWp);
+            if (distApp > 2 && distApp < 50000) {
+              const startAgl =
+                mission.config.flyToWaylineMode === 'pointToPoint'
+                  ? 0
+                  : Math.max(mission.config.takeoffSecurityHeightM || 20, wpAglArr[firstValidIdx]);
+              transitLegs.push({
+                from: takeoff,
+                to: firstWp,
+                a0: startAgl,
+                a1: wpAglArr[firstValidIdx],
+                wpIdx: firstValidIdx,
+                label: 'Takeoff approach leg to WP #1',
+              });
+            }
+          }
+          if (lastValidIdx >= 0 && mission.config.finishAction === 'goHome') {
+            const lastWp = waypoints[lastValidIdx];
+            const distRth = haversineDistanceM(lastWp, takeoff);
+            if (distRth > 2 && distRth < 50000) {
+              const rthAgl = Math.max(
+                wpAglArr[lastValidIdx],
+                mission.config.autoRthAltitudeM ?? 100,
+              );
+              transitLegs.push({
+                from: lastWp,
+                to: takeoff,
+                a0: rthAgl,
+                a1: rthAgl,
+                wpIdx: lastValidIdx,
+                label: `Return-to-Home (RTH) leg from WP #${lastValidIdx + 1}`,
+              });
+            }
+          }
+
+          for (const leg of transitLegs) {
+            const intervals = preparedPolygonSegmentIntervals(leg.from, leg.to, prep);
+            for (const [t0, t1] of intervals) {
+              const z0 = leg.a0 + (leg.a1 - leg.a0) * t0;
+              const z1 = leg.a0 + (leg.a1 - leg.a0) * t1;
+              if (Math.max(z0, z1) >= minAlt && Math.min(z0, z1) <= maxAlt) {
+                const tMid = (t0 + t1) * 0.5;
+                pushIssue({
+                  domain: 'NFZ_CONFLICT',
+                  severity: sev,
+                  code: 'TRANSIT_CROSSES_NFZ',
+                  title: `Approach/RTH Crosses NFZ: ${nfz.name}`,
+                  message: `${leg.label} intersects No-Fly Zone "${nfz.name}".`,
+                  waypointIndex: leg.wpIdx,
+                  position: {
+                    lng: wrapLng180(
+                      leg.from.lng + wrapDeltaLngDeg(leg.to.lng - leg.from.lng) * tMid,
+                    ),
+                    lat: leg.from.lat + (leg.to.lat - leg.from.lat) * tMid,
+                    alt: leg.a0 + (leg.a1 - leg.a0) * tMid,
+                  },
+                  suggestion:
+                    'Relocate the takeoff/home point or insert an entry/exit waypoint around the restricted airspace.',
+                });
+                nfzReported = true;
+                break;
+              }
+            }
+            if (nfzReported) break;
           }
         }
       }
     }
   }
 
-  // 6. BATTERY_ENDURANCE
+  // 6. BATTERY_ENDURANCE & 1,000-WP Single-Folder Sortie Advisory
+  if (mission.type === 'mapping3d') {
+    const passCounts = new Map<number, number>();
+    for (const wp of waypoints) {
+      const p = wp.passIndex ?? 0;
+      passCounts.set(p, (passCounts.get(p) ?? 0) + 1);
+    }
+    const maxPassCount = Math.max(0, ...passCounts.values());
+    if (maxPassCount > 1000) {
+      pushIssue({
+        domain: 'BATTERY_ENDURANCE',
+        severity: 'warning',
+        code: 'WAYLINE_MULTI_FOLDER_CHUNKED',
+        title: 'Pass Exceeds 1,000-Waypoint Single-Folder Limit',
+        message: `Oblique pass contains ${maxPassCount} waypoints (> 1,000 DJI flight-controller limit per Folder) and will be auto-chunked into multiple sortie Folders.`,
+        actualValue: maxPassCount,
+        limitValue: 1000,
+        unit: 'waypoints',
+      });
+    }
+  } else if (waypoints.length > 1000) {
+    pushIssue({
+      domain: 'BATTERY_ENDURANCE',
+      severity: 'warning',
+      code: 'WAYLINE_MULTI_FOLDER_CHUNKED',
+      title: 'Route Exceeds 1,000-Waypoint Single-Folder Limit',
+      message: `Route contains ${waypoints.length} waypoints (> 1,000 DJI flight-controller limit per Folder) and will be auto-chunked into consecutive 950-waypoint sortie Folders on KMZ export.`,
+      actualValue: waypoints.length,
+      limitValue: 1000,
+      unit: 'waypoints',
+    });
+  }
+
   const safeThresholdPct = 100 - batteryReservePct;
   if (stats.estimatedBatteryPct > 100) {
     pushIssue({

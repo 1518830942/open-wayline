@@ -1,13 +1,41 @@
-import type { Mission, NoFlyZone } from '@open-wayline/core';
-import { cloneMissionFast, cloneNfzListFast } from '../utils/missionClone';
+import type { ElevationGrid, Mission, NoFlyZone } from '@open-wayline/core';
+import type { BasemapConfig } from '@open-wayline/sdk/protocol';
 
 const DB_NAME = 'openwayline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_MISSIONS = 'missions';
 const STORE_NFZ = 'no_fly_zones';
+const STORE_STATE = 'studio_state';
 
 const LS_MISSIONS_KEY = 'openwayline:missions:fallback';
 const LS_NFZ_KEY = 'openwayline:nfz:fallback';
+const LS_PREFS_KEY = 'openwayline:studio:prefs';
+const IDB_ACTIVE_DEM_KEY = 'active_dem';
+
+export interface Persisted3DTilesEntry {
+  url: string;
+  name: string;
+  visible: boolean;
+}
+
+export interface PersistedStudioPrefs {
+  activeMissionId?: string;
+  basemapConfig?: BasemapConfig;
+  djiStrictMode?: boolean;
+  showDemoCampus?: boolean;
+  tilesets?: Persisted3DTilesEntry[];
+}
+
+interface StoredDemRecord {
+  id: string;
+  width: number;
+  height: number;
+  bbox: [number, number, number, number];
+  data: Float32Array | number[];
+  noDataValue?: number;
+  verticalDatum?: 'EGM96' | 'WGS84';
+  sourceName?: string;
+}
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -25,7 +53,7 @@ function openDb(): Promise<IDBDatabase | null> {
       resolve(db);
     };
 
-    const timer = window.setTimeout(() => {
+    const timer = globalThis.setTimeout(() => {
       dbPromise = null;
       finish(null);
     }, 1500);
@@ -40,29 +68,36 @@ function openDb(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE_NFZ)) {
           db.createObjectStore(STORE_NFZ, { keyPath: 'id' });
         }
+        if (!db.objectStoreNames.contains(STORE_STATE)) {
+          db.createObjectStore(STORE_STATE, { keyPath: 'id' });
+        }
       };
       request.onsuccess = () => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         finish(request.result);
       };
       request.onerror = () => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         dbPromise = null;
         finish(null);
       };
       request.onblocked = () => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         dbPromise = null;
         finish(null);
       };
     } catch {
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
       dbPromise = null;
       finish(null);
     }
   });
 
   return dbPromise;
+}
+
+function clonePlain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 export async function loadAllMissionsFromDb(): Promise<Mission[]> {
@@ -92,7 +127,7 @@ export async function loadAllMissionsFromDb(): Promise<Mission[]> {
 }
 
 export async function saveMissionToDb(mission: Mission): Promise<void> {
-  const plain = cloneMissionFast(mission);
+  const plain = clonePlain(mission);
   const db = await openDb();
   if (!db) {
     try {
@@ -184,7 +219,7 @@ export async function loadNfzsFromDb(): Promise<NoFlyZone[]> {
 }
 
 export async function saveNfzsToDb(nfzs: NoFlyZone[]): Promise<void> {
-  const plain = cloneNfzListFast(nfzs);
+  const plain = clonePlain(nfzs);
   const db = await openDb();
   if (!db) {
     try {
@@ -208,4 +243,102 @@ export async function saveNfzsToDb(nfzs: NoFlyZone[]): Promise<void> {
       resolve();
     }
   });
+}
+
+export async function saveDemToDb(grid: ElevationGrid | null): Promise<void> {
+  const db = await openDb();
+  if (!db || !db.objectStoreNames.contains(STORE_STATE)) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_STATE, 'readwrite');
+      const store = tx.objectStore(STORE_STATE);
+      if (!grid) {
+        store.delete(IDB_ACTIVE_DEM_KEY);
+      } else {
+        const rec: StoredDemRecord = {
+          id: IDB_ACTIVE_DEM_KEY,
+          width: grid.width,
+          height: grid.height,
+          bbox: [...grid.bbox],
+          data: new Float32Array(grid.data),
+          noDataValue: grid.noDataValue,
+          verticalDatum: grid.verticalDatum,
+          sourceName: grid.sourceName,
+        };
+        store.put(rec);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function loadDemFromDb(): Promise<ElevationGrid | null> {
+  const db = await openDb();
+  if (!db || !db.objectStoreNames.contains(STORE_STATE)) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_STATE, 'readonly');
+      const req = tx.objectStore(STORE_STATE).get(IDB_ACTIVE_DEM_KEY);
+      req.onsuccess = () => {
+        const rec = req.result as StoredDemRecord | undefined;
+        if (
+          !rec ||
+          !Number.isInteger(rec.width) ||
+          !Number.isInteger(rec.height) ||
+          rec.width <= 0 ||
+          rec.height <= 0 ||
+          !Array.isArray(rec.bbox) ||
+          rec.bbox.length < 4 ||
+          !rec.data
+        ) {
+          resolve(null);
+          return;
+        }
+        const floatData =
+          rec.data instanceof Float32Array ? rec.data : new Float32Array(rec.data);
+        if (floatData.length !== rec.width * rec.height) {
+          resolve(null);
+          return;
+        }
+        resolve({
+          width: rec.width,
+          height: rec.height,
+          bbox: [rec.bbox[0], rec.bbox[1], rec.bbox[2], rec.bbox[3]],
+          data: floatData,
+          noDataValue: rec.noDataValue,
+          verticalDatum: rec.verticalDatum ?? 'EGM96',
+          sourceName: rec.sourceName,
+        });
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export function loadStudioPrefs(): PersistedStudioPrefs {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(LS_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as PersistedStudioPrefs) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveStudioPrefs(patch: Partial<PersistedStudioPrefs>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const prev = loadStudioPrefs();
+    const merged: PersistedStudioPrefs = { ...prev, ...patch };
+    localStorage.setItem(LS_PREFS_KEY, JSON.stringify(merged));
+  } catch {
+    // ignore storage quota errors
+  }
 }

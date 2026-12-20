@@ -1,6 +1,7 @@
 import { computeCameraFootprintSize } from '../fov.js';
 import {
   bearingDeg,
+  degToRad,
   enuToWgs84,
   normalizeHeadingDeg,
   polygonCentroid,
@@ -12,6 +13,7 @@ import type {
   GeoPoint3D,
   Mission,
   PatrolParams,
+  SegmentActionTrigger,
   WaylineSegment,
   Waypoint,
   WaypointAction,
@@ -32,7 +34,7 @@ export function planPatrolMission(
   const params: PatrolParams | undefined = mission.patrolParams;
   if (!params) {
     warnings.push('AI patrol (targetDetection) mission requires patrolParams.');
-    return { waypoints: [], segments: [], warnings };
+    return { waypoints: [], segments: [], actionTriggers: [], warnings };
   }
 
   const altitudeM = Math.max(
@@ -55,30 +57,47 @@ export function planPatrolMission(
   );
 
   let patrolPoints: GeoPoint2D[] = [];
+  const isAreaMode = params.mode === 'area';
+  const lockNorthForObliqueArea = isAreaMode && Math.abs(gimbalPitchDeg) < 85;
 
-  if (params.mode === 'area') {
+  if (isAreaMode) {
     const validPoly = filterValidGeoPoints(params.polygon, 'patrol polygon', warnings);
     if (validPoly.length < 3) {
       warnings.push('Area patrol mode requires a valid polygon with at least 3 vertices.');
-      return { waypoints: [], segments: [], warnings };
+      return { waypoints: [], segments: [], actionTriggers: [], warnings };
     }
     const center = polygonCentroid(validPoly);
     const origin: GeoPoint3D = { lng: center.lng, lat: center.lat, alt: 0 };
-    const enuPoly = validPoly.map((p) => wgs84ToEnu({ ...p, alt: 0 }, origin));
-    const footprint = computeCameraFootprintSize(altitudeM, drone.camera);
+    const absPitchRad = degToRad(Math.max(15, Math.abs(gimbalPitchDeg)));
+    const slantDistM = altitudeM / Math.max(0.25, Math.sin(absPitchRad));
+    const pullbackM = lockNorthForObliqueArea
+      ? altitudeM / Math.max(0.25, Math.tan(absPitchRad))
+      : 0;
+
+    // Pull polygon South by H*cot(|pitch|) when heading is locked North so -45° AI camera
+    // continuously observes the entire patrol area across all serpentine legs!
+    const enuPoly = validPoly.map((p) => {
+      const e = wgs84ToEnu({ ...p, alt: 0 }, origin);
+      return {
+        east: e.east,
+        north: e.north - pullbackM,
+      };
+    });
+    const footprint = computeCameraFootprintSize(slantDistM, drone.camera);
     const spacing = Math.max(
       5,
       params.sweepSpacingM && Number.isFinite(params.sweepSpacingM)
         ? params.sweepSpacingM
-        : footprint.widthM * 0.75,
+        : footprint.widthM * 0.8,
     );
+    // Use continuous 2-endpoint serpentine sweep lines so AI patrol cruises smoothly
     const { legs, truncated } = generatePolygonSweepEnu(
       enuPoly,
       0,
       spacing,
       spacing,
       MAX_PLANNED_WAYPOINTS,
-      false,
+      true,
     );
     if (truncated) {
       warnings.push(
@@ -96,7 +115,7 @@ export function planPatrolMission(
     const validRoute = filterValidGeoPoints(params.route, 'patrol route', warnings);
     if (validRoute.length < 2) {
       warnings.push('Route patrol mode requires at least 2 valid route vertices.');
-      return { waypoints: [], segments: [], warnings };
+      return { waypoints: [], segments: [], actionTriggers: [], warnings };
     }
     if (validRoute.length > MAX_PLANNED_WAYPOINTS) {
       warnings.push(
@@ -108,14 +127,18 @@ export function planPatrolMission(
     }
   }
 
+  const lensFormat = drone.camera.defaultImageFormat ?? 'visable';
+
   const waypoints: Waypoint[] = patrolPoints.map((pt, idx) => {
     const next = patrolPoints[idx + 1];
     const prev = patrolPoints[idx - 1];
-    const headingDeg = next
-      ? bearingDeg(pt, next)
-      : prev
-        ? bearingDeg(prev, pt)
-        : 0;
+    const headingDeg = lockNorthForObliqueArea
+      ? 0
+      : next
+        ? bearingDeg(pt, next)
+        : prev
+          ? bearingDeg(prev, pt)
+          : 0;
 
     const actions: WaypointAction[] = [];
 
@@ -129,12 +152,14 @@ export function planPatrolMission(
         actions.push({
           id: `act_patrol_rec_start`,
           type: 'startRecord',
+          payloadLensIndex: lensFormat,
           fileSuffix: `patrol_${params.targetTypes.join('_') || 'ai'}`,
         });
       }
     }
 
-    if (params.scanHoverSec > 0) {
+    // Only pause and hover on discrete route checkpoints; area sweeps cruise continuously
+    if (!isAreaMode && params.scanHoverSec > 0) {
       actions.push({
         id: `act_patrol_hover_${idx}`,
         type: 'hover',
@@ -142,10 +167,11 @@ export function planPatrolMission(
       });
     }
 
-    if (params.captureOnDetect) {
+    if (params.captureOnDetect && (!isAreaMode || idx === 0 || idx === patrolPoints.length - 1)) {
       actions.push({
         id: `act_patrol_photo_${idx}`,
         type: 'takePhoto',
+        payloadLensIndex: lensFormat,
         fileSuffix: `detect_${String(idx + 1).padStart(3, '0')}`,
       });
     }
@@ -154,6 +180,7 @@ export function planPatrolMission(
       actions.push({
         id: `act_patrol_rec_stop`,
         type: 'stopRecord',
+        payloadLensIndex: lensFormat,
       });
     }
 
@@ -166,10 +193,10 @@ export function planPatrolMission(
       speedMs,
       useGlobalSpeed: false,
       headingDeg: Number(normalizeHeadingDeg(headingDeg).toFixed(2)),
-      headingMode: 'followWayline',
+      headingMode: lockNorthForObliqueArea ? 'fixed' : 'followWayline',
       gimbalPitchDeg,
       turnMode:
-        params.scanHoverSec > 0
+        !isAreaMode && params.scanHoverSec > 0
           ? 'toPointAndStopWithDiscontinuityCurvature'
           : 'coordinateTurn',
       useStraightLine: true,
@@ -179,6 +206,28 @@ export function planPatrolMission(
     };
   });
 
+  // Authentic DJI WPML 1.0.6 targetDetection continuous AI trigger across the entire patrol span
+  const actionTriggers: SegmentActionTrigger[] =
+    waypoints.length >= 2
+      ? [
+          {
+            startIndex: 0,
+            endIndex: waypoints.length - 1,
+            triggerType: 'betweenAdjacentPointsIncludeFirstPoint',
+            triggerParam: 1,
+            action: {
+              id: 'trig_patrol_target_detection',
+              type: 'targetDetection',
+              targetTypes:
+                params.targetTypes && params.targetTypes.length > 0
+                  ? [...params.targetTypes]
+                  : ['person', 'vehicle'],
+            },
+            passIndex: 0,
+          },
+        ]
+      : [];
+
   const segments: WaylineSegment[] =
     waypoints.length > 0
       ? [
@@ -187,9 +236,10 @@ export function planPatrolMission(
             endIndex: waypoints.length - 1,
             label: `AI Patrol (${params.targetTypes.join(', ') || 'general'})`,
             passIndex: 0,
+            actionTriggers: actionTriggers.length > 0 ? actionTriggers : undefined,
           },
         ]
       : [];
 
-  return { waypoints, segments, warnings };
+  return { waypoints, segments, actionTriggers, warnings };
 }

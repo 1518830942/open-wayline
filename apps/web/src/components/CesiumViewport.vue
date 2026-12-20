@@ -10,9 +10,15 @@ import {
   finishDrawing,
   fpvActive,
   getSceneController,
+  handleGuideVertexDelete,
+  handleGuideVertexDrag,
+  handleGuideVertexInsert,
   handleMapClick,
+  handleSurfaceSamplePoint,
+  handleTileLoadError,
   handleWaypointEnuDrag,
   importKmzFile,
+  importSurveyBoundaryFile,
   interactionTool,
   loadGeoTiffFile,
   mission,
@@ -36,6 +42,7 @@ import {
   toggleFpv,
   toggleGizmo,
   toggleSimulationPlayback,
+  undoMission,
 } from '../store/studioStore';
 import AppIcon from './AppIcon.vue';
 
@@ -95,8 +102,34 @@ async function onDropFile(ev: DragEvent): Promise<void> {
     await importKmzFile(file);
   } else if (lower.endsWith('.tif') || lower.endsWith('.tiff')) {
     await loadGeoTiffFile(file);
+  } else if (lower.endsWith('.kml') || lower.endsWith('.geojson') || lower.endsWith('.json')) {
+    await importSurveyBoundaryFile(file);
   }
 }
+
+const activeBannerHint = computed<string>(() => {
+  switch (interactionTool.value) {
+    case 'addWaypoint':
+      return messages.value.viewport.waypointHint;
+    case 'pickCenter':
+      return messages.value.viewport.centerHint;
+    case 'pickTakeoff':
+      return messages.value.viewport.takeoffHint;
+    case 'pickPoi':
+      return messages.value.viewport.poiHint;
+    case 'sampleSurfacePoint':
+      return messages.value.viewport.surfaceSampleHint;
+    default:
+      return `${messages.value.viewport.drawHint} (${draftVertices.value.length})`;
+  }
+});
+
+const isDrawingVerticesTool = computed<boolean>(
+  () =>
+    interactionTool.value === 'drawPolygon' ||
+    interactionTool.value === 'drawPolyline' ||
+    interactionTool.value === 'drawNfz',
+);
 
 let ctrl: WaylineSceneController | null = null;
 
@@ -114,6 +147,15 @@ onMounted(() => {
         cursorReadout.value = pos;
       },
       onWaypointDrag: (idx, pos, axis, isFinal) => handleWaypointEnuDrag(idx, pos, axis, isFinal),
+      onVertexDrag: (target, idx, pos, isFinal, id) =>
+        handleGuideVertexDrag(target, idx, pos, isFinal, id),
+      onVertexInsert: (target, afterIdx, pos, id) =>
+        handleGuideVertexInsert(target, afterIdx, pos, id),
+      onVertexDelete: (target, idx, id) => {
+        handleGuideVertexDelete(target, idx, id);
+      },
+      onSurfaceSample: (pt, normal) => handleSurfaceSamplePoint(pt, normal),
+      onTileLoadError: () => handleTileLoadError(),
       onViewModeChange: (next) => {
         sceneViewMode.value = next;
       },
@@ -320,21 +362,19 @@ onUnmounted(() => {
         </button>
       </template>
       <template v-else>
-        <span>
-          {{
-            interactionTool === 'addWaypoint'
-              ? messages.viewport.waypointHint
-              : interactionTool === 'pickCenter'
-                ? messages.viewport.centerHint
-                : `${messages.viewport.drawHint} (${draftVertices.length})`
-          }}
-        </span>
+        <span class="banner-hint-text">{{ activeBannerHint }}</span>
         <button
-          v-if="
-            interactionTool === 'drawPolygon' ||
-            interactionTool === 'drawPolyline' ||
-            interactionTool === 'drawNfz'
-          "
+          v-if="isDrawingVerticesTool"
+          type="button"
+          class="btn btn-sm"
+          :disabled="draftVertices.length === 0"
+          data-testid="btn-undo-draw-point"
+          @click="undoMission"
+        >
+          {{ messages.viewport.undoPoint }}
+        </button>
+        <button
+          v-if="isDrawingVerticesTool"
           type="button"
           class="btn btn-sm btn-primary"
           data-testid="btn-finish-draw"
@@ -638,6 +678,22 @@ onUnmounted(() => {
   .hud-tool-rail {
     top: 56px;
     right: 8px;
+  }
+  .hud-banner {
+    top: 56px;
+    left: 8px;
+    right: 52px;
+    transform: none;
+    max-width: none;
+    border-radius: var(--radius-md);
+    padding: 6px 9px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .banner-hint-text {
+    flex: 1 1 100%;
+    font-size: 11.5px;
+    line-height: 1.35;
   }
   .hud-btn-label {
     display: none;

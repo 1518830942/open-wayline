@@ -33,19 +33,11 @@ export function planWaypointMission(
     source = source.slice(0, MAX_PLANNED_WAYPOINTS);
   }
 
-  const globalHeadingMode = mission.config.globalHeadingMode;
-  const globalTurnMode = mission.config.globalTurnMode;
-  const fallbackGlobalSpeed =
-    mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs;
-  const n = source.length;
-  const waypoints = new Array<Waypoint>(n);
-
-  for (let idx = 0; idx < n; idx++) {
-    const wp = source[idx];
+  const waypoints: Waypoint[] = source.map((wp, idx) => {
+    const next = source[idx + 1];
+    const prev = source[idx - 1];
     let headingDeg = wp.headingDeg;
     if (headingDeg === undefined) {
-      const next = source[idx + 1];
-      const prev = source[idx - 1];
       if (
         next &&
         isValidWgs84Coord(wp.lng, wp.lat) &&
@@ -65,34 +57,26 @@ export function planWaypointMission(
     const speedMs =
       wp.useGlobalSpeed === false && wp.speedMs !== undefined
         ? wp.speedMs
-        : (wp.speedMs ?? fallbackGlobalSpeed);
+        : (wp.speedMs ?? mission.config.globalSpeedMs ?? drone.flight.defaultSpeedMs);
 
-    const srcActs = wp.actions;
-    const actLen = srcActs ? srcActs.length : 0;
-    const clonedActs = new Array<Waypoint['actions'][number]>(actLen);
-    for (let aIdx = 0; aIdx < actLen; aIdx++) {
-      const a = srcActs![aIdx];
-      clonedActs[aIdx] = {
-        ...a,
-        id: a.id || `act_${idx}_${aIdx}`,
-      };
-    }
-
-    waypoints[idx] = {
+    return {
       ...wp,
       id: wp.id || `wp_${idx}`,
       index: idx,
       speedMs,
       useGlobalSpeed: wp.useGlobalSpeed ?? wp.speedMs === undefined,
       headingDeg: Number.isFinite(headingDeg)
-        ? Math.round(normalizeHeadingDeg(headingDeg) * 100) / 100
+        ? Number(normalizeHeadingDeg(headingDeg).toFixed(2))
         : 0,
-      headingMode: wp.headingMode ?? globalHeadingMode,
-      turnMode: wp.turnMode ?? globalTurnMode,
+      headingMode: wp.headingMode ?? mission.config.globalHeadingMode,
+      turnMode: wp.turnMode ?? mission.config.globalTurnMode,
       gimbalPitchDeg: wp.gimbalPitchDeg ?? -45,
-      actions: clonedActs,
+      actions: (wp.actions ?? []).map((a, aIdx) => ({
+        ...a,
+        id: a.id || `act_${idx}_${aIdx}`,
+      })),
     };
-  }
+  });
 
   const validTriggers = (mission.actionTriggers ?? []).filter(
     (t) =>

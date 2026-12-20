@@ -14,6 +14,7 @@
 
 import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -134,6 +135,7 @@ await runStage('2/7 Topological Build, Typecheck & Build Artifacts', async () =>
     'packages/core/dist/index.js',
     'packages/worker/dist/index.js',
     'packages/sdk/dist/open-wayline-sdk.es.js',
+    'packages/sdk/dist/open-wayline-sdk.cjs',
     'packages/sdk/dist/open-wayline-sdk.umd.js',
     'apps/server/dist/cli.js',
     'apps/web/dist/index.html',
@@ -708,7 +710,20 @@ await runStage('6/7 Consumer npm pack Tarball & Exports/.d.ts Resolution', async
     }
   }
 
-  return `${publishablePackages.length} publishable packages packed cleanly (${checkedTargets} entrypoints, bins, OpenAPI & .d.ts declarations verified)`;
+  // Live CommonJS require() resolution check for @open-wayline/sdk
+  const cjsRequire = createRequire(import.meta.url);
+  const sdkCjs = cjsRequire('@open-wayline/sdk');
+  const sdkProtoCjs = cjsRequire('@open-wayline/sdk/protocol');
+  const sdkChildCjs = cjsRequire('@open-wayline/sdk/child-bridge');
+  if (
+    typeof sdkCjs.OpenWaylineEditor !== 'function' ||
+    typeof sdkProtoCjs.normalizeOrigin !== 'function' ||
+    typeof sdkChildCjs.attachChildBridge !== 'function'
+  ) {
+    throw new Error('@open-wayline/sdk CommonJS require() exports check failed!');
+  }
+
+  return `${publishablePackages.length} publishable packages packed cleanly (${checkedTargets} entrypoints, CJS/ESM exports, bins, OpenAPI & .d.ts declarations verified)`;
 });
 
 // ---------------------------------------------------------------------------

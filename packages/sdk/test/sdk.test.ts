@@ -4,7 +4,6 @@ import {
   BRIDGE_PROTOCOL_VERSION,
   OpenWaylineBridgeError,
   OpenWaylineEditor,
-  asReceivedUint8Array,
   attachChildBridge,
   createEventMessage,
   createSuccessResponse,
@@ -180,19 +179,6 @@ describe('SDK protocol helpers & strict origin validation', () => {
     const ab = toTransferableArrayBuffer(original);
     expect(ab.byteLength).toBe(6);
     expect(new Uint8Array(ab)[0]).toBe(0x50);
-
-    // O(1) Set allowlist & zero-copy received view
-    const originSet = new Set(['https://host.example.com', 'http://localhost:8080']);
-    expect(isOriginAllowed('https://host.example.com', originSet)).toBe(true);
-    expect(isOriginAllowed('https://evil.example.com', originSet)).toBe(false);
-    expect(isOriginAllowed('*', originSet)).toBe(false);
-
-    const zeroCopy = asReceivedUint8Array(original);
-    expect(zeroCopy).toBe(original);
-    const subView = original.subarray(1, 4);
-    const wrappedSub = asReceivedUint8Array(subView);
-    expect(wrappedSub.buffer).toBe(original.buffer);
-    expect(Array.from(wrappedSub)).toEqual([0x4b, 0x03, 0x04]);
   });
 });
 

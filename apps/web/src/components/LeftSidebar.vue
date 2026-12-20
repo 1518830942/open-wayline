@@ -15,7 +15,9 @@ import {
   focusLoadedAsset,
   getSceneController,
   importNfzGeoJsonFile,
+  importSurveyBoundaryFile,
   interactionTool,
+  jumpToCoordinates,
   leftDrawerOpen,
   leftTab,
   load3DTilesUrl,
@@ -25,10 +27,12 @@ import {
   loadMissionIntoEditor,
   loadSampleCampusDem,
   loadedAssets,
+  locateBrowserGps,
   mission,
   nfzs,
   pullMissionsFromLocalServer,
   pushMissionToLocalServer,
+  pushToast,
   removeLoadedAsset,
   removeNfz,
   removeSavedMission,
@@ -45,6 +49,7 @@ import {
   toggleLoadedAssetVisibility,
   type LeftTab,
 } from '../store/studioStore';
+import { searchPlaceLocations, type PlaceSearchResult } from '../utils/geoImportAndSearch';
 import AppIcon, { type IconName } from './AppIcon.vue';
 
 const tilesUrlInput = ref('');
@@ -52,10 +57,15 @@ const tilesNameInput = ref('');
 const tilesLoading = ref(false);
 const customMapUrl = ref('');
 const customMapScheme = ref<'xyz' | 'tms'>('xyz');
+const locationQuery = ref('');
+const locationSearching = ref(false);
+const locationResults = ref<PlaceSearchResult[]>([]);
 
 const gltfInputRef = ref<HTMLInputElement | null>(null);
 const demInputRef = ref<HTMLInputElement | null>(null);
 const nfzInputRef = ref<HTMLInputElement | null>(null);
+const surveyInputRef = ref<HTMLInputElement | null>(null);
+const locationInputRef = ref<HTMLInputElement | null>(null);
 
 const TABS: Array<{ id: LeftTab; icon: IconName }> = [
   { id: 'missions', icon: 'route' },
@@ -104,6 +114,53 @@ async function handleNfzGeoJsonChange(ev: Event): Promise<void> {
     await importNfzGeoJsonFile(file);
   }
   input.value = '';
+}
+
+async function handleSurveyFileChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) {
+    await importSurveyBoundaryFile(file);
+  }
+  input.value = '';
+}
+
+function selectLocationResult(hit: PlaceSearchResult): void {
+  const label = locale.value === 'zh' ? hit.nameZh : hit.nameEn;
+  jumpToCoordinates({ lng: hit.lng, lat: hit.lat }, label);
+  locationResults.value = [];
+}
+
+async function handleLocationJump(): Promise<void> {
+  const domVal = locationInputRef.value?.value;
+  if (typeof domVal === 'string' && domVal !== locationQuery.value) {
+    locationQuery.value = domVal;
+  }
+  const q = locationQuery.value.trim();
+  if (!q) return;
+  locationSearching.value = true;
+  try {
+    const hits = await searchPlaceLocations(q);
+    if (hits.length === 0) {
+      locationResults.value = [];
+      pushToast('warning', messages.value.toast.locationNotFound);
+      return;
+    }
+    const first = hits[0]!;
+    jumpToCoordinates(
+      { lng: first.lng, lat: first.lat },
+      locale.value === 'zh' ? first.nameZh : first.nameEn,
+    );
+    locationResults.value = hits.length > 1 ? hits.slice(0, 5) : [];
+  } finally {
+    locationSearching.value = false;
+  }
+}
+
+function onInputEnterSubmit(ev: KeyboardEvent, action: () => void | Promise<void>): void {
+  if (ev.isComposing || ev.keyCode === 229) return;
+  ev.preventDefault();
+  void action();
 }
 
 function selectBasemapProvider(provider: BuiltInBasemapId): void {
@@ -165,6 +222,89 @@ function flyToCampus(): void {
     </div>
 
     <div class="sidebar-scroll">
+      <input
+        ref="surveyInputRef"
+        type="file"
+        accept=".kml,.geojson,.json"
+        class="sr-only"
+        data-testid="input-survey-file"
+        @change="handleSurveyFileChange"
+      />
+
+      <!-- SHARED LOCATION JUMP & SURVEY IMPORT CARD (Missions & Map Tabs) -->
+      <div v-if="leftTab === 'missions' || leftTab === 'map'" class="section-card">
+        <div class="section-title">
+          <span>{{ messages.left.locationTitle }}</span>
+        </div>
+        <div class="search-inline-row">
+          <input
+            ref="locationInputRef"
+            :value="locationQuery"
+            class="input"
+            type="text"
+            :placeholder="messages.left.locationPlaceholder"
+            data-testid="input-location-search"
+            @input="locationQuery = ($event.target as HTMLInputElement).value"
+            @keydown.enter="onInputEnterSubmit($event, handleLocationJump)"
+          />
+          <button
+            type="button"
+            class="btn btn-sm btn-primary search-go-btn"
+            :disabled="locationSearching"
+            data-testid="btn-location-go"
+            @click="handleLocationJump"
+          >
+            {{ messages.left.locationGo }}
+          </button>
+        </div>
+
+        <div v-if="locationResults.length > 0" class="location-hit-list" data-testid="location-results">
+          <button
+            v-for="(hit, idx) in locationResults"
+            :key="`${hit.lng}_${hit.lat}_${idx}`"
+            type="button"
+            class="location-hit-btn"
+            @click="selectLocationResult(hit)"
+          >
+            <span class="location-hit-name">{{ locale === 'zh' ? hit.nameZh : hit.nameEn }}</span>
+            <span class="location-hit-coord mono">{{ hit.lat.toFixed(3) }}°, {{ hit.lng.toFixed(3) }}°</span>
+          </button>
+        </div>
+
+        <div class="btn-row" style="margin-top: 6px">
+          <button
+            type="button"
+            class="btn btn-sm"
+            data-testid="btn-location-gps"
+            @click="locateBrowserGps"
+          >
+            <AppIcon name="target" :size="12" />
+            <span>{{ messages.left.locationGps }}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            data-testid="btn-new-mission-here"
+            @click="createNewMission(mission.type)"
+          >
+            <AppIcon name="plus" :size="12" />
+            <span>{{ messages.left.locationNewHere }}</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-sm full-btn"
+          style="margin-top: 6px"
+          :title="messages.left.importSurveyHint"
+          data-testid="btn-import-survey"
+          @click="surveyInputRef?.click()"
+        >
+          <AppIcon name="upload" :size="13" />
+          <span>{{ messages.left.importSurveyBtn }}</span>
+        </button>
+      </div>
+
       <!-- TAB 1: MISSIONS & PRESETS -->
       <template v-if="leftTab === 'missions'">
         <div class="section-card">
@@ -254,7 +394,12 @@ function flyToCampus(): void {
           </div>
           <div class="field-group">
             <label class="field-label">{{ messages.left.serverUrl }}</label>
-            <input v-model="serverUrl" class="input mono" type="url" />
+            <input
+              :value="serverUrl"
+              class="input mono"
+              type="url"
+              @input="serverUrl = ($event.target as HTMLInputElement).value"
+            />
           </div>
           <div class="btn-row">
             <button
@@ -364,19 +509,23 @@ function flyToCampus(): void {
           <div class="section-title">{{ messages.left.tiles3dTitle }}</div>
           <div class="field-group">
             <input
-              v-model="tilesUrlInput"
+              :value="tilesUrlInput"
               class="input mono"
               type="url"
               :placeholder="messages.left.tiles3dPlaceholder"
               data-testid="input-3dtiles-url"
+              @input="tilesUrlInput = ($event.target as HTMLInputElement).value"
+              @keydown.enter="onInputEnterSubmit($event, handleLoad3DTiles)"
             />
           </div>
           <div class="field-group">
             <input
-              v-model="tilesNameInput"
+              :value="tilesNameInput"
               class="input"
               type="text"
               :placeholder="messages.left.tiles3dLabelPlaceholder"
+              @input="tilesNameInput = ($event.target as HTMLInputElement).value"
+              @keydown.enter="onInputEnterSubmit($event, handleLoad3DTiles)"
             />
           </div>
           <button
@@ -602,16 +751,21 @@ function flyToCampus(): void {
               <span v-if="opt.offline" class="badge badge-pass">
                 {{ messages.left.basemapOfflineBadge }}
               </span>
+              <span v-else-if="opt.domesticDirect" class="badge badge-info">
+                {{ messages.left.basemapDomesticBadge }}
+              </span>
             </button>
           </div>
 
           <div v-if="basemapConfig.provider === 'custom'" class="custom-map-box">
             <div class="field-group">
               <input
-                v-model="customMapUrl"
+                :value="customMapUrl"
                 class="input mono"
                 type="url"
                 :placeholder="messages.left.customUrlPlaceholder"
+                @input="customMapUrl = ($event.target as HTMLInputElement).value"
+                @keydown.enter="onInputEnterSubmit($event, applyCustomBasemap)"
               />
             </div>
             <div class="custom-row">
@@ -883,6 +1037,61 @@ function flyToCampus(): void {
 .custom-row {
   display: flex;
   gap: 6px;
+}
+
+.search-inline-row {
+  display: flex;
+  gap: 6px;
+}
+
+.search-inline-row > .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.search-go-btn {
+  flex-shrink: 0;
+  padding: 0 11px;
+}
+
+.location-hit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.location-hit-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.location-hit-btn:hover {
+  border-color: var(--border-accent);
+  background: var(--bg-hover);
+}
+
+.location-hit-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.location-hit-coord {
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .stack-btns {

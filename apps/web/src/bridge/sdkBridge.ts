@@ -7,7 +7,6 @@ import {
 import type { Mission, MissionType, NoFlyZone } from '@open-wayline/core';
 import { setLocale } from '../i18n';
 import { createCampusPresetMission } from '../data/sampleMissions';
-import { cloneMissionFast } from '../utils/missionClone';
 import {
   applyTheme,
   compileKmzSnapshot,
@@ -33,26 +32,106 @@ const VALID_MISSION_TYPES = new Set<MissionType>([
   'targetDetection',
 ]);
 
-function normalizeBridgeMission(payload: BridgeMissionPayload): Mission {
+export function normalizeBridgeMission(payload: BridgeMissionPayload): Mission {
   const rawType = payload.type as MissionType;
   const safeType: MissionType = VALID_MISSION_TYPES.has(rawType) ? rawType : 'waypoint';
   const base = createCampusPresetMission(safeType, payload.droneId || 'm4e');
+  const incoming = payload as Partial<Mission>;
 
-  return {
+  const merged: Mission = {
     ...base,
-    ...(payload as Partial<Mission>),
+    ...incoming,
     id: payload.id || base.id,
     name: payload.name || base.name,
     type: safeType,
     droneId: payload.droneId || base.droneId,
     config: {
       ...base.config,
-      ...((payload.config as Partial<Mission['config']>) ?? {}),
+      ...(incoming.config ?? {}),
+      takeoffPoint: {
+        ...base.config.takeoffPoint,
+        ...(incoming.config?.takeoffPoint ?? {}),
+      },
     },
     waypoints: Array.isArray(payload.waypoints)
-      ? (payload.waypoints as Mission['waypoints'])
+      ? (payload.waypoints as Mission['waypoints']).map((wp, idx) => ({
+          ...wp,
+          id: wp.id || `wp_bridge_${idx}`,
+          index: typeof wp.index === 'number' ? wp.index : idx,
+          actions: Array.isArray(wp.actions) ? wp.actions : [],
+        }))
       : base.waypoints,
   };
+
+  if (base.areaParams || incoming.areaParams) {
+    const baseArea = base.areaParams ?? createCampusPresetMission('mapping2d').areaParams!;
+    merged.areaParams = {
+      ...baseArea,
+      ...(incoming.areaParams ?? {}),
+      polygon: Array.isArray(incoming.areaParams?.polygon)
+        ? incoming.areaParams!.polygon
+        : baseArea.polygon,
+    };
+  }
+  if (base.stripParams || incoming.stripParams) {
+    const baseStrip = base.stripParams ?? createCampusPresetMission('mappingStrip').stripParams!;
+    merged.stripParams = {
+      ...baseStrip,
+      ...(incoming.stripParams ?? {}),
+      polyline: Array.isArray(incoming.stripParams?.polyline)
+        ? incoming.stripParams!.polyline
+        : baseStrip.polyline,
+    };
+  }
+  if (base.facadeParams || incoming.facadeParams) {
+    const baseFacade = base.facadeParams ?? createCampusPresetMission('facade').facadeParams!;
+    merged.facadeParams = {
+      ...baseFacade,
+      ...(incoming.facadeParams ?? {}),
+      baseline: Array.isArray(incoming.facadeParams?.baseline)
+        ? incoming.facadeParams!.baseline
+        : baseFacade.baseline,
+    };
+  }
+  if (base.solidParams || incoming.solidParams) {
+    const baseSolid = base.solidParams ?? createCampusPresetMission('mappingPrism').solidParams!;
+    merged.solidParams = {
+      ...baseSolid,
+      ...(incoming.solidParams ?? {}),
+      center: incoming.solidParams?.center ?? baseSolid.center,
+    };
+  }
+  if (base.surfaceInspectParams || incoming.surfaceInspectParams) {
+    const baseSurf =
+      base.surfaceInspectParams ??
+      createCampusPresetMission('surfaceInspect').surfaceInspectParams!;
+    merged.surfaceInspectParams = {
+      ...baseSurf,
+      ...(incoming.surfaceInspectParams ?? {}),
+      volumes: Array.isArray(incoming.surfaceInspectParams?.volumes)
+        ? incoming.surfaceInspectParams!.volumes
+        : baseSurf.volumes,
+    };
+  }
+  if (base.patrolParams || incoming.patrolParams) {
+    const basePatrol =
+      base.patrolParams ?? createCampusPresetMission('targetDetection').patrolParams!;
+    merged.patrolParams = {
+      ...basePatrol,
+      ...(incoming.patrolParams ?? {}),
+      route: Array.isArray(incoming.patrolParams?.route)
+        ? incoming.patrolParams!.route
+        : basePatrol.route,
+      polygon: Array.isArray(incoming.patrolParams?.polygon)
+        ? incoming.patrolParams!.polygon
+        : basePatrol.polygon,
+      targetTypes: Array.isArray(incoming.patrolParams?.targetTypes)
+        ? incoming.patrolParams!.targetTypes
+        : basePatrol.targetTypes,
+    };
+  }
+
+  return merged;
 }
 
 function normalizeBridgeNfz(z: BridgeNoFlyZone): NoFlyZone {
@@ -71,6 +150,20 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 function isLoopbackHostname(hostname: string): boolean {
   return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+function isPrivateLanIpv4Hostname(hostname: string): boolean {
+  const parts = hostname.trim().split('.');
+  if (parts.length !== 4) return false;
+  const octets = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (octets.some((n) => n < 0 || n > 255)) return false;
+  const a = octets[0]!;
+  const b = octets[1]!;
+  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+function isLocalOrLanDevHostname(hostname: string): boolean {
+  return isLoopbackHostname(hostname) || isPrivateLanIpv4Hostname(hostname);
 }
 
 /**
@@ -110,12 +203,12 @@ export function resolveBridgeAllowedParentOrigins(options: {
     origins.push(normalizeOrigin(options.locationOrigin));
   }
 
-  if (isLoopbackHostname(options.locationHostname) && options.search) {
+  if (isLocalOrLanDevHostname(options.locationHostname) && options.search) {
     const hint = new URLSearchParams(options.search).get('parentOrigin');
     if (hint) {
       try {
         const parsed = new URL(hint.trim());
-        if (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) {
+        if (parsed.protocol === 'http:' && isLocalOrLanDevHostname(parsed.hostname)) {
           origins.push(normalizeOrigin(parsed.origin));
         }
       } catch {
@@ -143,12 +236,13 @@ export function resolveBridgeExportStrictMode(payload: unknown): boolean | undef
 }
 
 let activeBridge: ChildBridgeHandle | null = null;
+let readyEmitted = false;
 
 /**
  * Attaches the origin-verified `@open-wayline/sdk` iframe postMessage bridge
  * whenever OpenWayline is loaded in embedded mode (`?embed=1` or inside an iframe).
  */
-export function initSdkBridge(): ChildBridgeHandle | null {
+export function initSdkBridge(options?: { deferReady?: boolean }): ChildBridgeHandle | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
   const embedded = params.get('embed') === '1' || window.parent !== window;
@@ -183,12 +277,12 @@ export function initSdkBridge(): ChildBridgeHandle | null {
           return { loaded: true, missionId: normalized.id };
         },
         getMission: () => ({
-          mission: cloneMissionFast(mission.value) as BridgeMissionPayload,
+          mission: JSON.parse(JSON.stringify(mission.value)) as BridgeMissionPayload,
         }),
         importKmz: async ({ kmzBytes: bytes }) => {
           const res = await importKmzBytes(bytes);
           return {
-            mission: cloneMissionFast(res.mission) as BridgeMissionPayload,
+            mission: JSON.parse(JSON.stringify(res.mission)) as BridgeMissionPayload,
             warnings: res.warnings,
           };
         },
@@ -241,7 +335,7 @@ export function initSdkBridge(): ChildBridgeHandle | null {
     setBridgeObserver({
       onMissionCompiled: (m, c) => {
         bridge.emit('missionChange', {
-          mission: cloneMissionFast(m) as BridgeMissionPayload,
+          mission: JSON.parse(JSON.stringify(m)) as BridgeMissionPayload,
           stats: {
             totalDistanceM: c.stats.totalDistanceM,
             horizontalDistanceM: c.stats.horizontalDistanceM,
@@ -269,23 +363,35 @@ export function initSdkBridge(): ChildBridgeHandle | null {
       },
       onSaveRequested: (m, bytes) => {
         bridge.emit('saveRequest', {
-          mission: cloneMissionFast(m) as BridgeMissionPayload,
+          mission: JSON.parse(JSON.stringify(m)) as BridgeMissionPayload,
           kmzBytes: bytes ?? undefined,
           fileName: sanitizeKmzFileName(m.name),
         });
       },
     });
 
-    bridge.emitReady();
     activeBridge = bridge;
+    readyEmitted = false;
+    if (!options?.deferReady) {
+      readyEmitted = true;
+      bridge.emitReady();
+    }
     return bridge;
   } catch {
     return null;
   }
 }
 
+export function emitSdkBridgeReady(): void {
+  if (activeBridge && !readyEmitted) {
+    readyEmitted = true;
+    activeBridge.emitReady();
+  }
+}
+
 export function destroySdkBridge(): void {
   setBridgeObserver(null);
+  readyEmitted = false;
   if (activeBridge) {
     activeBridge.destroy();
     activeBridge = null;

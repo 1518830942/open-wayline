@@ -23,7 +23,7 @@ import {
   undoMission,
   workerClient,
 } from './store/studioStore';
-import { destroySdkBridge, initSdkBridge } from './bridge/sdkBridge';
+import { destroySdkBridge, emitSdkBridgeReady, initSdkBridge } from './bridge/sdkBridge';
 
 function closeMobileDrawers(): void {
   leftDrawerOpen.value = false;
@@ -61,6 +61,11 @@ function handlePageHide(): void {
 }
 
 function handleGlobalKeyDown(ev: KeyboardEvent): void {
+  // Never hijack keys while Chinese/CJK IME composition is active
+  if (ev.isComposing || ev.keyCode === 229) {
+    return;
+  }
+
   // Escape always works to cancel active 3D ENU gizmo drag, close modal, cancel draw/pick tool, or exit FPV
   if (ev.key === 'Escape') {
     if (cancelActiveGizmoDrag(true)) {
@@ -120,8 +125,9 @@ onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeyDown);
   window.addEventListener('pagehide', handlePageHide);
   syncDrawersToViewport();
-  initSdkBridge();
+  initSdkBridge({ deferReady: true });
   await initStudio();
+  emitSdkBridgeReady();
 });
 
 onUnmounted(() => {

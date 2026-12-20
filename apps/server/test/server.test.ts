@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   compileMissionToKmz,
   createDefaultMission,
-  parseKmzToMission,
   type Mission,
 } from '@open-wayline/core';
 import {
@@ -19,13 +18,15 @@ import {
 
 const cleanupTasks: Array<() => Promise<void>> = [];
 
-async function startTestServer(): Promise<{
+async function startTestServer(
+  extraOpts: Partial<Parameters<typeof createOpenWaylineServer>[0]> = {},
+): Promise<{
   baseUrl: string;
   dataDir: string;
   handle: OpenWaylineServerHandle;
 }> {
   const dataDir = await mkdtemp(join(tmpdir(), 'open-wayline-server-test-'));
-  const handle = createOpenWaylineServer({ dataDir });
+  const handle = createOpenWaylineServer({ dataDir, ...extraOpts });
   const { url } = await handle.listen(0, '127.0.0.1');
 
   cleanupTasks.push(async () => {
@@ -62,7 +63,7 @@ describe('@open-wayline/server REST API integration', () => {
     const health = (await healthRes.json()) as Record<string, unknown>;
     expect(health.status).toBe('ok');
     expect(health.service).toBe('open-wayline-server');
-    expect(health.version).toBe('1.3.0');
+    expect(health.version).toBe('1.4.0');
     expect(health.storage).toBe('file');
 
     const preflight = await fetch(`${baseUrl}/api/missions`, { method: 'OPTIONS' });
@@ -917,99 +918,6 @@ describe('@open-wayline/server REST API integration', () => {
     expect(emojiKmz.headers.get('content-disposition')).toContain('emoji-route-01.kmz');
     expect(emojiKmz.headers.get('content-disposition')).not.toContain('"_.kmz"');
   });
-
-  it('maintains POSIX cache coherency on out-of-band disk edits and invalidates cached /kmz on NFZ updates', async () => {
-    const { baseUrl, dataDir } = await startTestServer();
-    const m1 = makeSampleMission({ id: 'cache-m-1', name: 'Initial Name' });
-
-    const createRes = await fetch(`${baseUrl}/api/missions`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(m1),
-    });
-    expect(createRes.status).toBe(201);
-
-    // Warm both pre-serialized mission list buffer and LRU compiled KMZ cache
-    const list1 = (await (await fetch(`${baseUrl}/api/missions`)).json()) as {
-      items: Mission[];
-      total: number;
-    };
-    expect(list1.total).toBe(1);
-    expect(list1.items[0]?.name).toBe('Initial Name');
-
-    const kmz1 = await fetch(`${baseUrl}/api/missions/cache-m-1/kmz`);
-    expect(kmz1.status).toBe(200);
-    expect(kmz1.headers.get('x-openwayline-safety-passed')).toBe('true');
-    const initialWpCount = Number(kmz1.headers.get('x-openwayline-waypoints'));
-    expect(initialWpCount).toBeGreaterThanOrEqual(2);
-
-    // 1. Out-of-band in-place edit on disk WITHOUT changing updatedAt
-    const diskPath = join(dataDir, 'missions', 'cache-m-1.json');
-    const onDisk = JSON.parse(await readFile(diskPath, 'utf8')) as Mission;
-    const lastWp = onDisk.waypoints[onDisk.waypoints.length - 1]!;
-    onDisk.name = 'Edited Out Of Band';
-    onDisk.waypoints.push({
-      ...lastWp,
-      id: 'wp-extra-oob',
-      index: onDisk.waypoints.length,
-      lng: lastWp.lng + 0.0008,
-      lat: lastWp.lat + 0.0008,
-    });
-    await writeFile(diskPath, JSON.stringify(onDisk, null, 2), 'utf8');
-
-    const listAfterEdit = (await (await fetch(`${baseUrl}/api/missions`)).json()) as {
-      items: Mission[];
-      total: number;
-    };
-    expect(listAfterEdit.items[0]?.name).toBe('Edited Out Of Band');
-    expect(((await (await fetch(`${baseUrl}/api/missions/cache-m-1`)).json()) as Mission).name).toBe(
-      'Edited Out Of Band',
-    );
-
-    const kmzAfterEdit = await fetch(`${baseUrl}/api/missions/cache-m-1/kmz`);
-    expect(kmzAfterEdit.status).toBe(200);
-    expect(kmzAfterEdit.headers.get('content-disposition')).toContain('Edited_Out_Of_Band.kmz');
-    expect(Number(kmzAfterEdit.headers.get('x-openwayline-waypoints'))).toBe(initialWpCount + 1);
-
-    // 2. Adding & deleting an overlapping NFZ immediately invalidates cached /kmz safety headers
-    const wp0 = onDisk.waypoints[0]!;
-    const nfzRes = await fetch(`${baseUrl}/api/nfz`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        id: 'nfz-cache-inv-1',
-        name: 'Dynamic Overlapping NFZ',
-        severity: 'prohibited',
-        minAltM: 0,
-        maxAltM: 300,
-        polygon: [
-          { lng: wp0.lng - 0.004, lat: wp0.lat - 0.004 },
-          { lng: wp0.lng + 0.004, lat: wp0.lat - 0.004 },
-          { lng: wp0.lng + 0.004, lat: wp0.lat + 0.004 },
-          { lng: wp0.lng - 0.004, lat: wp0.lat + 0.004 },
-        ],
-      }),
-    });
-    expect(nfzRes.status).toBe(201);
-
-    const kmzWithNfz = await fetch(`${baseUrl}/api/missions/cache-m-1/kmz`);
-    expect(kmzWithNfz.headers.get('x-openwayline-safety-passed')).toBe('false');
-
-    const kmzSkipNfz = await fetch(`${baseUrl}/api/missions/cache-m-1/kmz?includeNfz=false`);
-    expect(kmzSkipNfz.headers.get('x-openwayline-safety-passed')).toBe('true');
-
-    await fetch(`${baseUrl}/api/nfz/nfz-cache-inv-1`, { method: 'DELETE' });
-    const kmzAfterNfzDel = await fetch(`${baseUrl}/api/missions/cache-m-1/kmz`);
-    expect(kmzAfterNfzDel.headers.get('x-openwayline-safety-passed')).toBe('true');
-
-    // 3. Out-of-band file deletion on disk immediately evicts from cache
-    await rm(diskPath);
-    const listAfterRm = (await (await fetch(`${baseUrl}/api/missions`)).json()) as {
-      total: number;
-    };
-    expect(listAfterRm.total).toBe(0);
-    expect((await fetch(`${baseUrl}/api/missions/cache-m-1`)).status).toBe(404);
-  });
 });
 
 describe('S3PresignedStorageAdapter', () => {
@@ -1217,50 +1125,36 @@ describe('S3PresignedStorageAdapter', () => {
     expect(await adapter.getMission('s3-m-1')).toBeNull();
   });
 
-  it('invalidates KMZ LRU cache on same-size rapid PUTs and preserves fresh writes under concurrent GET /api/missions sync', async () => {
-    const tmpDir = await mkdtemp(join(tmpdir(), 'open-wayline-cache-race-'));
-    const handle = createOpenWaylineServer({ dataDir: tmpDir });
-    const { url } = await handle.listen(0, '127.0.0.1');
-    try {
-      const m = makeSampleMission({ id: 'cache-race-1' });
-      m.waypoints[0]!.alt = 50;
-      const postRes = await fetch(`${url}/api/missions`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(m),
-      });
-      expect(postRes.status).toBe(201);
+  it('normalizes trailing slashes on CORS origins and extracts multipart metadata fields before file bytes', async () => {
+    const { baseUrl } = await startTestServer({
+      corsOrigin: 'http://localhost:5173/, https://ops.example.com/',
+    });
 
-      const kmz1 = new Uint8Array(await (await fetch(`${url}/api/missions/cache-race-1/kmz`)).arrayBuffer());
-      expect(parseKmzToMission(kmz1).compiled.waypoints[0]!.alt).toBe(50);
+    const healthRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'http://localhost:5173' },
+    });
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
 
-      // Fire overlapping listMissions + same-byte-length PUT (50 -> 60 -> 70)
-      for (const nextAlt of [60, 70]) {
-        m.waypoints[0]!.alt = nextAlt;
-        const [putRes] = await Promise.all([
-          fetch(`${url}/api/missions/cache-race-1`, {
-            method: 'PUT',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(m),
-          }),
-          fetch(`${url}/api/missions`),
-          fetch(`${url}/api/missions/cache-race-1`),
-        ]);
-        expect(putRes.status).toBe(200);
-      }
-
-      const finalList = (await (await fetch(`${url}/api/missions`)).json()) as {
-        items: Array<{ id: string; waypoints: Array<{ alt: number }> }>;
-      };
-      expect(finalList.items[0]?.waypoints[0]?.alt).toBe(70);
-
-      const kmzFinal = new Uint8Array(
-        await (await fetch(`${url}/api/missions/cache-race-1/kmz`)).arrayBuffer(),
-      );
-      expect(parseKmzToMission(kmzFinal).compiled.waypoints[0]!.alt).toBe(70);
-    } finally {
-      await handle.close();
-      await rm(tmpDir, { recursive: true, force: true });
-    }
+    // Multipart upload with `strictTemplate=true` placed BEFORE `file`
+    const nonStrictKmz = compileMissionToKmz(makeSampleMission(), { djiStrictMode: false }).kmzBytes;
+    const form = new FormData();
+    form.append('strictTemplate', 'true');
+    form.append(
+      'file',
+      new Blob([new Uint8Array(nonStrictKmz)], { type: 'application/vnd.google-earth.kmz' }),
+      'sample.kmz',
+    );
+    const valRes = await fetch(`${baseUrl}/api/kmz/validate`, {
+      method: 'POST',
+      body: form,
+    });
+    expect(valRes.status).toBe(200);
+    const valBody = (await valRes.json()) as {
+      djiCompliance: { strictTemplate: boolean; compliant: boolean };
+    };
+    expect(valBody.djiCompliance.strictTemplate).toBe(true);
+    // Because nonStrictKmz contains <ExtendedData>, strictTemplate=true must catch it!
+    expect(valBody.djiCompliance.compliant).toBe(false);
   });
 });

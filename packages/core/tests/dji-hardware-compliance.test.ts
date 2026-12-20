@@ -252,7 +252,7 @@ describe('v1.1.0 Upgrade 4 & 5: Kinematic Invariants & Strict DJI Export Mode (d
     expect(res.waylinesWpml).toContain('<wpml:isRisky>0</wpml:isRisky>');
     expect(res.waylinesWpml).toContain('<wpml:isUseFocalFactor>1</wpml:isUseFocalFactor>');
     expect(res.templateKml).toContain('<wpml:payloadParam>');
-    expect(res.templateKml).toContain('<wpml:imageFormat>wide</wpml:imageFormat>');
+    expect(res.templateKml).toContain('<wpml:imageFormat>visable</wpml:imageFormat>');
     expect(res.compiled.warnings.some((w) => /poiPoint/i.test(w))).toBe(true);
   });
 

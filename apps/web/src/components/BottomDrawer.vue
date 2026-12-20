@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
-import type { ElevationSample, SafetyDomain, SafetyIssue } from '@open-wayline/core';
+import { computed, ref, watch } from 'vue';
+import type { SafetyDomain, SafetyIssue } from '@open-wayline/core';
 import { locale, messages } from '../i18n';
 import { localizeSafetyIssue } from '../i18n/safetyI18n';
 import {
@@ -26,15 +26,19 @@ const DOMAINS: SafetyDomain[] = [
   'BATTERY_ENDURANCE',
 ];
 
-const TABLE_ROW_H = 28;
-const TABLE_HEADER_H = 28;
-const TABLE_VIEWPORT_H = 176;
-const TABLE_OVERSCAN = 6;
-const MAX_PROFILE_BUCKETS = 180;
-const MAX_PROFILE_MARKERS = 92;
+const MAX_VISIBLE_ISSUES = 100;
+const MAX_VISIBLE_TABLE_ROWS = 200;
 
-const drawerBodyRef = ref<HTMLElement | null>(null);
-const tableScrollTop = ref(0);
+const showAllIssues = ref(false);
+const showAllTableRows = ref(false);
+
+watch(
+  () => mission.value.id,
+  () => {
+    showAllIssues.value = false;
+    showAllTableRows.value = false;
+  },
+);
 
 const safety = computed(() => compiled.value?.safety ?? null);
 const profile = computed(() => compiled.value?.stats.elevationProfile ?? []);
@@ -47,66 +51,17 @@ const localizedIssues = computed(() => {
   }));
 });
 
-function onDrawerScroll(ev: Event): void {
-  if (bottomTab.value !== 'table') return;
-  tableScrollTop.value = (ev.target as HTMLElement).scrollTop;
-}
-
-watch(bottomTab, (tab) => {
-  if (tab === 'table') {
-    tableScrollTop.value = drawerBodyRef.value?.scrollTop ?? 0;
-  }
-});
-
-watch(
-  () => activeWaypoints.value.length,
-  (len) => {
-    const maxScroll = Math.max(0, len * TABLE_ROW_H - TABLE_VIEWPORT_H + TABLE_HEADER_H);
-    if (tableScrollTop.value > maxScroll) {
-      tableScrollTop.value = maxScroll;
-      if (drawerBodyRef.value && bottomTab.value === 'table') {
-        drawerBodyRef.value.scrollTop = maxScroll;
-      }
-    }
-  },
+const visibleIssues = computed(() =>
+  showAllIssues.value
+    ? localizedIssues.value
+    : localizedIssues.value.slice(0, MAX_VISIBLE_ISSUES),
 );
 
-watch(selectedWaypointIndex, (idx) => {
-  if (idx === null || !bottomDrawerOpen.value || bottomTab.value !== 'table') return;
-  void nextTick(() => {
-    const el = drawerBodyRef.value;
-    if (!el) return;
-    const rowTop = idx * TABLE_ROW_H;
-    const rowBottom = rowTop + TABLE_ROW_H;
-    const viewTop = el.scrollTop;
-    const viewBottom = viewTop + Math.max(TABLE_ROW_H, el.clientHeight - TABLE_HEADER_H);
-    if (rowTop < viewTop) {
-      el.scrollTop = rowTop;
-      tableScrollTop.value = rowTop;
-    } else if (rowBottom > viewBottom) {
-      const nextTop = Math.max(0, rowBottom - Math.max(TABLE_ROW_H, el.clientHeight - TABLE_HEADER_H));
-      el.scrollTop = nextTop;
-      tableScrollTop.value = nextTop;
-    }
-  });
-});
-
-const virtualTableWindow = computed(() => {
-  const list = activeWaypoints.value;
-  const total = list.length;
-  const startIdx = Math.max(0, Math.floor(tableScrollTop.value / TABLE_ROW_H) - TABLE_OVERSCAN);
-  const visibleCount = Math.ceil(TABLE_VIEWPORT_H / TABLE_ROW_H) + TABLE_OVERSCAN * 2;
-  const endIdx = Math.min(total, startIdx + visibleCount);
-  const rows = new Array<{ wp: (typeof list)[number]; idx: number }>(Math.max(0, endIdx - startIdx));
-  for (let i = startIdx; i < endIdx; i += 1) {
-    rows[i - startIdx] = { wp: list[i]!, idx: i };
-  }
-  return {
-    topSpacerPx: startIdx * TABLE_ROW_H,
-    bottomSpacerPx: Math.max(0, (total - endIdx) * TABLE_ROW_H),
-    rows,
-  };
-});
+const visibleWaypoints = computed(() =>
+  showAllTableRows.value
+    ? activeWaypoints.value
+    : activeWaypoints.value.slice(0, MAX_VISIBLE_TABLE_ROWS),
+);
 
 function openTab(tab: BottomTab): void {
   if (bottomTab.value === tab && bottomDrawerOpen.value) {
@@ -123,11 +78,7 @@ function flyToIssue(issue: SafetyIssue): void {
     const wp = activeWaypoints.value[issue.waypointIndex];
     if (wp) {
       getSceneController()?.flyToPoint(
-        {
-          lng: wp.lng,
-          lat: wp.lat,
-          alt: getWaypointVisualAlt(wp, mission.value.config.heightMode),
-        },
+        { lng: wp.lng, lat: wp.lat, alt: getWaypointVisualAlt(wp, mission.value.config.heightMode) },
         95,
       );
       return;
@@ -143,33 +94,17 @@ function flyToCompiledWp(index: number): void {
   const wp = activeWaypoints.value[index];
   if (wp) {
     getSceneController()?.flyToPoint(
-      {
-        lng: wp.lng,
-        lat: wp.lat,
-        alt: getWaypointVisualAlt(wp, mission.value.config.heightMode),
-      },
+      { lng: wp.lng, lat: wp.lat, alt: getWaypointVisualAlt(wp, mission.value.config.heightMode) },
       95,
     );
   }
 }
 
-interface ProfileMarker {
-  index: number;
-  x: number;
-  y: number;
-  alt: number;
-  agl: number;
-}
-
-// Bucket-decimated SVG Elevation Profile geometry (independent of selectedWaypointIndex so
-// waypoint selection never recomputes polyline strings and renders <= ~96 SVG circles even at 5,000+ WPs).
-const chartBaseGeometry = computed(() => {
+// Interactive SVG Elevation Profile geometry on a unified MSL vertical datum:
+// Always plots `groundAltM + aglM` against `groundAltM` so AGL & terrain-following curves
+// visibly track undulating DEM ground terrain on the same Y-axis.
+const chartGeometry = computed(() => {
   const pts = profile.value;
-  const len = pts.length;
-  if (len === 0) {
-    return null;
-  }
-
   const W = 760;
   const H = 132;
   const padL = 44;
@@ -179,26 +114,23 @@ const chartBaseGeometry = computed(() => {
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const maxDist = Math.max(1, pts[len - 1]!.distanceM);
+  if (pts.length === 0) {
+    return null;
+  }
+
+  const maxDist = Math.max(1, pts[pts.length - 1]!.distanceM);
   let minY = Infinity;
   let maxY = -Infinity;
   let peakMsl = -Infinity;
 
-  const wpSampleIndices: number[] = [];
-  for (let i = 0; i < len; i += 1) {
-    const p = pts[i]!;
-    const g = p.groundAltM;
-    const f = g + p.aglM;
-    if (g < minY) minY = g;
-    if (f < minY) minY = f;
-    if (g > maxY) maxY = g;
-    if (f > maxY) maxY = f;
-    if (f > peakMsl) peakMsl = f;
-    if (typeof p.waypointIndex === 'number') {
-      wpSampleIndices.push(i);
-    }
+  const displayFlights = pts.map((p) => p.groundAltM + p.aglM);
+  for (let i = 0; i < pts.length; i += 1) {
+    const g = pts[i]!.groundAltM;
+    const f = displayFlights[i]!;
+    minY = Math.min(minY, g, f);
+    maxY = Math.max(maxY, g, f);
+    peakMsl = Math.max(peakMsl, f);
   }
-
   minY = Math.min(0, Math.floor(minY - 5));
   maxY = Math.ceil(maxY + 12);
   const spanY = Math.max(10, maxY - minY);
@@ -206,104 +138,25 @@ const chartBaseGeometry = computed(() => {
   const mapX = (dist: number) => padL + (dist / maxDist) * plotW;
   const mapY = (alt: number) => padT + plotH - ((alt - minY) / spanY) * plotH;
 
-  // Decimate polyline samples via min/max envelope buckets when len > MAX_PROFILE_BUCKETS * 2
-  const chosenIndices: number[] = [];
-  if (len <= MAX_PROFILE_BUCKETS * 2) {
-    for (let i = 0; i < len; i += 1) {
-      chosenIndices.push(i);
-    }
-  } else {
-    chosenIndices.push(0);
-    const bucketSize = len / MAX_PROFILE_BUCKETS;
-    for (let b = 0; b < MAX_PROFILE_BUCKETS; b += 1) {
-      const start = Math.max(1, Math.floor(b * bucketSize));
-      const end = Math.min(len - 1, Math.floor((b + 1) * bucketSize));
-      if (start >= end) {
-        if (start < len - 1) chosenIndices.push(start);
-        continue;
-      }
-      let minIdx = start;
-      let maxIdx = start;
-      let minVal = pts[start]!.groundAltM;
-      let maxVal = pts[start]!.groundAltM + pts[start]!.aglM;
-      for (let i = start + 1; i < end; i += 1) {
-        const p = pts[i]!;
-        const f = p.groundAltM + p.aglM;
-        if (p.groundAltM < minVal) {
-          minVal = p.groundAltM;
-          minIdx = i;
-        }
-        if (f > maxVal) {
-          maxVal = f;
-          maxIdx = i;
-        }
-      }
-      if (minIdx === maxIdx) {
-        chosenIndices.push(minIdx);
-      } else if (minIdx < maxIdx) {
-        chosenIndices.push(minIdx, maxIdx);
-      } else {
-        chosenIndices.push(maxIdx, minIdx);
-      }
-    }
-    chosenIndices.push(len - 1);
-  }
-
-  const flightCoords = new Array<string>(chosenIndices.length);
-  const groundCoords = new Array<string>(chosenIndices.length);
-  for (let k = 0; k < chosenIndices.length; k += 1) {
-    const p = pts[chosenIndices[k]!]!;
-    const xStr = mapX(p.distanceM).toFixed(1);
-    flightCoords[k] = `${xStr},${mapY(p.groundAltM + p.aglM).toFixed(1)}`;
-    groundCoords[k] = `${xStr},${mapY(p.groundAltM).toFixed(1)}`;
-  }
-
-  const flightLine = flightCoords.join(' ');
-  const groundLine = groundCoords.join(' ');
+  const flightLine = pts
+    .map((p, i) => `${mapX(p.distanceM).toFixed(1)},${mapY(displayFlights[i]!).toFixed(1)}`)
+    .join(' ');
+  const groundLine = pts
+    .map((p) => `${mapX(p.distanceM).toFixed(1)},${mapY(p.groundAltM).toFixed(1)}`)
+    .join(' ');
   const groundArea = `${padL},${padT + plotH} ${groundLine} ${(padL + plotW).toFixed(1)},${padT + plotH}`;
 
-  // Build O(1) lookup table for selected waypoint marker + strided visible markers (<= MAX_PROFILE_MARKERS)
-  const markerByWpIndex = new Map<number, ProfileMarker>();
-  const baseMarkers: ProfileMarker[] = [];
-  const baseMarkerWpSet = new Set<number>();
-
-  const toMarker = (p: ElevationSample): ProfileMarker => {
-    const msl = p.groundAltM + p.aglM;
-    return {
-      index: p.waypointIndex!,
-      x: mapX(p.distanceM),
-      y: mapY(msl),
-      alt: msl,
-      agl: p.aglM,
-    };
-  };
-
-  for (let i = 0; i < wpSampleIndices.length; i += 1) {
-    const p = pts[wpSampleIndices[i]!]!;
-    markerByWpIndex.set(p.waypointIndex!, toMarker(p));
-  }
-
-  const wpLen = wpSampleIndices.length;
-  if (wpLen <= MAX_PROFILE_MARKERS) {
-    for (let i = 0; i < wpLen; i += 1) {
-      const wpIdx = pts[wpSampleIndices[i]!]!.waypointIndex!;
-      const m = markerByWpIndex.get(wpIdx)!;
-      baseMarkers.push(m);
-      baseMarkerWpSet.add(wpIdx);
-    }
-  } else {
-    const stride = Math.ceil(wpLen / (MAX_PROFILE_MARKERS - 2));
-    for (let i = 0; i < wpLen; i += stride) {
-      const wpIdx = pts[wpSampleIndices[i]!]!.waypointIndex!;
-      if (!baseMarkerWpSet.has(wpIdx)) {
-        baseMarkers.push(markerByWpIndex.get(wpIdx)!);
-        baseMarkerWpSet.add(wpIdx);
-      }
-    }
-    const lastWpIdx = pts[wpSampleIndices[wpLen - 1]!]!.waypointIndex!;
-    if (!baseMarkerWpSet.has(lastWpIdx)) {
-      baseMarkers.push(markerByWpIndex.get(lastWpIdx)!);
-      baseMarkerWpSet.add(lastWpIdx);
+  const wpMarkers: Array<{ index: number; x: number; y: number; alt: number; agl: number }> = [];
+  for (let i = 0; i < pts.length; i += 1) {
+    const p = pts[i]!;
+    if (typeof p.waypointIndex === 'number') {
+      wpMarkers.push({
+        index: p.waypointIndex,
+        x: mapX(p.distanceM),
+        y: mapY(displayFlights[i]!),
+        alt: displayFlights[i]!,
+        agl: p.aglM,
+      });
     }
   }
 
@@ -324,57 +177,10 @@ const chartBaseGeometry = computed(() => {
     flightLine,
     groundLine,
     groundArea,
-    baseMarkers,
-    baseMarkerWpSet,
-    markerByWpIndex,
-    wpSampleIndices,
+    wpMarkers,
     yTicks,
   };
 });
-
-// Ensures the currently selected waypoint dot is ALWAYS rendered even when between strided markers
-const extraSelectedMarker = computed<ProfileMarker | null>(() => {
-  const geom = chartBaseGeometry.value;
-  const sel = selectedWaypointIndex.value;
-  if (!geom || sel === null || geom.baseMarkerWpSet.has(sel)) return null;
-  return geom.markerByWpIndex.get(sel) ?? null;
-});
-
-function onProfileSvgClick(ev: MouseEvent): void {
-  const geom = chartBaseGeometry.value;
-  const pts = profile.value;
-  if (!geom || geom.wpSampleIndices.length === 0) return;
-  const svg = ev.currentTarget as SVGSVGElement | null;
-  if (!svg) return;
-  const rect = svg.getBoundingClientRect();
-  if (rect.width <= 0) return;
-  const svgX = ((ev.clientX - rect.left) / rect.width) * geom.W;
-  const ratio = Math.max(0, Math.min(1, (svgX - geom.padL) / geom.plotW));
-  const targetDist = ratio * geom.maxDist;
-
-  // Binary search nearest waypoint sample along distanceM
-  const wpSamples = geom.wpSampleIndices;
-  let lo = 0;
-  let hi = wpSamples.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (pts[wpSamples[mid]!]!.distanceM < targetDist) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  let bestSample = pts[wpSamples[lo]!]!;
-  if (lo > 0) {
-    const prevSample = pts[wpSamples[lo - 1]!]!;
-    if (Math.abs(prevSample.distanceM - targetDist) < Math.abs(bestSample.distanceM - targetDist)) {
-      bestSample = prevSample;
-    }
-  }
-  if (typeof bestSample.waypointIndex === 'number') {
-    flyToCompiledWp(bestSample.waypointIndex);
-  }
-}
 </script>
 
 <template>
@@ -474,13 +280,7 @@ function onProfileSvgClick(ev: MouseEvent): void {
     </div>
 
     <!-- Expandable Detail Panel -->
-    <div
-      v-if="bottomDrawerOpen"
-      ref="drawerBodyRef"
-      class="drawer-body"
-      :class="{ 'is-table': bottomTab === 'table' }"
-      @scroll.passive="onDrawerScroll"
-    >
+    <div v-if="bottomDrawerOpen" class="drawer-body">
       <!-- SAFETY TAB -->
       <div v-if="bottomTab === 'safety'" class="safety-panel" data-testid="safety-issues-panel">
         <div v-if="!safety || localizedIssues.length === 0" class="safety-empty">
@@ -489,7 +289,7 @@ function onProfileSvgClick(ev: MouseEvent): void {
         </div>
         <div v-else class="issue-list">
           <div
-            v-for="item in localizedIssues"
+            v-for="item in visibleIssues"
             :key="item.raw.id"
             class="issue-row"
             :class="`sev-${item.raw.severity}`"
@@ -515,6 +315,19 @@ function onProfileSvgClick(ev: MouseEvent): void {
               </span>
             </button>
           </div>
+          <button
+            v-if="localizedIssues.length > MAX_VISIBLE_ISSUES"
+            type="button"
+            class="btn btn-sm"
+            style="align-self: center; margin-top: 4px"
+            @click="showAllIssues = !showAllIssues"
+          >
+            {{
+              showAllIssues
+                ? messages.bottom.showLessRows
+                : messages.bottom.showAllRows.replace('{total}', String(localizedIssues.length))
+            }}
+          </button>
         </div>
       </div>
 
@@ -527,44 +340,43 @@ function onProfileSvgClick(ev: MouseEvent): void {
           <span class="legend-item">
             <i class="dot-ground" /> {{ messages.bottom.groundProfileLegend }}
           </span>
-          <span v-if="compiled && chartBaseGeometry" class="legend-stat mono">
+          <span v-if="compiled && chartGeometry" class="legend-stat mono">
             {{ messages.bottom.aglMin }}: {{ compiled.stats.minAglM.toFixed(1) }}m ·
-            {{ messages.bottom.maxAlt }}: {{ chartBaseGeometry.peakMsl.toFixed(1) }}m
+            {{ messages.bottom.maxAlt }}: {{ chartGeometry.peakMsl.toFixed(1) }}m
           </span>
         </div>
 
         <svg
-          v-if="chartBaseGeometry"
-          :viewBox="`0 0 ${chartBaseGeometry.W} ${chartBaseGeometry.H}`"
+          v-if="chartGeometry"
+          :viewBox="`0 0 ${chartGeometry.W} ${chartGeometry.H}`"
           class="profile-svg"
           preserveAspectRatio="none"
-          @click="onProfileSvgClick"
         >
-          <g v-for="tick in chartBaseGeometry.yTicks" :key="tick.val">
+          <g v-for="tick in chartGeometry.yTicks" :key="tick.val">
             <line
-              :x1="chartBaseGeometry.padL"
-              :x2="chartBaseGeometry.padL + chartBaseGeometry.plotW"
+              :x1="chartGeometry.padL"
+              :x2="chartGeometry.padL + chartGeometry.plotW"
               :y1="tick.y"
               :y2="tick.y"
               class="grid-line"
             />
-            <text :x="chartBaseGeometry.padL - 6" :y="tick.y + 3" class="axis-text" text-anchor="end">
+            <text :x="chartGeometry.padL - 6" :y="tick.y + 3" class="axis-text" text-anchor="end">
               {{ tick.val }}m
             </text>
           </g>
 
-          <polygon :points="chartBaseGeometry.groundArea" class="ground-fill" />
-          <polyline :points="chartBaseGeometry.groundLine" class="ground-stroke" />
-          <polyline :points="chartBaseGeometry.flightLine" class="flight-stroke" />
+          <polygon :points="chartGeometry.groundArea" class="ground-fill" />
+          <polyline :points="chartGeometry.groundLine" class="ground-stroke" />
+          <polyline :points="chartGeometry.flightLine" class="flight-stroke" />
 
           <circle
-            v-for="m in chartBaseGeometry.baseMarkers"
+            v-for="m in chartGeometry.wpMarkers"
             :key="m.index"
             :cx="m.x"
             :cy="m.y"
             :r="selectedWaypointIndex === m.index ? 5 : 3.2"
             :class="selectedWaypointIndex === m.index ? 'wp-dot-selected' : 'wp-dot'"
-            @click.stop="flyToCompiledWp(m.index)"
+            @click="flyToCompiledWp(m.index)"
           >
             <title>
               {{
@@ -576,47 +388,20 @@ function onProfileSvgClick(ev: MouseEvent): void {
             </title>
           </circle>
 
-          <circle
-            v-if="extraSelectedMarker"
-            :cx="extraSelectedMarker.x"
-            :cy="extraSelectedMarker.y"
-            :r="5"
-            class="wp-dot-selected"
-            @click.stop="flyToCompiledWp(extraSelectedMarker.index)"
-          >
-            <title>
-              {{
-                messages.bottom.profilePointTooltip
-                  .replace('{index}', String(extraSelectedMarker.index + 1))
-                  .replace('{msl}', extraSelectedMarker.alt.toFixed(1))
-                  .replace('{agl}', extraSelectedMarker.agl.toFixed(1))
-              }}
-            </title>
-          </circle>
-
           <text
-            :x="chartBaseGeometry.padL + chartBaseGeometry.plotW"
-            :y="chartBaseGeometry.H - 4"
+            :x="chartGeometry.padL + chartGeometry.plotW"
+            :y="chartGeometry.H - 4"
             class="axis-text"
             text-anchor="end"
           >
-            {{ chartBaseGeometry.maxDist.toFixed(0) }} m
+            {{ chartGeometry.maxDist.toFixed(0) }} m
           </text>
         </svg>
       </div>
 
-      <!-- VIRTUALIZED COMPILED WAYPOINTS TABLE -->
+      <!-- COMPILED WAYPOINTS TABLE -->
       <div v-else-if="bottomTab === 'table'" class="table-panel">
         <table class="wp-table">
-          <colgroup>
-            <col class="col-idx" />
-            <col class="col-coord" />
-            <col class="col-alt" />
-            <col class="col-speed" />
-            <col class="col-yaw" />
-            <col class="col-gimbal" />
-            <col class="col-actions" />
-          </colgroup>
           <thead>
             <tr>
               <th>{{ messages.bottom.colIndex }}</th>
@@ -630,35 +415,37 @@ function onProfileSvgClick(ev: MouseEvent): void {
           </thead>
           <tbody>
             <tr
-              v-if="virtualTableWindow.topSpacerPx > 0"
-              class="spacer-row"
-              aria-hidden="true"
+              v-for="(wp, idx) in visibleWaypoints"
+              :key="wp.id + '-' + idx"
+              :class="{ selected: selectedWaypointIndex === idx }"
+              @click="flyToCompiledWp(idx)"
             >
-              <td colspan="7" :style="{ height: `${virtualTableWindow.topSpacerPx}px` }" />
-            </tr>
-            <tr
-              v-for="row in virtualTableWindow.rows"
-              :key="row.wp.id + '-' + row.idx"
-              :class="{ selected: selectedWaypointIndex === row.idx }"
-              @click="flyToCompiledWp(row.idx)"
-            >
-              <td class="mono">#{{ row.idx + 1 }}</td>
-              <td class="mono">{{ row.wp.lng.toFixed(6) }}, {{ row.wp.lat.toFixed(6) }}</td>
-              <td class="mono">{{ row.wp.alt.toFixed(1) }}</td>
-              <td class="mono">{{ (row.wp.speedMs ?? 0).toFixed(1) }} m/s</td>
-              <td class="mono">{{ Math.round(row.wp.headingDeg ?? 0) }}°</td>
-              <td class="mono">{{ Math.round(row.wp.gimbalPitchDeg ?? 0) }}°</td>
-              <td class="mono">{{ row.wp.actions.length }}</td>
-            </tr>
-            <tr
-              v-if="virtualTableWindow.bottomSpacerPx > 0"
-              class="spacer-row"
-              aria-hidden="true"
-            >
-              <td colspan="7" :style="{ height: `${virtualTableWindow.bottomSpacerPx}px` }" />
+              <td class="mono">#{{ idx + 1 }}</td>
+              <td class="mono">{{ wp.lng.toFixed(6) }}, {{ wp.lat.toFixed(6) }}</td>
+              <td class="mono">{{ wp.alt.toFixed(1) }}</td>
+              <td class="mono">{{ (wp.speedMs ?? 0).toFixed(1) }} m/s</td>
+              <td class="mono">{{ Math.round(wp.headingDeg ?? 0) }}°</td>
+              <td class="mono">{{ Math.round(wp.gimbalPitchDeg ?? 0) }}°</td>
+              <td class="mono">{{ wp.actions.length }}</td>
             </tr>
           </tbody>
         </table>
+        <div
+          v-if="activeWaypoints.length > MAX_VISIBLE_TABLE_ROWS"
+          style="display: flex; justify-content: center; padding: 8px 0"
+        >
+          <button
+            type="button"
+            class="btn btn-sm"
+            @click="showAllTableRows = !showAllTableRows"
+          >
+            {{
+              showAllTableRows
+                ? messages.bottom.showLessRows
+                : messages.bottom.showAllRows.replace('{total}', String(activeWaypoints.length))
+            }}
+          </button>
+        </div>
       </div>
     </div>
   </section>
@@ -782,14 +569,6 @@ function onProfileSvgClick(ev: MouseEvent): void {
   border-top: 1px solid var(--border-subtle);
 }
 
-.drawer-body.is-table {
-  padding: 0 12px;
-}
-
-.table-panel {
-  box-sizing: border-box;
-}
-
 .safety-empty {
   display: flex;
   align-items: center;
@@ -885,7 +664,6 @@ function onProfileSvgClick(ev: MouseEvent): void {
   width: 100%;
   flex: 1;
   min-height: 115px;
-  cursor: crosshair;
 }
 
 .grid-line {
@@ -931,86 +709,27 @@ function onProfileSvgClick(ev: MouseEvent): void {
 
 .wp-table {
   width: 100%;
-  min-width: 560px;
-  table-layout: fixed;
-  border-collapse: separate;
-  border-spacing: 0;
+  border-collapse: collapse;
   font-size: 11.5px;
-}
-
-.wp-table col.col-idx {
-  width: 10%;
-}
-
-.wp-table col.col-coord {
-  width: 34%;
-}
-
-.wp-table col.col-alt {
-  width: 12%;
-}
-
-.wp-table col.col-speed {
-  width: 13%;
-}
-
-.wp-table col.col-yaw {
-  width: 10%;
-}
-
-.wp-table col.col-gimbal {
-  width: 10%;
-}
-
-.wp-table col.col-actions {
-  width: 11%;
 }
 
 .wp-table th {
   text-align: left;
-  height: 28px;
-  padding: 0 8px;
+  padding: 5px 8px;
   color: var(--text-secondary);
   border-bottom: 1px solid var(--border-subtle);
   position: sticky;
   top: 0;
-  z-index: 2;
   background: var(--bg-surface);
-  box-sizing: border-box;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .wp-table td {
-  height: 28px;
-  padding: 0 8px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--border-subtle);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  box-sizing: border-box;
 }
 
 .wp-table tbody tr {
-  height: 28px;
   cursor: pointer;
-}
-
-.wp-table tbody tr.spacer-row {
-  height: auto;
-  cursor: default;
-  pointer-events: none;
-}
-
-.wp-table tbody tr.spacer-row:hover {
-  background: transparent;
-}
-
-.wp-table tbody tr.spacer-row td {
-  padding: 0;
-  border-bottom: none;
-  height: auto;
 }
 
 .wp-table tbody tr:hover {

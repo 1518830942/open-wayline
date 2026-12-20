@@ -51,6 +51,7 @@ export function planFacadeMission(
   );
   const inclinationRad = degToRad(clampedIncDeg);
   const cosInc = Math.max(0.2, Math.cos(inclinationRad));
+  const sinInc = Math.sin(inclinationRad);
   const tanInc = Math.tan(inclinationRad);
 
   const frontOverlap = Math.min(
@@ -62,9 +63,18 @@ export function planFacadeMission(
     Math.max(10, Number.isFinite(params.sideOverlapPct) ? params.sideOverlapPct : 70),
   );
 
+  // Swap along-track (frontOverlap) and cross-track (sideOverlap) axes when scanning vertically
   const footprint = computeCameraFootprintSize(standoffM, drone.camera);
-  const horizStepM = Math.max(1.5, footprint.widthM * (1 - frontOverlap / 100));
-  const vertStepM = Math.max(1.5, footprint.heightM * (1 - sideOverlap / 100));
+  const isVertical = params.scanPattern === 'vertical';
+  const horizStepM = Math.max(
+    1.5,
+    footprint.widthM * (1 - (isVertical ? sideOverlap : frontOverlap) / 100),
+  );
+  const vertStepM = Math.max(
+    1.5,
+    footprint.heightM * (1 - (isVertical ? frontOverlap : sideOverlap) / 100),
+  );
+  const wallSlantLen = wallHeight / cosInc;
 
   const origin: GeoPoint3D = {
     lng: baseline[0].lng,
@@ -84,7 +94,7 @@ export function planFacadeMission(
     Number.isFinite(params.extendEndsM) ? (params.extendEndsM ?? 0) : 0,
   );
 
-  // Use explicit gimbalPitchDeg when specified non-zero; otherwise aim perpendicular (-inclinationDeg)
+  // Aim perpendicular to inclined wall (-inclinationDeg) unless user sets explicit non-zero pitch
   const rawPitch =
     Number.isFinite(params.gimbalPitchDeg) && params.gimbalPitchDeg !== 0
       ? params.gimbalPitchDeg
@@ -95,12 +105,14 @@ export function planFacadeMission(
   );
 
   const continuousCapture = !params.hoverAtWaypoints;
-  const lensFormat = drone.camera.defaultImageFormat ?? 'wide';
+  const lensFormat =
+    drone.camera.mappingImageFormat ?? drone.camera.defaultImageFormat ?? 'visable';
 
   const waypoints: Waypoint[] = [];
   const segments: WaylineSegment[] = [];
   const allTriggers: SegmentActionTrigger[] = [];
   let truncated = false;
+  let prevOutNormal: { nx: number; ny: number } | null = null;
 
   for (let sIdx = 0; sIdx < enuBase.length - 1 && !truncated; sIdx++) {
     const pA = enuBase[sIdx];
@@ -116,16 +128,51 @@ export function planFacadeMission(
     const ny = params.side === 'left' ? tx : -tx;
     const inwardHeadingDeg = normalizeHeadingDeg(radToDeg(Math.atan2(-nx, -ny)));
 
+    // Insert exterior corner-bisector clearance waypoint between multi-segment wall faces
+    if (prevOutNormal && waypoints.length > 0 && waypoints.length < MAX_PLANNED_WAYPOINTS) {
+      const bx = prevOutNormal.nx + nx;
+      const by = prevOutNormal.ny + ny;
+      const bLen = Math.hypot(bx, by);
+      const dotN = prevOutNormal.nx * nx + prevOutNormal.ny * ny;
+      if (bLen > 0.2 && dotN < 0.96) {
+        const lastWp = waypoints[waypoints.length - 1]!;
+        const cornerScale = Math.min(1.8, Math.max(1.2, 1 / Math.max(0.5, bLen * 0.5)));
+        const cEast = pA.east + (bx / bLen) * standoffM * cornerScale;
+        const cNorth = pA.north + (by / bLen) * standoffM * cornerScale;
+        const cGeo = enuToWgs84({ east: cEast, north: cNorth, up: 0 }, origin);
+        const cornerHeading = normalizeHeadingDeg(radToDeg(Math.atan2(-bx, -by)));
+        const idx = waypoints.length;
+        waypoints.push({
+          id: `facade_corner_${sIdx}`,
+          index: idx,
+          lng: cGeo.lng,
+          lat: cGeo.lat,
+          alt: lastWp.alt,
+          speedMs,
+          useGlobalSpeed: false,
+          headingDeg: Number(cornerHeading.toFixed(2)),
+          headingMode: 'fixed',
+          gimbalPitchDeg: pitchDeg,
+          turnMode: 'coordinateTurn',
+          useStraightLine: true,
+          actions: [],
+          passIndex: sIdx,
+          label: `Facade Corner ${sIdx}`,
+        });
+      }
+    }
+    prevOutNormal = { nx, ny };
+
     const totalSpan = segLen + extendM * 2;
     const numCols = Math.max(2, Math.min(2000, Math.ceil(totalSpan / horizStepM) + 1));
-    const numRows = Math.max(2, Math.min(2000, Math.ceil(wallHeight / vertStepM) + 1));
+    const numRows = Math.max(2, Math.min(2000, Math.ceil(wallSlantLen / vertStepM) + 1));
 
     const segStartIdx = waypoints.length;
     const faceTriggers: SegmentActionTrigger[] = [];
 
     const pushStation = (
       u: number,
-      h: number,
+      wallH: number,
       tag: string,
       isFaceStart: boolean,
       isLineStart: boolean,
@@ -135,8 +182,13 @@ export function planFacadeMission(
         return false;
       }
 
-      const slopeShift = (h - bottomH) * tanInc;
-      const effOffset = standoffM / cosInc - slopeShift;
+      // True 3D unit outward normal offset from wall point at wallH:
+      // Wall surface point: P_wall(wallH) = pA + u*t - ((wallH - bottomH)*tan(θ))*n + wallH*z
+      // 3D normal N = (cos(θ)*nx, cos(θ)*ny, sin(θ))
+      // Drone station: P_drone = P_wall + d*N => horiz = d*cos(θ) - (wallH - bottomH)*tan(θ), alt = wallH + d*sin(θ)
+      const slopeShift = (wallH - bottomH) * tanInc;
+      const effOffset = standoffM * cosInc - slopeShift;
+      const droneAlt = Math.max(2, wallH + standoffM * sinInc);
 
       const east = pA.east + tx * u + nx * effOffset;
       const north = pA.north + ty * u + ny * effOffset;
@@ -164,7 +216,7 @@ export function planFacadeMission(
         index: idx,
         lng: geo.lng,
         lat: geo.lat,
-        alt: Number(h.toFixed(2)),
+        alt: Number(droneAlt.toFixed(2)),
         speedMs,
         useGlobalSpeed: false,
         headingDeg: Number(inwardHeadingDeg.toFixed(2)),
@@ -180,8 +232,7 @@ export function planFacadeMission(
     };
 
     if (continuousCapture) {
-      // Continuous WPML multipleDistance scan lines (2 endpoints per horizontal row or vertical column)
-      if (params.scanPattern === 'vertical') {
+      if (isVertical) {
         for (let c = 0; c < numCols && !truncated; c++) {
           const u = (c / (numCols - 1)) * totalSpan - extendM;
           const ascending = c % 2 === 0;
@@ -231,8 +282,7 @@ export function planFacadeMission(
         }
       }
     } else {
-      // Discrete hover-and-shoot grid stations
-      if (params.scanPattern === 'vertical') {
+      if (isVertical) {
         for (let c = 0; c < numCols && !truncated; c++) {
           const ascending = c % 2 === 0;
           for (let rStep = 0; rStep < numRows && !truncated; rStep++) {

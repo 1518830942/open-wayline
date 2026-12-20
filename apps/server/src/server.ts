@@ -5,7 +5,6 @@
  * built-in `node:http` module and `@open-wayline/core`.
  */
 
-import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -29,9 +28,8 @@ import {
   sanitizeDownloadFilename,
   sendError,
   sendJson,
-  sendJsonBuffer,
 } from './http-utils.js';
-import { FileStorageAdapter, type NoFlyZoneRecord, type StorageAdapter } from './storage.js';
+import { FileStorageAdapter, type StorageAdapter } from './storage.js';
 import {
   extractOptionalSafetyOptions,
   isValidModelAssetType,
@@ -41,7 +39,7 @@ import {
   validateNoFlyZonePayload,
 } from './validators.js';
 
-export const SERVER_VERSION = '1.3.0';
+export const SERVER_VERSION = '1.4.0';
 
 function isTruthyQueryFlag(value: string | null): boolean {
   if (!value) return false;
@@ -97,71 +95,6 @@ class KeyedMutex {
   }
 }
 
-interface CachedCompiledKmz {
-  kmzBuffer: Buffer;
-  contentDisposition: string;
-  contentLength: string;
-  waypointsHeader: string;
-  safetyPassedHeader: string;
-  djiCompliantHeader: string;
-  djiScoreHeader: string;
-}
-
-/**
- * Bounded byte-aware LRU cache for compiled `.kmz` archives.
- */
-class LruKmzCache {
-  private readonly map = new Map<string, CachedCompiledKmz>();
-  private readonly maxEntries: number;
-  private readonly maxBytes: number;
-  private totalBytes = 0;
-
-  constructor(maxEntries = 128, maxBytes = 64 * 1024 * 1024) {
-    this.maxEntries = maxEntries;
-    this.maxBytes = maxBytes;
-  }
-
-  get(key: string): CachedCompiledKmz | undefined {
-    const entry = this.map.get(key);
-    if (!entry) return undefined;
-    // Promote to most-recently-used tail
-    this.map.delete(key);
-    this.map.set(key, entry);
-    return entry;
-  }
-
-  set(key: string, entry: CachedCompiledKmz): void {
-    const size = entry.kmzBuffer.byteLength;
-    if (size > this.maxBytes) return;
-
-    const prev = this.map.get(key);
-    if (prev) {
-      this.totalBytes -= prev.kmzBuffer.byteLength;
-      this.map.delete(key);
-    }
-
-    while (
-      this.map.size > 0 &&
-      (this.map.size >= this.maxEntries || this.totalBytes + size > this.maxBytes)
-    ) {
-      const oldestKey = this.map.keys().next().value;
-      if (oldestKey === undefined) break;
-      const evicted = this.map.get(oldestKey);
-      this.map.delete(oldestKey);
-      if (evicted) {
-        this.totalBytes -= evicted.kmzBuffer.byteLength;
-      }
-    }
-
-    this.map.set(key, entry);
-    this.totalBytes += size;
-  }
-}
-
-function hashJsonPayload(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
-}
-
 function matchPath(pathname: string, pattern: RegExp): RegExpMatchArray | null {
   return pathname.match(pattern);
 }
@@ -182,21 +115,8 @@ export function createOpenWaylineServer(
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const maxJsonBodyBytes = Math.min(maxBodyBytes, DEFAULT_MAX_JSON_BODY_BYTES);
   const mutex = new KeyedMutex();
-  const kmzCache = new LruKmzCache(128, 64 * 1024 * 1024);
 
-  let cachedOpenApiBuf: Buffer | null = null;
-
-  const writeCachedKmzResponse = (res: ServerResponse, entry: CachedCompiledKmz): void => {
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'application/vnd.google-earth.kmz');
-    res.setHeader('Content-Disposition', entry.contentDisposition);
-    res.setHeader('Content-Length', entry.contentLength);
-    res.setHeader('X-OpenWayline-Waypoints', entry.waypointsHeader);
-    res.setHeader('X-OpenWayline-Safety-Passed', entry.safetyPassedHeader);
-    res.setHeader('X-OpenWayline-Dji-Compliant', entry.djiCompliantHeader);
-    res.setHeader('X-OpenWayline-Dji-Score', entry.djiScoreHeader);
-    res.end(entry.kmzBuffer);
-  };
+  let cachedOpenApiYaml: string | null = null;
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     applyCorsHeaders(req, res, corsOrigin);
@@ -208,38 +128,14 @@ export function createOpenWaylineServer(
       return;
     }
 
-    // Fast zero-URL-allocation path parsing for standard origin-form targets;
-    // falls back to WHATWG URL parser for absolute-form targets (never touches Host header — S-07)
-    const rawUrl = req.url ?? '/';
-    let pathname: string;
-    let searchParams: URLSearchParams | null = null;
-    if (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) {
-      const qIdx = rawUrl.indexOf('?');
-      const hIdx = rawUrl.indexOf('#');
-      const pathEnd =
-        qIdx !== -1 && hIdx !== -1
-          ? Math.min(qIdx, hIdx)
-          : qIdx !== -1
-            ? qIdx
-            : hIdx !== -1
-              ? hIdx
-              : rawUrl.length;
-      const rawPath = rawUrl.slice(0, pathEnd);
-      pathname = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') || '/' : rawPath || '/';
-      if (qIdx !== -1 && (hIdx === -1 || qIdx < hIdx)) {
-        const querySlice = hIdx !== -1 ? rawUrl.slice(qIdx + 1, hIdx) : rawUrl.slice(qIdx + 1);
-        searchParams = new URLSearchParams(querySlice);
-      }
-    } else {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(rawUrl, 'http://localhost');
-      } catch {
-        throw new HttpError(400, 'INVALID_URL', 'Malformed request target URL.');
-      }
-      pathname = parsedUrl.pathname.replace(/\/+$/, '') || '/';
-      searchParams = parsedUrl.searchParams;
+    // Parse request target against static origin so malformed Host headers never cause 500s
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      throw new HttpError(400, 'INVALID_URL', 'Malformed request target URL.');
     }
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     // ---- Health & OpenAPI ----
 
@@ -255,14 +151,14 @@ export function createOpenWaylineServer(
     }
 
     if (method === 'GET' && pathname === '/api/openapi.yaml') {
-      if (!cachedOpenApiBuf) {
-        const yamlText = await readFile(OPENAPI_PATH, 'utf8');
-        cachedOpenApiBuf = Buffer.from(yamlText, 'utf8');
+      if (!cachedOpenApiYaml) {
+        cachedOpenApiYaml = await readFile(OPENAPI_PATH, 'utf8');
       }
+      const buf = Buffer.from(cachedOpenApiYaml, 'utf8');
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/yaml; charset=utf-8');
-      res.setHeader('Content-Length', String(cachedOpenApiBuf.byteLength));
-      res.end(cachedOpenApiBuf);
+      res.setHeader('Content-Length', String(buf.byteLength));
+      res.end(buf);
       return;
     }
 
@@ -270,11 +166,6 @@ export function createOpenWaylineServer(
 
     if (pathname === '/api/missions') {
       if (method === 'GET') {
-        if (storage.listMissionsJsonBuffer) {
-          const buf = await storage.listMissionsJsonBuffer();
-          sendJsonBuffer(res, 200, buf);
-          return;
-        }
         const items = await storage.listMissions();
         sendJson(res, 200, { items, total: items.length });
         return;
@@ -306,41 +197,14 @@ export function createOpenWaylineServer(
         throw new HttpError(404, 'MISSION_NOT_FOUND', `Mission "${id}" was not found.`);
       }
 
-      const includeNfz = searchParams?.get('includeNfz') !== 'false';
+      const includeNfz = url.searchParams.get('includeNfz') !== 'false';
       const djiStrictMode =
-        isTruthyQueryFlag(searchParams?.get('djiStrict') ?? null) ||
-        isTruthyQueryFlag(searchParams?.get('djiStrictMode') ?? null);
-
-      let storedNfzs: NoFlyZoneRecord[] = [];
-      let nfzCacheKey = 'nfz:off';
-      if (includeNfz) {
-        if (storage.listNoFlyZonesWithRevision) {
-          const nfzState = await storage.listNoFlyZonesWithRevision();
-          storedNfzs = nfzState.items;
-          nfzCacheKey = `nfz:rev:${nfzState.revision}`;
-        } else {
-          storedNfzs = await storage.listNoFlyZones();
-          nfzCacheKey = `nfz:hash:${hashJsonPayload(storedNfzs)}`;
-        }
-      }
-
-      const missionToken = storage.getMissionCacheToken
-        ? storage.getMissionCacheToken(mission)
-        : `${mission.updatedAt}:${hashJsonPayload(mission)}`;
-      const cacheKey = `${mission.id}\0${missionToken}\0${nfzCacheKey}\0${djiStrictMode ? '1' : '0'}`;
-
-      const cachedKmz = kmzCache.get(cacheKey);
-      if (cachedKmz) {
-        writeCachedKmzResponse(res, cachedKmz);
-        return;
-      }
-
-      const missionNfzIds = mission.noFlyZones?.length
-        ? new Set(mission.noFlyZones.map((m) => m.id))
-        : null;
+        isTruthyQueryFlag(url.searchParams.get('djiStrict')) ||
+        isTruthyQueryFlag(url.searchParams.get('djiStrictMode'));
+      const storedNfzs = includeNfz ? await storage.listNoFlyZones() : [];
       const mergedNfzs: NoFlyZone[] = [
         ...(mission.noFlyZones ?? []),
-        ...(missionNfzIds ? storedNfzs.filter((s) => !missionNfzIds.has(s.id)) : storedNfzs),
+        ...storedNfzs.filter((s) => !(mission.noFlyZones ?? []).some((m) => m.id === s.id)),
       ];
 
       let compiled;
@@ -385,17 +249,15 @@ export function createOpenWaylineServer(
         compiled.kmzBytes.byteLength,
       );
 
-      const cacheEntry: CachedCompiledKmz = {
-        kmzBuffer,
-        contentDisposition: `attachment; filename="${fileName}"`,
-        contentLength: String(kmzBuffer.byteLength),
-        waypointsHeader: String(compiled.compiled.waypoints.length),
-        safetyPassedHeader: String(compiled.safety.passed),
-        djiCompliantHeader: String(compiled.djiCompliance.compliant),
-        djiScoreHeader: String(compiled.djiCompliance.score),
-      };
-      kmzCache.set(cacheKey, cacheEntry);
-      writeCachedKmzResponse(res, cacheEntry);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/vnd.google-earth.kmz');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Content-Length', String(kmzBuffer.byteLength));
+      res.setHeader('X-OpenWayline-Waypoints', String(compiled.compiled.waypoints.length));
+      res.setHeader('X-OpenWayline-Safety-Passed', String(compiled.safety.passed));
+      res.setHeader('X-OpenWayline-Dji-Compliant', String(compiled.djiCompliance.compliant));
+      res.setHeader('X-OpenWayline-Dji-Score', String(compiled.djiCompliance.score));
+      res.end(kmzBuffer);
       return;
     }
 
@@ -448,7 +310,7 @@ export function createOpenWaylineServer(
       const { kmzBytes, extraJson } = await readKmzUpload(req, maxBodyBytes);
       const { noFlyZones: requestNfzs, safetyLimits } = extractOptionalSafetyOptions(extraJson);
       const strictTemplate =
-        isTruthyQueryFlag(searchParams?.get('strictTemplate') ?? null) ||
+        isTruthyQueryFlag(url.searchParams.get('strictTemplate')) ||
         extraJson?.strictTemplate === true;
 
       let parsed;
@@ -462,7 +324,7 @@ export function createOpenWaylineServer(
         );
       }
 
-      const useStoredNfz = isTruthyQueryFlag(searchParams?.get('useStoredNfz') ?? null);
+      const useStoredNfz = isTruthyQueryFlag(url.searchParams.get('useStoredNfz'));
       const storedNfzs = useStoredNfz ? await storage.listNoFlyZones() : [];
       const mergedNfzs: NoFlyZone[] = [
         ...(parsed.mission.noFlyZones ?? []),
@@ -514,7 +376,7 @@ export function createOpenWaylineServer(
     if (pathname === '/api/kmz/parse' && method === 'POST') {
       const { kmzBytes, extraJson } = await readKmzUpload(req, maxBodyBytes);
       const strictTemplate =
-        isTruthyQueryFlag(searchParams?.get('strictTemplate') ?? null) ||
+        isTruthyQueryFlag(url.searchParams.get('strictTemplate')) ||
         extraJson?.strictTemplate === true;
 
       let parsed;
@@ -547,11 +409,6 @@ export function createOpenWaylineServer(
 
     if (pathname === '/api/nfz') {
       if (method === 'GET') {
-        if (storage.listNoFlyZonesJsonBuffer) {
-          const buf = await storage.listNoFlyZonesJsonBuffer();
-          sendJsonBuffer(res, 200, buf);
-          return;
-        }
         const items = await storage.listNoFlyZones();
         sendJson(res, 200, { items, total: items.length });
         return;
@@ -590,7 +447,7 @@ export function createOpenWaylineServer(
 
     if (pathname === '/api/models') {
       if (method === 'GET') {
-        const assetTypeParam = searchParams?.get('assetType') ?? null;
+        const assetTypeParam = url.searchParams.get('assetType');
         if (assetTypeParam && !isValidModelAssetType(assetTypeParam)) {
           throw new HttpError(
             400,
@@ -598,15 +455,9 @@ export function createOpenWaylineServer(
             `Invalid assetType filter "${assetTypeParam}".`,
           );
         }
-        const validType = assetTypeParam
-          ? (assetTypeParam as Parameters<typeof storage.listModels>[0])
-          : undefined;
-        if (storage.listModelsJsonBuffer) {
-          const buf = await storage.listModelsJsonBuffer(validType);
-          sendJsonBuffer(res, 200, buf);
-          return;
-        }
-        const items = await storage.listModels(validType);
+        const items = await storage.listModels(
+          assetTypeParam ? (assetTypeParam as Parameters<typeof storage.listModels>[0]) : undefined,
+        );
         sendJson(res, 200, { items, total: items.length });
         return;
       }

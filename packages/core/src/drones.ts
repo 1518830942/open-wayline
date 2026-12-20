@@ -1,10 +1,41 @@
-import type { DroneProfile } from './types.js';
+import type { DroneProfile, MissionType } from './types.js';
 
 export const DEFAULT_DRONE_ID = 'm3e';
 
+const M3_MAPPING_MODES: readonly MissionType[] = [
+  'waypoint',
+  'mapping2d',
+  'mapping3d',
+  'mappingStrip',
+  'facade',
+  'mappingPrism',
+  'mappingCylinder',
+  'surfaceInspect',
+];
+
+const M30_MODES: readonly MissionType[] = [
+  'waypoint',
+  'mapping2d',
+  'mapping3d',
+  'surfaceInspect',
+];
+
+const ALL_MODES: readonly MissionType[] = [
+  'waypoint',
+  'mapping2d',
+  'mapping3d',
+  'mappingStrip',
+  'facade',
+  'mappingPrism',
+  'mappingCylinder',
+  'surfaceInspect',
+  'targetDetection',
+];
+
 /**
  * Clean-room catalog of publicly documented enterprise & dock drones and payloads.
- * WPML enum identifiers follow the public DJI Open WPML 1.0.6 specification;
+ * WPML enum identifiers, lens literals ('visable' vs 'wide'), and 35mm-equivalent
+ * zoom focal lengths follow the DJI Open WPML 1.0.6 wire specification;
  * optical and flight specifications follow publicly published hardware datasheets.
  */
 export const DRONE_CATALOG: readonly DroneProfile[] = [
@@ -19,10 +50,13 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     payloadEnumValue: 66,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
-      sensorWidthMm: 17.3,
-      sensorHeightMm: 13.0,
+      sensorWidthMm: 17.42,
+      sensorHeightMm: 13.06,
       focalLengthMm: 12.29,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 5280,
       imageHeightPx: 3956,
       minZoom: 1,
@@ -30,7 +64,8 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: false,
       hasLrf: false,
-      defaultImageFormat: 'wide',
+      defaultImageFormat: 'visable',
+      mappingImageFormat: 'visable',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -59,20 +94,31 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     droneEnumValue: 77,
     droneSubEnumValue: 1,
     payloadEnumValue: 67,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 2,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
       sensorWidthMm: 6.4,
       sensorHeightMm: 4.8,
-      focalLengthMm: 4.4,
+      focalLengthMm: 4.55,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4000,
       imageHeightPx: 3000,
       minZoom: 1,
       maxZoom: 56,
-      minShutterIntervalSec: 1.0,
+      minShutterIntervalSec: 0.7,
       hasThermal: true,
       hasLrf: false,
-      defaultImageFormat: 'wide,ir',
+      defaultImageFormat: 'visable,ir',
+      mappingImageFormat: 'visable,ir',
+      thermalCamera: {
+        sensorWidthMm: 7.68,
+        sensorHeightMm: 6.14,
+        focalLengthMm: 9.1,
+        imageWidthPx: 640,
+        imageHeightPx: 512,
+      },
     },
     gimbal: {
       minPitchDeg: -90,
@@ -103,10 +149,13 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     payloadEnumValue: 68,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
-      sensorWidthMm: 17.3,
-      sensorHeightMm: 13.0,
+      sensorWidthMm: 17.42,
+      sensorHeightMm: 13.06,
       focalLengthMm: 12.29,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 5280,
       imageHeightPx: 3956,
       minZoom: 1,
@@ -114,7 +163,8 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: false,
       hasLrf: false,
-      defaultImageFormat: 'wide',
+      defaultImageFormat: 'visable',
+      mappingImageFormat: 'visable',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -143,20 +193,31 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     droneEnumValue: 77,
     droneSubEnumValue: 3,
     payloadEnumValue: 129,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 2,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
       sensorWidthMm: 6.4,
       sensorHeightMm: 4.8,
-      focalLengthMm: 4.4,
+      focalLengthMm: 4.55,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4000,
       imageHeightPx: 3000,
       minZoom: 1,
       maxZoom: 56,
-      minShutterIntervalSec: 1.0,
+      minShutterIntervalSec: 0.7,
       hasThermal: true,
       hasLrf: false,
-      defaultImageFormat: 'wide,ir',
+      defaultImageFormat: 'visable,ir',
+      mappingImageFormat: 'visable,ir',
+      thermalCamera: {
+        sensorWidthMm: 5.12,
+        sensorHeightMm: 4.096,
+        focalLengthMm: 9.1,
+        imageWidthPx: 640,
+        imageHeightPx: 512,
+      },
     },
     gimbal: {
       minPitchDeg: -90,
@@ -187,18 +248,22 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     payloadEnumValue: 52,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: false,
+    supportedMissionTypes: M30_MODES,
     camera: {
       sensorWidthMm: 6.4,
       sensorHeightMm: 4.8,
       focalLengthMm: 4.5,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4000,
       imageHeightPx: 3000,
-      minZoom: 1,
-      maxZoom: 16,
+      minZoom: 2,
+      maxZoom: 200,
       minShutterIntervalSec: 1.0,
       hasThermal: false,
       hasLrf: true,
       defaultImageFormat: 'wide,zoom',
+      mappingImageFormat: 'wide',
     },
     gimbal: {
       minPitchDeg: -120,
@@ -227,20 +292,31 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     droneEnumValue: 67,
     droneSubEnumValue: 1,
     payloadEnumValue: 53,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 2,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: false,
+    supportedMissionTypes: M30_MODES,
     camera: {
       sensorWidthMm: 6.4,
       sensorHeightMm: 4.8,
       focalLengthMm: 4.5,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4000,
       imageHeightPx: 3000,
-      minZoom: 1,
-      maxZoom: 16,
+      minZoom: 2,
+      maxZoom: 200,
       minShutterIntervalSec: 1.0,
       hasThermal: true,
       hasLrf: true,
       defaultImageFormat: 'wide,zoom,ir',
+      mappingImageFormat: 'wide,ir',
+      thermalCamera: {
+        sensorWidthMm: 7.68,
+        sensorHeightMm: 6.14,
+        focalLengthMm: 9.1,
+        imageWidthPx: 640,
+        imageHeightPx: 512,
+      },
     },
     gimbal: {
       minPitchDeg: -120,
@@ -267,14 +343,18 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     category: 'dock',
     isDockAircraft: true,
     droneEnumValue: 91,
+    altDroneEnumValues: [90],
     droneSubEnumValue: 0,
     payloadEnumValue: 80,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: false,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
-      sensorWidthMm: 17.3,
-      sensorHeightMm: 13.0,
+      sensorWidthMm: 17.42,
+      sensorHeightMm: 13.06,
       focalLengthMm: 12.29,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 5280,
       imageHeightPx: 3956,
       minZoom: 1,
@@ -282,11 +362,12 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: false,
       hasLrf: false,
-      defaultImageFormat: 'wide',
+      defaultImageFormat: 'visable',
+      mappingImageFormat: 'visable',
     },
     gimbal: {
       minPitchDeg: -90,
-      maxPitchDeg: 35,
+      maxPitchDeg: 30,
       minYawDeg: -20,
       maxYawDeg: 20,
       supportsFreeYaw: false,
@@ -309,26 +390,38 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     category: 'dock',
     isDockAircraft: true,
     droneEnumValue: 91,
+    altDroneEnumValues: [90],
     droneSubEnumValue: 1,
     payloadEnumValue: 81,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 2,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: false,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
-      sensorWidthMm: 9.6,
-      sensorHeightMm: 7.2,
-      focalLengthMm: 6.78,
-      imageWidthPx: 4032,
-      imageHeightPx: 3024,
+      sensorWidthMm: 6.4,
+      sensorHeightMm: 4.8,
+      focalLengthMm: 4.55,
+      equivFocalLengthMm: 24.0,
+      imageWidthPx: 4000,
+      imageHeightPx: 3000,
       minZoom: 1,
       maxZoom: 56,
-      minShutterIntervalSec: 1.0,
+      minShutterIntervalSec: 0.7,
       hasThermal: true,
       hasLrf: false,
-      defaultImageFormat: 'wide,ir',
+      defaultImageFormat: 'visable,ir',
+      mappingImageFormat: 'visable,ir',
+      thermalCamera: {
+        sensorWidthMm: 7.68,
+        sensorHeightMm: 6.14,
+        focalLengthMm: 9.1,
+        imageWidthPx: 640,
+        imageHeightPx: 512,
+      },
     },
     gimbal: {
       minPitchDeg: -90,
-      maxPitchDeg: 35,
+      maxPitchDeg: 30,
       minYawDeg: -20,
       maxYawDeg: 20,
       supportsFreeYaw: false,
@@ -355,10 +448,13 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     payloadEnumValue: 88,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: ALL_MODES,
     camera: {
-      sensorWidthMm: 17.3,
-      sensorHeightMm: 13.0,
+      sensorWidthMm: 17.42,
+      sensorHeightMm: 13.06,
       focalLengthMm: 12.29,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 5280,
       imageHeightPx: 3956,
       minZoom: 1,
@@ -366,7 +462,8 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.5,
       hasThermal: false,
       hasLrf: true,
-      defaultImageFormat: 'wide',
+      defaultImageFormat: 'visable',
+      mappingImageFormat: 'visable',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -395,12 +492,15 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     droneEnumValue: 99,
     droneSubEnumValue: 1,
     payloadEnumValue: 89,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 2,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: ALL_MODES,
     camera: {
-      sensorWidthMm: 9.6,
-      sensorHeightMm: 7.2,
-      focalLengthMm: 6.72,
+      sensorWidthMm: 9.65,
+      sensorHeightMm: 7.24,
+      focalLengthMm: 6.73,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4032,
       imageHeightPx: 3024,
       minZoom: 1,
@@ -408,11 +508,19 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: true,
       hasLrf: true,
-      defaultImageFormat: 'wide,zoom,ir',
+      defaultImageFormat: 'visable,ir',
+      mappingImageFormat: 'visable,ir',
+      thermalCamera: {
+        sensorWidthMm: 7.68,
+        sensorHeightMm: 6.14,
+        focalLengthMm: 12.0,
+        imageWidthPx: 640,
+        imageHeightPx: 512,
+      },
     },
     gimbal: {
       minPitchDeg: -90,
-      maxPitchDeg: 35,
+      maxPitchDeg: 70,
       minYawDeg: -25,
       maxYawDeg: 25,
       supportsFreeYaw: false,
@@ -439,10 +547,13 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     payloadEnumValue: 98,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: ALL_MODES,
     camera: {
-      sensorWidthMm: 17.3,
-      sensorHeightMm: 13.0,
+      sensorWidthMm: 17.42,
+      sensorHeightMm: 13.06,
       focalLengthMm: 12.29,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 5280,
       imageHeightPx: 3956,
       minZoom: 1,
@@ -450,7 +561,8 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.5,
       hasThermal: false,
       hasLrf: true,
-      defaultImageFormat: 'wide',
+      defaultImageFormat: 'visable',
+      mappingImageFormat: 'visable',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -479,12 +591,15 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     droneEnumValue: 100,
     droneSubEnumValue: 1,
     payloadEnumValue: 99,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 2,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: ALL_MODES,
     camera: {
-      sensorWidthMm: 9.6,
-      sensorHeightMm: 7.2,
-      focalLengthMm: 6.72,
+      sensorWidthMm: 9.65,
+      sensorHeightMm: 7.24,
+      focalLengthMm: 6.73,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4032,
       imageHeightPx: 3024,
       minZoom: 1,
@@ -492,7 +607,15 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: true,
       hasLrf: true,
-      defaultImageFormat: 'wide,zoom,ir',
+      defaultImageFormat: 'visable,ir',
+      mappingImageFormat: 'visable,ir',
+      thermalCamera: {
+        sensorWidthMm: 7.68,
+        sensorHeightMm: 6.14,
+        focalLengthMm: 12.0,
+        imageWidthPx: 640,
+        imageHeightPx: 512,
+      },
     },
     gimbal: {
       minPitchDeg: -90,
@@ -523,18 +646,22 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     payloadEnumValue: 42,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
       sensorWidthMm: 6.17,
       sensorHeightMm: 4.55,
       focalLengthMm: 4.5,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4056,
       imageHeightPx: 3040,
-      minZoom: 1,
-      maxZoom: 23,
+      minZoom: 2,
+      maxZoom: 200,
       minShutterIntervalSec: 1.0,
       hasThermal: false,
       hasLrf: true,
       defaultImageFormat: 'wide,zoom',
+      mappingImageFormat: 'wide',
     },
     gimbal: {
       minPitchDeg: -120,
@@ -563,20 +690,31 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     droneEnumValue: 89,
     droneSubEnumValue: 0,
     payloadEnumValue: 43,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 2,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
       sensorWidthMm: 6.17,
       sensorHeightMm: 4.55,
       focalLengthMm: 4.5,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4056,
       imageHeightPx: 3040,
-      minZoom: 1,
-      maxZoom: 23,
+      minZoom: 2,
+      maxZoom: 200,
       minShutterIntervalSec: 1.0,
       hasThermal: true,
       hasLrf: true,
       defaultImageFormat: 'wide,zoom,ir',
+      mappingImageFormat: 'wide,ir',
+      thermalCamera: {
+        sensorWidthMm: 7.68,
+        sensorHeightMm: 6.14,
+        focalLengthMm: 13.5,
+        imageWidthPx: 640,
+        imageHeightPx: 512,
+      },
     },
     gimbal: {
       minPitchDeg: -120,
@@ -605,26 +743,37 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     droneEnumValue: 89,
     droneSubEnumValue: 0,
     payloadEnumValue: 83,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 2,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
-      sensorWidthMm: 9.6,
-      sensorHeightMm: 7.2,
-      focalLengthMm: 6.7,
+      sensorWidthMm: 9.65,
+      sensorHeightMm: 7.24,
+      focalLengthMm: 6.72,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 4032,
       imageHeightPx: 3024,
       minZoom: 1,
-      maxZoom: 34,
-      minShutterIntervalSec: 1.0,
+      maxZoom: 400,
+      minShutterIntervalSec: 0.7,
       hasThermal: true,
       hasLrf: true,
       defaultImageFormat: 'wide,zoom,ir',
+      mappingImageFormat: 'wide,ir',
+      thermalCamera: {
+        sensorWidthMm: 15.36,
+        sensorHeightMm: 12.288,
+        focalLengthMm: 24.0,
+        imageWidthPx: 1280,
+        imageHeightPx: 1024,
+      },
     },
     gimbal: {
       minPitchDeg: -120,
-      maxPitchDeg: 40,
-      minYawDeg: -320,
-      maxYawDeg: 320,
+      maxPitchDeg: 30,
+      minYawDeg: -306,
+      maxYawDeg: 306,
       supportsFreeYaw: true,
     },
     flight: {
@@ -647,12 +796,15 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     droneEnumValue: 89,
     droneSubEnumValue: 0,
     payloadEnumValue: 50,
-    payloadSubEnumValue: 0,
+    payloadSubEnumValue: 1,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: M3_MAPPING_MODES,
     camera: {
-      sensorWidthMm: 35.9,
+      sensorWidthMm: 36.0,
       sensorHeightMm: 24.0,
       focalLengthMm: 35.0,
+      equivFocalLengthMm: 35.0,
       imageWidthPx: 8192,
       imageHeightPx: 5460,
       minZoom: 1,
@@ -660,13 +812,14 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 0.7,
       hasThermal: false,
       hasLrf: false,
-      defaultImageFormat: 'wide',
+      defaultImageFormat: 'visable',
+      mappingImageFormat: 'visable',
     },
     gimbal: {
-      minPitchDeg: -130,
-      maxPitchDeg: 40,
-      minYawDeg: -320,
-      maxYawDeg: 320,
+      minPitchDeg: -120,
+      maxPitchDeg: 30,
+      minYawDeg: -306,
+      maxYawDeg: 306,
       supportsFreeYaw: true,
     },
     flight: {
@@ -691,10 +844,13 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
     payloadEnumValue: 0,
     payloadSubEnumValue: 0,
     payloadPositionIndex: 0,
+    supportsRealtimeFollow: true,
+    supportedMissionTypes: ALL_MODES,
     camera: {
       sensorWidthMm: 13.2,
       sensorHeightMm: 8.8,
       focalLengthMm: 8.8,
+      equivFocalLengthMm: 24.0,
       imageWidthPx: 5472,
       imageHeightPx: 3648,
       minZoom: 1,
@@ -702,7 +858,8 @@ export const DRONE_CATALOG: readonly DroneProfile[] = [
       minShutterIntervalSec: 1.0,
       hasThermal: false,
       hasLrf: false,
-      defaultImageFormat: 'wide',
+      defaultImageFormat: 'visable',
+      mappingImageFormat: 'visable',
     },
     gimbal: {
       minPitchDeg: -90,
@@ -728,6 +885,13 @@ const DRONE_MAP = new Map<string, DroneProfile>(
   DRONE_CATALOG.map((d) => [d.id, d]),
 );
 
+function matchesDroneEnum(drone: DroneProfile, droneEnumValue: number): boolean {
+  return (
+    drone.droneEnumValue === droneEnumValue ||
+    Boolean(drone.altDroneEnumValues?.includes(droneEnumValue))
+  );
+}
+
 export function getDroneProfile(id?: string): DroneProfile {
   if (id && DRONE_MAP.has(id)) {
     return DRONE_MAP.get(id)!;
@@ -743,7 +907,7 @@ export function findDroneByWpmlEnum(
   if (payloadEnumValue !== undefined) {
     const exact = DRONE_CATALOG.find(
       (d) =>
-        d.droneEnumValue === droneEnumValue &&
+        matchesDroneEnum(d, droneEnumValue) &&
         d.droneSubEnumValue === droneSubEnumValue &&
         d.payloadEnumValue === payloadEnumValue,
     );
@@ -751,17 +915,18 @@ export function findDroneByWpmlEnum(
   }
   const byDrone = DRONE_CATALOG.find(
     (d) =>
-      d.droneEnumValue === droneEnumValue &&
+      matchesDroneEnum(d, droneEnumValue) &&
       d.droneSubEnumValue === droneSubEnumValue,
   );
   if (byDrone) return byDrone;
-  const byMain = DRONE_CATALOG.find((d) => d.droneEnumValue === droneEnumValue);
+  const byMain = DRONE_CATALOG.find((d) => matchesDroneEnum(d, droneEnumValue));
   return byMain ?? getDroneProfile('generic');
 }
 
 /**
  * Checks whether a `(droneEnumValue, droneSubEnumValue, payloadEnumValue)` tuple
- * matches an official known DJI hardware pairing in the catalog (or open generic `0/0/0`).
+ * matches an official known DJI hardware pairing in the catalog (including RC=90 for M3D/M3TD,
+ * or open generic `0/0/0`).
  */
 export function isKnownDronePayloadPairing(
   droneEnumValue: number,
@@ -770,8 +935,55 @@ export function isKnownDronePayloadPairing(
 ): boolean {
   return DRONE_CATALOG.some(
     (d) =>
-      d.droneEnumValue === droneEnumValue &&
+      matchesDroneEnum(d, droneEnumValue) &&
       d.droneSubEnumValue === droneSubEnumValue &&
       d.payloadEnumValue === payloadEnumValue,
   );
+}
+
+/**
+ * Converts a logical zoom multiplier (e.g. 2x, 3x, 7x) into the WPML 1.0.6 `<wpml:focalLength>`
+ * 35mm-equivalent focal length in mm, honoring DJI Matrice 4 3x (70..72mm -> 70mm) and
+ * split-lens minZoom bounds.
+ */
+export function zoomRatioToWpmlFocalLengthMm(
+  zoomRatio: number,
+  drone: DroneProfile,
+): number {
+  const baseEquiv = drone.camera.equivFocalLengthMm ?? 24.0;
+  const minZ = Math.max(1, drone.camera.minZoom ?? 1);
+  const maxZ = Math.max(minZ, drone.camera.maxZoom ?? 1);
+  const clampedZ = Math.max(minZ, Math.min(maxZ, Number.isFinite(zoomRatio) ? zoomRatio : minZ));
+  const rawFocal = baseEquiv * clampedZ;
+  if (
+    (drone.droneEnumValue === 99 || drone.droneEnumValue === 100) &&
+    rawFocal >= 70 &&
+    rawFocal <= 72
+  ) {
+    return 70.0;
+  }
+  return Number(rawFocal.toFixed(2));
+}
+
+/**
+ * Converts a WPML 1.0.6 `<wpml:focalLength>` 35mm-equivalent value back into a zoom multiplier.
+ */
+export function wpmlFocalLengthMmToZoomRatio(
+  wpmlFocalMm: number,
+  drone: DroneProfile,
+): number {
+  const baseEquiv = drone.camera.equivFocalLengthMm ?? 24.0;
+  if (!Number.isFinite(wpmlFocalMm) || wpmlFocalMm <= 0) {
+    return Math.max(1, drone.camera.minZoom ?? 1);
+  }
+  if (
+    (drone.droneEnumValue === 99 || drone.droneEnumValue === 100) &&
+    wpmlFocalMm >= 70 &&
+    wpmlFocalMm <= 72
+  ) {
+    return 3;
+  }
+  const minZ = Math.max(1, drone.camera.minZoom ?? 1);
+  const maxZ = Math.max(minZ, drone.camera.maxZoom ?? 1);
+  return Number(Math.max(minZ, Math.min(maxZ, wpmlFocalMm / baseEquiv)).toFixed(2));
 }
